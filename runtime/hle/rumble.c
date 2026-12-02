@@ -1,8 +1,9 @@
 // Controller vibration (Game tab > Vibration; larecomp.ini vibration / vibration_strength).
 //
 // Hits (not in the original game): Combat.ActionAttack's hit callback (<EnterAttack>b__23_2, a delegate: an
-// indirect call, so hle_override) adds a pulse for each hit landed (stronger) or guarded. Strength: Normal 150 %,
-// Strong 200 % of those amplitudes (user's tuning, 2026-12-02).
+// indirect call, so hle_override) adds a pulse for each hit landed (stronger) or guarded; each hit of a combo is its
+// own impulse (rumble_mix.h rumble_hit). Strength: Normal 150 %, Strong 200 % of those amplitudes (user's tuning,
+// 2026-12-02).
 //
 // The game's own vibration: App.VibrationManager plays .bnvib files (Data/StreamingAssets/Vibration) through
 // VibHandle.Update, which hands each sample to nn::hid::SendVibrationValue - an import of the game, implemented here.
@@ -26,6 +27,7 @@
 
 #define VM_PLAY_BY_SOUND_EVENT 0x70021c0990ull  // App.VibrationManager::PlayByGameSoundEvent(eventName, time, isLoop)
 #define ATTACK_HIT_CALLBACK 0x7002bc3710ull     // Combat.ActionAttack::<EnterAttack>b__23_2(chr)
+#define HIT_IS_DUMMY 0x700247cf10ull            // Combat.SignalArgsReaderWriter_Hit::HitIsDummy(ev)
 
 extern SDL_Gamepad *input_gamepad(void);   // runtime/hle/input.c
 extern bool menu_input_captured(void);    // runtime/ui/menu.mm
@@ -100,20 +102,36 @@ static void vm_play_by_sound_event(Cpu *c) {
     if (pass) call_original(c, VM_PLAY_BY_SOUND_EVENT);
 }
 
+// The callback (chr = x1): when the attack animation was skipped ahead to its last hit ([this+0x59], set by
+// <EnterAttack>b__23_0), a "dummy" hit signal (SignalArgsReaderWriter_Hit.HitIsDummy([chr+0xc8])) is dropped by the
+// game - no pulse for it either. Every other call handles the current phase: all damage in combat (melee, magic,
+// bows, combos, Engage attacks such as Marth's multi-hit rush, whose dummy hits advance the phase) goes through
+// here to ActionAttack.Hit, the only caller of ActionDamage for a landed hit.
 static void attack_hit_callback(Cpu *c) {
-    uint64_t self = c->x[0];
+    uint64_t self = c->x[0], chr = c->x[1];
     uint32_t phase = 0;
     uint64_t ph = self ? *(const uint64_t *)(uintptr_t)(self + 0x20) : 0;  // (the callback's own test: [[this+0x20]+0x24])
     if (ph) phase = *(const uint32_t *)(uintptr_t)(ph + 0x24);
+    bool dropped = false;
+    if (self && chr && *(const uint8_t *)(uintptr_t)(self + 0x59)) {
+        uint64_t x0 = c->x[0], x1 = c->x[1], lr = c->x[30];
+        c->x[0] = *(const uint64_t *)(uintptr_t)(chr + 0xc8), c->x[1] = 0;
+        guest_call(c, HIT_IS_DUMMY);
+        dropped = c->x[0] & 1;
+        c->x[0] = x0, c->x[1] = x1, c->x[30] = lr;
+    }
     call_original(c, ATTACK_HIT_CALLBACK);
     if (!rumble_allowed()) return;
     float lo = 0, hi = 0, len = 0;
-    if (phase & 0x8) lo = 0.75f, hi = 0.45f, len = 0.28f;          // a hit lands
-    else if (phase & 0x104) lo = 0.35f, hi = 0.25f, len = 0.18f;   // guarded
-    if (rumble_log()) LOG("[rumble] hit phase %#x -> pulse %.2f/%.2f %.0f ms\n", phase, lo, hi, len * 1000);
+    if (!dropped && (phase & 0x8)) lo = 0.75f, hi = 0.45f, len = 0.25f;            // a hit lands
+    else if (!dropped && (phase & 0x104)) lo = 0.35f, hi = 0.25f, len = 0.18f;   // guarded
+    double t = now_s();
+    if (rumble_log())
+        LOG("[rumble] t=%.3f hit phase %#x%s -> pulse %.2f/%.2f %.0f ms\n", t, phase, dropped ? " (dropped dummy)" : "",
+            lo, hi, len * 1000);
     if (len <= 0) return;
     pthread_mutex_lock(&lock);
-    st.pulse_lo = lo, st.pulse_hi = hi, st.pulse_until = now_s() + len;
+    rumble_hit(&st, t, lo, hi, len);
     pthread_mutex_unlock(&lock);
 }
 

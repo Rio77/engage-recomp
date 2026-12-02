@@ -639,6 +639,12 @@ static void tab_game(void) {
                        "supports and real-time scenes, not only in Somniel. Engaged units keep their Engage attire. "
                        "Takes effect from the next battle or scene."))
             settings_save();
+        // runtime/hle/model_halfrate.c
+        if (opt_toggle("Smooth Portraits", &g_settings.smooth_portraits, false,
+                       "Animates the character portraits of the unit info window (cursor on a unit) at 60 FPS instead "
+                       "of 30, as on the Switch. Uses a little more power. Only with the game at 60 FPS: at 30 FPS "
+                       "portraits stay at 30."))
+            settings_save();
     }
     // Amiibo (Amiibo/ folder next to the game): runtime/services/nfp.c
     opt_section("Amiibo");

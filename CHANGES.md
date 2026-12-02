@@ -1,5 +1,31 @@
 # Engage Recomp
 
+## 0.3.6
+
+**English**
+
+- **Combo vibration**: every hit of a multi-hit attack or combo is now its own
+  pulse, instead of several hits blending into one long buzz.
+- **Smoother 30 FPS**: frames are shown at an even rhythm, locked to the
+  display's refresh. Fixes the random micro-stutter when turning the camera
+  while the frame-time graph stayed flat.
+- **Lower power with the cursor on a unit**: at 60 FPS the unit info portrait
+  is drawn at 30 FPS, as on the Switch (about 0.8 W less). **F1 → Game →
+  Extras → Smooth Portraits** brings it back to 60.
+- Updating keeps the compiled game library: no recompilation.
+
+**Español**
+
+- **Vibración en combos**: cada golpe de un ataque múltiple o combo es ahora un
+  pulso propio, en lugar de mezclarse en una vibración larga.
+- **30 FPS más fluidos**: los frames se muestran a un ritmo regular, alineados
+  con el refresco de la pantalla. Corrige los microtirones al girar la cámara
+  aunque la gráfica de tiempos de frame se viera plana.
+- **Menos consumo con el cursor sobre una unidad**: a 60 FPS el retrato de la
+  ventana de información se dibuja a 30 FPS, como en la Switch (unos 0,8 W
+  menos). **F1 → Game → Extras → Smooth Portraits** lo devuelve a 60.
+- Actualizar conserva la librería del juego ya compilada: no se recompila.
+
 ## 0.3.5
 
 **English**

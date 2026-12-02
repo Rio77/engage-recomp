@@ -118,7 +118,10 @@ void engage_present_pace(void) {
     pthread_once(&timing_once, timing_init);
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static uint64_t deadline;
-    const uint64_t period = 1000000000ull / 30;
+    // with display-locked presentation (nvn/vulkan/present_timing.c): exactly the refreshes each frame stays up
+    extern uint64_t vkpt_frame_period_ns(void) __attribute__((weak));
+    uint64_t locked = vkpt_frame_period_ns ? vkpt_frame_period_ns() : 0;
+    const uint64_t period = locked > 25000000ull && locked < 42000000ull ? locked : 1000000000ull / 30;
     pthread_mutex_lock(&lock);
     if (atomic_load(&timing_hz) != 30) {
         deadline = 0;

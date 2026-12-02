@@ -1497,7 +1497,7 @@ void vk_frametime_note_present(uint64_t frame, uint64_t dt_ns) {
             ft_log_fp = fopen(path, "w");
             if (ft_log_fp) {
                 setvbuf(ft_log_fp, NULL, _IOLBF, 0);
-                fprintf(ft_log_fp, "frame,dt_ms,draws,passes,flushes,submit_cpu_ms,upload_kb,wait_ms\n");
+                fprintf(ft_log_fp, "frame,dt_ms,draws,passes,flushes,submit_cpu_ms,upload_kb,wait_ms,t_mono_ms\n");  // (t: CLOCK_MONOTONIC, as perf -k mono)
             } else {
                 LOG("[vk] failed to open LARECOMP_FRAMETIME_LOG='%s': %s\n", path, strerror(errno));
             }
@@ -1510,7 +1510,8 @@ void vk_frametime_note_present(uint64_t frame, uint64_t dt_ns) {
         uint64_t sc = __atomic_load_n(&cum_submit_cpu, __ATOMIC_RELAXED);
         uint64_t u = __atomic_load_n(&cum_upload_bytes, __ATOMIC_RELAXED);
         uint64_t w = __atomic_load_n(&cum_wait, __ATOMIC_RELAXED);
-        fprintf(ft_log_fp, "%llu,%.3f,%llu,%llu,%llu,%.3f,%.2f,%.3f\n",
+        extern uint64_t plat_now_ns(void);
+        fprintf(ft_log_fp, "%llu,%.3f,%llu,%llu,%llu,%.3f,%.2f,%.3f,%.3f\n",
                 (unsigned long long)frame,
                 dt_ns / 1e6,
                 (unsigned long long)(d - prev_draws),
@@ -1518,7 +1519,7 @@ void vk_frametime_note_present(uint64_t frame, uint64_t dt_ns) {
                 (unsigned long long)(f - prev_flushes),
                 (sc - prev_sub_cpu) / 1e6,
                 (u - prev_up) / 1024.0,
-                (w - prev_wait) / 1e6);
+                (w - prev_wait) / 1e6, plat_now_ns() / 1e6);
         prev_draws = d; prev_passes = p; prev_flushes = f;
         prev_sub_cpu = sc; prev_up = u; prev_wait = w;
     }

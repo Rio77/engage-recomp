@@ -407,6 +407,7 @@ test-vk-queue:
 	$(CC) $(NVN_TEST_CFLAGS) tools/test_copy_hazard.c -o $(B)/nvn-tests/test_copy_hazard && $(B)/nvn-tests/test_copy_hazard
 	$(CC) -O2 -Wall tools/test_stick_deadzone.c -lm -o $(B)/nvn-tests/test_stick_deadzone && $(B)/nvn-tests/test_stick_deadzone
 	$(CC) -O2 -Wall tools/test_rumble_mix.c -o $(B)/nvn-tests/test_rumble_mix && $(B)/nvn-tests/test_rumble_mix
+	$(CC) -O2 -Wall tools/test_present_hold.c -o $(B)/nvn-tests/test_present_hold && $(B)/nvn-tests/test_present_hold
 
 test-nvn-sanitizers:
 	@mkdir -p $(B)/nvn-san

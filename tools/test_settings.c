@@ -41,6 +41,7 @@ int main(void) {
         g_settings.pad_menu_combo = false;
         g_settings.upscaler = UPSCALE_INTEGER;
         g_settings.engage_fps = 30;
+        g_settings.smooth_portraits = true;
         settings_save();
         _exit(0);
     }
@@ -51,7 +52,9 @@ int main(void) {
     g_settings.pad_menu_combo = true;
     g_settings.upscaler = UPSCALE_BILINEAR;
     g_settings.engage_fps = 60;
+    g_settings.smooth_portraits = false;
     settings_load();
+    CHECK(g_settings.smooth_portraits == true);
     CHECK(g_settings.pad_menu_combo == false);
     CHECK(g_settings.upscaler == UPSCALE_INTEGER);
     CHECK(g_settings.engage_fps == 30);

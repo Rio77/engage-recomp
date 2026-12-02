@@ -74,6 +74,7 @@ typedef struct {
     int vibration;           // VIBRATION_*: combat hits (and the fishing minigame's own vibration)
     int vibration_strength;  // VIBRATION_NORMAL or VIBRATION_STRONG (percent of the base amplitudes)
     bool somniel_outfits;    // the outfit worn in Somniel also in combat, conversations and real-time scenes
+    bool smooth_portraits;   // unit info portraits at 60 FPS too (off: 30, as on the Switch; hle/model_halfrate.c)
     char rando_seed[128];  // active randomizer seed (rando/<name>/), empty = vanilla
 } Settings;
 

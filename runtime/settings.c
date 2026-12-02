@@ -159,6 +159,7 @@ void settings_load(void) {
         else if (!strcmp(key, "vibration_strength"))
             g_settings.vibration_strength = atoi(val) > VIBRATION_NORMAL ? VIBRATION_STRONG : VIBRATION_NORMAL;
         else if (!strcmp(key, "somniel_outfits")) g_settings.somniel_outfits = atoi(val) != 0;
+        else if (!strcmp(key, "smooth_portraits")) g_settings.smooth_portraits = atoi(val) != 0;
         else if (!strcmp(key, "move_360")) g_settings.move_360 = atoi(val) != 0;
         else if (!strcmp(key, "blur_removal")) g_settings.blur_removal = atoi(val) != 0;
         else if (!strcmp(key, "hide_hero_icon")) g_settings.hide_hero_icon = atoi(val) != 0;
@@ -229,6 +230,7 @@ void settings_save(void) {
     fprintf(f, "pad_menu_combo = %d\n", g_settings.pad_menu_combo);
     fprintf(f, "vibration = %s\nvibration_strength = %d\nsomniel_outfits = %d\n", g_settings.vibration ? "on" : "off",
             g_settings.vibration_strength, g_settings.somniel_outfits);
+    fprintf(f, "smooth_portraits = %d\n", g_settings.smooth_portraits);
     fprintf(f, "move_360 = %d\nblur_removal = %d\nhide_hero_icon = %d\n", g_settings.move_360, g_settings.blur_removal,
             g_settings.hide_hero_icon);
     static const char *const prompts[] = {"auto", "nintendo", "xbox", "playstation"};

@@ -69,6 +69,8 @@ static bool create_instance_ex(bool headless) {
         const char *const *sdl_ext = SDL_Vulkan_GetInstanceExtensions(&n_sdl);
         for (Uint32 i = 0; i < n_sdl && n_ext < 14; i++) ext[n_ext++] = sdl_ext[i];
     }
+    extern void vkpt_instance_exts(const char **ext, uint32_t *n, uint32_t cap);  // present_timing.c
+    if (!headless) vkpt_instance_exts(ext, &n_ext, 15);
     bool validate = getenv("LARECOMP_VK_VALIDATION") != NULL;
     if (validate) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
@@ -221,7 +223,6 @@ static bool create_device_ex(bool headless) {
         ext[n_ext++] = VK_KHR_MAP_MEMORY_2_EXTENSION_NAME;
     }
     g_fault_ext = fault;
-    free(ep);
 
     // features the backend relies on (all present on current desktop drivers)
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT dyn_vi_have = {
@@ -374,6 +375,10 @@ static bool create_device_ex(bool headless) {
          .queueCount = present_index + 1, .pQueuePriorities = priorities},
         {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.present_qfam,
          .queueCount = 1, .pQueuePriorities = priorities}};
+    extern void vkpt_device_exts(VkPhysicalDevice, const VkExtensionProperties *, uint32_t, const char **, uint32_t *, uint32_t,
+                                 void **);  // present_timing.c
+    if (!headless) vkpt_device_exts(g_vk.phys, ep, ne, ext, &n_ext, 24, &f.pNext);
+    free(ep);
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = other_family ? 2 : 1,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
     if (headless) {
@@ -381,6 +386,8 @@ static bool create_device_ex(bool headless) {
         if (r != VK_SUCCESS) { LOG("[vk] headless vkCreateDevice failed: %d\n", r); return false; }
     } else {
         VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
+        extern void vkpt_device_created(VkDevice);
+        vkpt_device_created(g_vk.dev);
     }
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
     vkGetDeviceQueue(g_vk.dev, g_vk.present_qfam, present_index, &g_vk.present_queue);
@@ -532,8 +539,12 @@ static void create_swapchain(void) {
         .preTransform = caps.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = present_mode(), .clipped = VK_TRUE,
         .oldSwapchain = old};
+    extern VkSwapchainCreateFlagsKHR vkpt_swapchain_flags(void);  // present_timing.c
+    ci.flags = vkpt_swapchain_flags();
     LOG("[present-mode] requested API mode %d (mailbox=1 immediate=0 fifo=2)\n", ci.presentMode);
     VK_CHECK(vkCreateSwapchainKHR(g_vk.dev, &ci, NULL, &g_vk.swapchain));
+    extern void vkpt_swapchain_created(VkSwapchainKHR);
+    vkpt_swapchain_created(g_vk.swapchain);
     for (uint32_t i = 0; i < g_vk.sc_count; i++) vkDestroyImageView(g_vk.dev, g_vk.sc_views[i], NULL);
     if (old) vkDestroySwapchainKHR(g_vk.dev, old, NULL);
     g_vk.sc_format = sf.format;
@@ -711,7 +722,12 @@ void vk_frame_end(const char *shot_path) {
     vk_submit_extra(cur_frame.acquired, done_sem[img], VK_NULL_HANDLE);
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &done_sem[img],
                            .swapchainCount = 1, .pSwapchains = &g_vk.swapchain, .pImageIndices = &img};
+    extern void vkpt_present_chain(VkPresentInfoKHR *), vkpt_after_present(VkSwapchainKHR),
+        vkpt_hold_before_present(VkSwapchainKHR);  // present_timing.c
+    vkpt_hold_before_present(g_vk.swapchain);
+    vkpt_present_chain(&pi);
     VkResult r = vkQueuePresentKHR(g_vk.present_queue, &pi);
+    vkpt_after_present(g_vk.swapchain);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) recreate_swapchain();
     cur_frame.ok = false;
     if (shot_path) {
