@@ -1,4 +1,6 @@
 // time:u / time:a / time:s
+#include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
 #include <time.h>
@@ -8,8 +10,34 @@
 
 static const uint8_t clock_uuid[16] = {0x4c, 0x41, 0x52, 0x65, 0x63, 0x6f, 0x6d, 0x70, 1, 2, 3, 4, 5, 6, 7, 8};
 
-static int64_t steady_seconds(void) { return (int64_t)(rt_ticks() / 19200000ull); }
 static int64_t unix_now(void) { return (int64_t)time(NULL); }
+
+// The steady clock is the console's RTC: it counts while the machine is off or suspended. The tick counter does neither, and
+// the game keeps steady times in its save (once-a-day amiibo limit), so steady = ticks + an offset taken from the host's
+// clock. Forwards only, whatever happens to the host's clock. ENGAGE_STEADY_RTC=0: the uptime (old behaviour).
+#define STEADY_EPOCH 1577836800ll  // 2020-01-01: far above any uptime kept in old saves, still fits an int
+static pthread_mutex_t steady_lock = PTHREAD_MUTEX_INITIALIZER;
+static int64_t steady_off_ns;
+static bool steady_known;
+static uint8_t *steady_shm;
+
+static int64_t ticks_ns(void) { return (int64_t)((__uint128_t)rt_ticks() * 10000 / 192); }
+static bool steady_update_locked(void) {
+    const char *e = getenv("ENGAGE_STEADY_RTC");
+    if (e && atoi(e) == 0) return false;
+    int64_t want = (unix_now() - STEADY_EPOCH) * 1000000000ll - ticks_ns();
+    if (steady_known && want <= steady_off_ns + 2000000000ll) return false;  // (whole seconds: up to 1 s of jitter)
+    steady_off_ns = want;
+    steady_known = true;
+    return true;
+}
+static int64_t steady_seconds(void) {
+    pthread_mutex_lock(&steady_lock);
+    if (!steady_known) steady_update_locked();
+    int64_t s = (ticks_ns() + steady_off_ns) / 1000000000ll;
+    pthread_mutex_unlock(&steady_lock);
+    return s;
+}
 
 static void write_system_context(uint8_t *p) {  // SystemClockContext (0x20)
     int64_t steady = steady_seconds();
@@ -18,12 +46,43 @@ static void write_system_context(uint8_t *p) {  // SystemClockContext (0x20)
     memcpy(p + 0x10, clock_uuid, 16);
 }
 
+// nn::util's lock-free cell: a counter, then two copies; readers use copy (counter & 1) and retry if the counter moved.
+static void shm_publish(uint8_t *cell, const void *v, size_t n) {
+    uint32_t next = *(uint32_t *)cell + 1;
+    memcpy(cell + 8 + (next & 1) * n, v, n);
+    __atomic_store_n((uint32_t *)cell, next, __ATOMIC_SEQ_CST);
+}
+static void shm_publish_clocks(uint8_t *m) {
+    uint8_t steady[0x18], sys[0x20];
+    memcpy(steady, &steady_off_ns, 8);
+    memcpy(steady + 8, clock_uuid, 16);
+    shm_publish(m, steady, sizeof steady);
+    write_system_context(sys);
+    shm_publish(m + 0x38, sys, sizeof sys);
+    shm_publish(m + 0x80, sys, sizeof sys);
+}
+
+// Called about once a second (vsync thread): after the machine was suspended the offset has moved.
+void time_sync(void) {
+    pthread_mutex_lock(&steady_lock);
+    bool moved = steady_known && steady_update_locked();
+    uint8_t *m = moved ? steady_shm : NULL;
+    if (m) {
+        pthread_mutex_unlock(&steady_lock);
+        shm_publish_clocks(m);  // (only this thread publishes after the mapping)
+        LOG("[time] steady clock moved forward (suspended?)\n");
+        return;
+    }
+    pthread_mutex_unlock(&steady_lock);
+}
+
 static void time_shmem_map(KSharedMem *s) {
     uint8_t *m = (uint8_t *)(uintptr_t)s->guest_addr;
+    (void)steady_seconds();
     LOG("[time] shared memory mapped at %llx\n", (unsigned long long)s->guest_addr);
     // 0x00: LockFreeAtomicType<SteadyClockContext{u64 internal_offset, uuid}>
     *(uint32_t *)m = 0;
-    *(uint64_t *)(m + 0x08) = 0;
+    *(int64_t *)(m + 0x08) = steady_off_ns;
     memcpy(m + 0x10, clock_uuid, 16);
     // 0x38 local system clock, 0x80 network system clock
     *(uint32_t *)(m + 0x38) = 0;
@@ -33,6 +92,9 @@ static void time_shmem_map(KSharedMem *s) {
     // 0xC8 automatic correction enabled
     *(uint32_t *)(m + 0xC8) = 0;
     m[0xCC] = 0;
+    pthread_mutex_lock(&steady_lock);
+    steady_shm = m;
+    pthread_mutex_unlock(&steady_lock);
 }
 
 static void system_clock(Service *s, IpcReq *req, IpcResp *resp) {
@@ -103,7 +165,14 @@ static void timezone_service(Service *s, IpcReq *req, IpcResp *resp) {
 }
 
 static uint32_t g_shmem_handle;
-RT_ON_RESET(time_reset) { g_shmem_handle = 0; }
+RT_ON_RESET(time_reset) {
+    g_shmem_handle = 0;
+    pthread_mutex_lock(&steady_lock);
+    steady_shm = NULL;
+    steady_known = false;
+    steady_off_ns = 0;
+    pthread_mutex_unlock(&steady_lock);
+}
 
 static void static_service(Service *s, IpcReq *req, IpcResp *resp) {
     (void)s;

@@ -276,7 +276,7 @@ def compile_tests(work, bodies, jobs, cflags):
         with open(path, 'w') as f:
             f.write('#include "cpu.h"\n')
             for k in range(j * per, min(len(bodies), (j + 1) * per)):
-                f.write(f'void t{k}(Cpu *c) {{ {bodies[k]} }}\n')
+                f.write(f'void t{k}(CPU_ARG) {{ {bodies[k]} }}\n')
         srcs.append(path)
     with open(os.path.join(work, 'table.c'), 'w') as f:
         f.write('#include "cpu.h"\n')

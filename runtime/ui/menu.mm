@@ -617,6 +617,29 @@ static void tab_game(void) {
                    "The console language the game is told, which picks its text language (the voice language is in "
                    "the game's own settings). Restart the game after changing."))
         settings_save();
+    // Extras: runtime/hle/rumble.c; the outfit rule lives in the generated game code (tools/patches.py)
+    opt_section("Extras");
+    {
+        bool vib = g_settings.vibration != VIBRATION_OFF;
+        if (opt_toggle("Vibration", &vib, false,
+                       "The controller vibrates with every hit in battle (a softer pulse when it is guarded). The "
+                       "fishing minigame's own vibration plays too.")) {
+            g_settings.vibration = vib ? VIBRATION_ON : VIBRATION_OFF;
+            settings_save();
+        }
+        static const char *const strengths[] = {"Normal", "Strong"};
+        int strong = g_settings.vibration_strength > VIBRATION_NORMAL;
+        if (!vib) opt_disable_next();
+        if (opt_choice("Vibration strength", &strong, strengths, 2, 0, "How strong the vibration is.")) {
+            g_settings.vibration_strength = strong ? VIBRATION_STRONG : VIBRATION_NORMAL;
+            settings_save();
+        }
+        if (opt_toggle("Somniel outfits everywhere", &g_settings.somniel_outfits, false,
+                       "The outfit a unit wears in Somniel (Accessories) is also worn in battle, conversations, "
+                       "supports and real-time scenes, not only in Somniel. Engaged units keep their Engage attire. "
+                       "Takes effect from the next battle or scene."))
+            settings_save();
+    }
     // Amiibo (Amiibo/ folder next to the game): runtime/services/nfp.c
     opt_section("Amiibo");
     {

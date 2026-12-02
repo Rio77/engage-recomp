@@ -172,13 +172,91 @@ void plat_sleep_until_ns(uint64_t t) {
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
 }
 
+static bool thread_prio_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("ENGAGE_THREAD_PRIO");
+        on = (!e || atoi(e) != 0) ? 1 : 0;
+    }
+    return on != 0;
+}
+
+static bool rtkit_make_realtime(uint64_t tid, uint32_t prio) {
+    typedef void DBusConnection;
+    typedef void DBusMessage;
+    typedef struct { const char *name, *message; void *dummy1; unsigned int dummy2; void *dummy3; } DBusError;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static void *lib;
+    static int probed;
+    pthread_mutex_lock(&mu);
+    if (!probed) {
+        probed = 1;
+        lib = dlopen("libdbus-1.so.3", RTLD_LAZY);
+        if (lib) {
+            int (*threads_init)(void) = dlsym(lib, "dbus_threads_init_default");
+            if (threads_init) threads_init();
+        }
+    }
+    void *dl = lib;
+    pthread_mutex_unlock(&mu);
+    if (!dl) return false;
+    DBusConnection *(*bus_get)(int, DBusError *) = dlsym(dl, "dbus_bus_get");
+    void (*err_init)(DBusError *) = dlsym(dl, "dbus_error_init");
+    void (*err_free)(DBusError *) = dlsym(dl, "dbus_error_free");
+    int (*err_set)(const DBusError *) = dlsym(dl, "dbus_error_is_set");
+    DBusMessage *(*msg_call)(const char *, const char *, const char *, const char *) = dlsym(dl, "dbus_message_new_method_call");
+    int (*msg_args)(DBusMessage *, int, ...) = dlsym(dl, "dbus_message_append_args");
+    DBusMessage *(*conn_send_wait)(DBusConnection *, DBusMessage *, int, DBusError *) =
+        dlsym(dl, "dbus_connection_send_with_reply_and_block");
+    void (*msg_unref)(DBusMessage *) = dlsym(dl, "dbus_message_unref");
+    void (*conn_unref)(DBusConnection *) = dlsym(dl, "dbus_connection_unref");
+    if (!bus_get || !err_init || !err_free || !err_set || !msg_call || !msg_args ||
+        !conn_send_wait || !msg_unref || !conn_unref)
+        return false;
+
+    DBusError err;
+    err_init(&err);
+    // DBUS_BUS_SYSTEM == 1, DBUS_TYPE_UINT64 == 't' (116), DBUS_TYPE_UINT32 == 'u' (117), DBUS_TYPE_INVALID == 0
+    DBusConnection *conn = bus_get(1, &err);
+    if (!conn || err_set(&err)) {
+        err_free(&err);
+        if (conn) conn_unref(conn);
+        return false;
+    }
+    DBusMessage *msg = msg_call("org.freedesktop.RealtimeKit1", "/org/freedesktop/RealtimeKit1",
+                                "org.freedesktop.RealtimeKit1", "MakeThreadRealtime");
+    bool ok = false;
+    if (msg) {
+        if (msg_args(msg, (int)'t', &tid, (int)'u', &prio, 0)) {
+            DBusMessage *reply = conn_send_wait(conn, msg, 250, &err);
+            if (reply && !err_set(&err)) ok = true;
+            if (reply) msg_unref(reply);
+            err_free(&err);
+        }
+        msg_unref(msg);
+    }
+    conn_unref(conn);
+    return ok;
+}
+
 // Real-time scheduling where the user may have it (rtkit / limits.conf), else just a higher priority: keeps the
 // vsync thread on time while the guest threads load every core.
 void plat_thread_realtime(uint64_t period_ns) {
     (void)period_ns;
+    if (!thread_prio_on()) return;
     struct sched_param sp = {.sched_priority = 1};
     if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) == 0) return;
+    if (rtkit_make_realtime((uint64_t)gettid(), 1)) return;
     setpriority(PRIO_PROCESS, (id_t)gettid(), -10);  // (per thread on Linux; fails quietly without CAP_SYS_NICE)
+}
+
+void plat_thread_idle(void) {
+    if (!thread_prio_on()) return;
+#ifdef SCHED_IDLE
+    struct sched_param sp = {.sched_priority = 0};
+    if (sched_setscheduler(0, SCHED_IDLE, &sp) == 0) return;
+#endif
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 19);
 }
 
 // ---- process

@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
+import tempfile
 import uuid
 
 
@@ -82,7 +84,7 @@ class Installation:
         if self.root == Path('/') or self.root == Path.home().resolve():
             raise InstallError('Choose a dedicated Engage installation folder.')
         self.root.mkdir(parents=True, exist_ok=True)
-        for name in ('apps', 'Amiibo', '.installer-work', '.recovery'):
+        for name in ('apps', 'Amiibo', 'runtime', '.installer-work', '.recovery'):
             p = self.root / name
             if p.is_symlink():
                 raise InstallError(f'Unsafe installation folder: {name}')
@@ -147,6 +149,61 @@ class Installation:
             return target
         finally:
             temporary.unlink(missing_ok=True)
+
+    def install_runtime(self, app_path, app_hash):
+        """Extract the packaged AppImage runtime once under <root>/runtime for direct launch."""
+        app_path = Path(app_path).resolve()
+        runtime_dir = self.root / 'runtime'
+        if runtime_dir.is_symlink():
+            raise InstallError('Unsafe installation folder: runtime')
+        stamp = runtime_dir / '.runtime-digest'
+        apprun = runtime_dir / 'AppRun'
+        if stamp.is_file() and apprun.is_file():
+            try:
+                if stamp.read_text(encoding='ascii').strip() == app_hash:
+                    return True
+            except OSError:
+                pass
+        try:
+            with app_path.open('rb') as f:
+                magic = f.read(4)
+            if magic[:4] != b'\x7fELF' and magic[:2] != b'#!':
+                return False
+        except OSError:
+            return False
+        work_parent = self.root / '.installer-work'
+        work_parent.mkdir(exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix='runtime-', dir=work_parent))
+        old_dir = work_parent / ('runtime-old-' + uuid.uuid4().hex)
+        try:
+            proc = subprocess.run(
+                [str(app_path), '--appimage-extract'],
+                cwd=stage,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=300,
+            )
+            extracted = stage / 'squashfs-root'
+            if proc.returncode != 0 or not (extracted / 'AppRun').is_file():
+                return False
+            (extracted / 'AppRun').chmod((extracted / 'AppRun').stat().st_mode | 0o111)
+            (extracted / '.runtime-digest').write_text(app_hash + '\n', encoding='ascii')
+            if runtime_dir.exists():
+                os.replace(runtime_dir, old_dir)
+            try:
+                os.replace(extracted, runtime_dir)
+            except Exception:
+                if old_dir.exists() and not runtime_dir.exists():
+                    os.replace(old_dir, runtime_dir)
+                raise
+            sync_dir(self.root)
+            return True
+        except (OSError, subprocess.SubprocessError):
+            return False
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+            shutil.rmtree(old_dir, ignore_errors=True)
 
     def commit(self, token, app_hash, version, failpoint=lambda _: None):
         """Caller holds lock and has verified the complete staged game build."""

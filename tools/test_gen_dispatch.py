@@ -120,7 +120,7 @@ class ComputedBranchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             generated = Path(tmp)
             (generated / 'main_table.c').write_text(
-                f'void f_{self.entry:x}(Cpu *c);\nvoid f_{current_slice_end:x}(Cpu *c);\n')
+                f'void f_{self.entry:x}(CPU_REF);\nvoid f_{current_slice_end:x}(CPU_REF);\n')
             with patch.multiple(reemit, KNOWN_EXTENTS={}, EXPLICIT_EXTENTS={}), \
                     patch.object(reemit, 'unwind_extents', return_value={0x1000: 0x1080}):
                 switches, _ = reemit.split_switches(self.module, generated)
@@ -128,6 +128,68 @@ class ComputedBranchTests(unittest.TestCase):
         self.assertEqual(switches, {self.entry: self.module.hi})
         _, _, tables = self.module.scan(self.entry, switches[self.entry])
         self.assertEqual(tables[self.entry + 0x18], [self.entry + 0x30, self.entry + 0x70])
+
+    def emit(self, *words):
+        self.load_words(*words)
+        labels, _, tables = self.module.scan(self.entry, self.module.hi)
+        return self.module.emit_function(self.entry, self.module.hi, labels, tables, {})
+
+    def test_loop_without_calls_accesses_guest_memory_with_volatile(self):
+        body = self.emit(
+            0xB9400008,  # 0x1000: ldr w8, [x0]
+            0xB9000009,  # 0x1004: str w9, [x0]
+            0x35FFFFC8,  # 0x1008: cbnz w8, 0x1000
+            0xB9400408,  # 0x100c: ldr w8, [x0, #4]   (outside the loop)
+            0xD65F03C0,  # 0x1010: ret
+        )
+        text = '\n'.join(body)
+        loop, rest = text.split('goto L_7000001000;')
+        self.assertIn('LDV32(', loop)
+        self.assertIn('STV32(', loop)
+        self.assertNotIn('RT_LOOP', loop)
+        self.assertIn(' LD32(', rest)
+        self.assertNotIn('LDV', rest)
+
+    def test_loop_with_a_call_keeps_the_barrier(self):
+        body = self.emit(
+            0xB9400008,  # 0x1000: ldr w8, [x0]
+            0x94000003,  # 0x1004: bl 0x1010
+            0x35FFFFC8,  # 0x1008: cbnz w8, 0x1000
+            0xD65F03C0,  # 0x100c: ret
+            0xD65F03C0,  # 0x1010: ret
+        )
+        text = '\n'.join(body)
+        self.assertIn('RT_LOOP(); goto L_7000001000;', text)
+        self.assertNotIn('LDV', text)
+
+    def test_loop_with_an_operation_of_unknown_effect_keeps_the_barrier(self):
+        body = self.emit(
+            0x885FFC08,  # 0x1000: ldaxr w8, [x0]   (a helper that reads guest memory, not a plain load)
+            0x35FFFFE8,  # 0x1004: cbnz w8, 0x1000
+            0xD65F03C0,  # 0x1008: ret
+        )
+        self.assertIn('RT_LOOP(); goto L_7000001000;', '\n'.join(body))
+
+    def test_jump_to_itself_and_overlapping_loops(self):
+        body = self.emit(
+            0xB9400008,  # 0x1000: ldr w8, [x0]
+            0xB940040A,  # 0x1004: ldr w10, [x0, #4]
+            0x35FFFFEA,  # 0x1008: cbnz w10, 0x1004  (inner, no call)
+            0x94000003,  # 0x100c: bl 0x1018
+            0x35FFFF88,  # 0x1010: cbnz w8, 0x1000   (outer, has a call)
+            0xD65F03C0,  # 0x1014: ret
+            0xD65F03C0,  # 0x1018: ret
+        )
+        text = '\n'.join(body)
+        self.assertIn('{ goto L_7000001004; }', text)
+        self.assertIn('RT_LOOP(); goto L_7000001000;', text)
+        self.assertEqual(text.count('LDV32('), 1)
+
+    def test_backward_tail_jump_keeps_the_barrier(self):
+        self.load_words(0xD503201F, 0xD65F03C0, 0xB9400008, 0x17FFFFFD)  # nop; ret; ldr w8, [x0]; b 0x1000
+        self.module.hi = self.entry + 16
+        body = self.module.emit_function(self.entry + 8, self.module.hi, {self.entry + 8}, {}, {})
+        self.assertIn('RT_LOOP(); __attribute__((musttail)) return f_7000001000(c);', '\n'.join(body))
 
     def test_emitter_rejects_table_target_outside_function(self):
         br = self.load_words(0xD61F0140)

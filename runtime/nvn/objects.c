@@ -373,6 +373,12 @@ NVN(nvnQueueSubmitCommands) {
 NVN(nvnQueueFlush) {
     (void)c;
 #ifndef __APPLE__
+    static int coalesce = -1;
+    if (coalesce < 0) {
+        const char *e = getenv("ENGAGE_COALESCE_FLUSH");
+        coalesce = (!e || atoi(e) != 0) ? 1 : 0;
+    }
+    if (coalesce) return;
     extern bool vk_batch_submits_on(void) __attribute__((weak));
     extern void renderer_submit(void) __attribute__((weak));
     if (vk_batch_submits_on && renderer_submit && vk_batch_submits_on()) renderer_submit();

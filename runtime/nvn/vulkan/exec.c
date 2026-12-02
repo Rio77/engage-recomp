@@ -19,6 +19,7 @@
 
 #include "../../guest_mem.h"
 #include "../../kernel.h"
+#include "copy_hazard.h"
 #include "shaders.h"
 #include "vk.h"
 #include "../output_scale.h"
@@ -42,7 +43,19 @@ static uint64_t prof_submit_cpu;
 static int prof = -1;
 static uint64_t prof_exec, prof_draw, prof_sets, prof_vtx, prof_submit, prof_pre, prof_key, prof_dyn, prof_tex, prof_up, prof_gpu;
 static VkQueryPool prof_qp;
-static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
+static uint64_t cum_exec, cum_wait, cum_draws, cum_submits, cum_passes, cum_upload_bytes, cum_submit_cpu;  // (profiling) never reset: hitch + frametime log
+static int ft_log_on = -1;
+static FILE *ft_log_fp;
+static pthread_mutex_t ft_log_lock = PTHREAD_MUTEX_INITIALIZER;
+static inline bool ft_enabled(void) {
+    int on = __atomic_load_n(&ft_log_on, __ATOMIC_RELAXED);
+    if (__builtin_expect(on < 0, 0)) {
+        const char *p = getenv("LARECOMP_FRAMETIME_LOG");
+        on = (p && p[0]) ? 1 : 0;
+        __atomic_store_n(&ft_log_on, on, __ATOMIC_RELAXED);
+    }
+    return on != 0;
+}
 static uint32_t prof_end_line[4096];  // passes ended, by the exec.c line that ended them (0: submit / present)
 uint64_t prof_views_created;  // textures.c vk_image_view cache misses
 uint64_t prof_up_ns = ~0ull;  // textures.c upload checks (~0: profiling off)
@@ -499,11 +512,17 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
 #ifdef __linux__
         struct timespec cpu_time;
         uint64_t cpu0 = 0;
-        if (prof) { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_time); cpu0 = (uint64_t)cpu_time.tv_sec * 1000000000ull + cpu_time.tv_nsec; }
+        bool measure_cpu = prof || ft_enabled();
+        if (measure_cpu) { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_time); cpu0 = (uint64_t)cpu_time.tv_sec * 1000000000ull + cpu_time.tv_nsec; }
 #endif
         VkResult sr = vkQueueSubmit2(g_vk.queue, 1, &si, VK_NULL_HANDLE);
 #ifdef __linux__
-        if (prof) { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_time); prof_submit_cpu += (uint64_t)cpu_time.tv_sec * 1000000000ull + cpu_time.tv_nsec - cpu0; }
+        if (measure_cpu) {
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_time);
+            uint64_t dcpu = (uint64_t)cpu_time.tv_sec * 1000000000ull + cpu_time.tv_nsec - cpu0;
+            if (prof) prof_submit_cpu += dcpu;
+            __atomic_fetch_add(&cum_submit_cpu, dcpu, __ATOMIC_RELAXED);
+        }
 #endif
         if (sr == VK_ERROR_DEVICE_LOST) vk_devlost_dump();
         VK_CHECK(sr);
@@ -514,7 +533,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     pthread_mutex_unlock(&seq_lock);
     cur_sub = (cur_sub + 1) % SUBS;
     stat_flushes++;
-    cum_submits++;
+    __atomic_fetch_add(&cum_submits, 1, __ATOMIC_RELAXED);
     ring_retire();
     vk_collect_dead();
 }
@@ -533,11 +552,24 @@ static void backend_mu_init(void) {
     pthread_mutex_init(&backend_mu, &a);
     pthread_mutexattr_destroy(&a);
 }
+static _Thread_local int backend_lock_depth;
 void vk_backend_lock(void) {
     pthread_once(&backend_mu_once, backend_mu_init);
     pthread_mutex_lock(&backend_mu);
+    backend_lock_depth++;
 }
-void vk_backend_unlock(void) { pthread_mutex_unlock(&backend_mu); }
+void vk_backend_unlock(void) {
+    backend_lock_depth--;
+    pthread_mutex_unlock(&backend_mu);
+}
+
+// The work queue's worker needs the backend lock: a thread that owns it can never wait for the queue to empty.
+// ENGAGE_DRAIN_GUARD=0: it waits anyway (old behaviour, deadlocks when the queue is busy).
+static bool drain_guard_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("ENGAGE_DRAIN_GUARD"); on = (e && atoi(e) == 0) ? 0 : 1; }
+    return on != 0;
+}
 
 void renderer_submit_now(void) {
     vk_backend_lock();
@@ -548,23 +580,29 @@ void renderer_submit_now(void) {
 // ---- Phase 2: Dedicated asynchronous Vulkan execution & submission worker ----
 // Offloads exec_list recording, descriptor updates, texture uploads, and vkQueueSubmit2
 // off the guest CPU thread while strictly preserving NVN FIFO submission/fence ordering.
-typedef enum { VK_WORK_EXEC = 1, VK_WORK_SUBMIT = 2, VK_WORK_FENCE = 3 } VkWorkKind;
+typedef enum { VK_WORK_EXEC = 1, VK_WORK_SUBMIT = 2, VK_WORK_FENCE = 3, VK_WORK_PRESENT = 4 } VkWorkKind;
 typedef struct {
     VkWorkKind kind;
     uint64_t handle;
     const void *commands;
     uint64_t token;
     uint64_t epoch;
+    NvnTexture *pres_tex;
+    int pres_crop[4];
+    uint32_t pres_w, pres_h;
+    bool pres_menu_test;
 } VkWorkItem;
 
 #define VK_WORK_CAP 2048u
 static VkWorkItem vk_work_q[VK_WORK_CAP];
 static uint32_t vk_work_head, vk_work_tail, vk_work_count;
 static bool vk_work_busy;
+static uint64_t vk_present_enqueued, vk_present_done;
 static pthread_mutex_t vk_work_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t vk_work_not_empty = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t vk_work_not_full = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t vk_work_idle_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t vk_work_present_cv = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t vk_work_fence_cv;
 static pthread_once_t vk_work_once = PTHREAD_ONCE_INIT;
 static _Thread_local bool vk_in_worker;
@@ -578,6 +616,15 @@ bool vk_async_submit_on(void) {
     if (on < 0) {
         const char *e = getenv("ENGAGE_VK_ASYNC_SUBMIT");
         on = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return on != 0;
+}
+
+static bool present_async_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("ENGAGE_PRESENT_ASYNC");
+        on = (e && atoi(e) == 0) ? 0 : 1;
     }
     return on != 0;
 }
@@ -611,6 +658,15 @@ static void *vk_work_loop(void *arg) {
             pthread_mutex_lock(&vk_work_mu);
             pthread_cond_broadcast(&vk_work_fence_cv);
             pthread_mutex_unlock(&vk_work_mu);
+        } else if (item.kind == VK_WORK_PRESENT) {
+            vk_backend_lock();
+            vk_present_worker_exec(item.pres_tex, item.pres_crop, item.pres_w, item.pres_h,
+                                   item.token, item.pres_menu_test);
+            vk_backend_unlock();
+            pthread_mutex_lock(&vk_work_mu);
+            vk_present_done++;
+            pthread_cond_broadcast(&vk_work_present_cv);
+            pthread_mutex_unlock(&vk_work_mu);
         }
     }
     return NULL;
@@ -640,7 +696,7 @@ static void vk_work_push(const VkWorkItem *item) {
 }
 
 void vk_async_drain(void) {
-    if (vk_in_worker) return;
+    if (vk_in_worker || (backend_lock_depth > 0 && drain_guard_on())) return;
     pthread_once(&vk_work_once, vk_work_init);
     pthread_mutex_lock(&vk_work_mu);
     while (vk_work_count > 0 || vk_work_busy) pthread_cond_wait(&vk_work_idle_cv, &vk_work_mu);
@@ -649,8 +705,38 @@ void vk_async_drain(void) {
 
 bool vk_async_enqueue_fence(uint64_t guest, uint64_t token, uint64_t epoch) {
     if (!vk_async_submit_on() || vk_in_worker) return false;
-    VkWorkItem item = {VK_WORK_FENCE, guest, NULL, token, epoch};
+    VkWorkItem item = {.kind = VK_WORK_FENCE, .handle = guest, .token = token, .epoch = epoch};
     vk_work_push(&item);
+    return true;
+}
+
+bool vk_async_enqueue_present(NvnTexture *t, const int crop[4], uint32_t tex_w, uint32_t tex_h,
+                              uint64_t frame_idx, bool open_menu_test) {
+    if (!vk_async_submit_on() || !present_async_on() || vk_in_worker) return false;
+    pthread_once(&vk_work_once, vk_work_init);
+    pthread_mutex_lock(&vk_work_mu);
+    while ((vk_present_enqueued - vk_present_done) >= 1 || vk_work_count == VK_WORK_CAP) {
+        if ((vk_present_enqueued - vk_present_done) >= 1)
+            pthread_cond_wait(&vk_work_present_cv, &vk_work_mu);
+        else
+            pthread_cond_wait(&vk_work_not_full, &vk_work_mu);
+    }
+    VkWorkItem item = {
+        .kind = VK_WORK_PRESENT,
+        .token = frame_idx,
+        .pres_tex = t,
+        .pres_w = tex_w,
+        .pres_h = tex_h,
+        .pres_menu_test = open_menu_test,
+    };
+    if (crop) memcpy(item.pres_crop, crop, sizeof item.pres_crop);
+    else item.pres_crop[0] = item.pres_crop[1] = item.pres_crop[2] = item.pres_crop[3] = -1;
+    vk_work_q[vk_work_tail] = item;
+    vk_work_tail = (vk_work_tail + 1u) % VK_WORK_CAP;
+    vk_work_count++;
+    vk_present_enqueued++;
+    pthread_cond_signal(&vk_work_not_empty);
+    pthread_mutex_unlock(&vk_work_mu);
     return true;
 }
 
@@ -805,7 +891,7 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
 // 64 MB host-visible chunks (device-local when the GPU exposes resizable BAR); a chunk is reused once every
 // submission that allocated from it has completed.
 #define CHUNK_SIZE (64ull << 20)
-typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq; } Chunk;
+typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq, birth_seq; uint32_t gen; } Chunk;
 static Chunk *chunks;
 static int nchunks, active = -1;
 
@@ -813,6 +899,7 @@ static int new_chunk(uint64_t size) {
     chunks = realloc(chunks, (nchunks + 1) * sizeof *chunks);
     Chunk *c = &chunks[nchunks];
     memset(c, 0, sizeof *c);
+    c->gen = 1;
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
                              .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                                       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -835,7 +922,34 @@ static int new_chunk(uint64_t size) {
 
 static void ring_retire(void) {}  // chunks are recycled lazily in vk_transient
 
-VkSpan vk_transient(uint64_t size, uint64_t align) {
+static bool ubo_persist_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("ENGAGE_UBO_PERSIST");
+        on = (!e || atoi(e) != 0) ? 1 : 0;
+    }
+    return on != 0;
+}
+
+static bool ubo_watch_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("ENGAGE_UBO_WRITE_WATCH");
+        on = (e && atoi(e) != 0) ? 1 : 0;
+    }
+    return on != 0;
+}
+
+static bool vk_chunk_alive_and_pin(uint32_t idx, uint32_t gen) {
+    if (idx >= (uint32_t)nchunks || !gen || chunks[idx].gen != gen) return false;
+    if (nchunks >= 4 && (int)idx != active &&
+        (submit_seq > chunks[idx].birth_seq + 16 || chunks[idx].seq + 2 < submit_seq))
+        return false;
+    chunks[idx].seq = vk_pending_seq();
+    return true;
+}
+
+static VkSpan vk_transient_ex(uint64_t size, uint64_t align, uint32_t *out_idx, uint32_t *out_gen) {
     if (align < 16) align = 16;
     uint64_t pending = vk_pending_seq();
     if (active >= 0) {
@@ -845,19 +959,35 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
             c->used = off + size;
             c->seq = pending;
             stat_upload_bytes += size;
+            __atomic_fetch_add(&cum_upload_bytes, size, __ATOMIC_RELAXED);
+            if (out_idx) *out_idx = (uint32_t)active;
+            if (out_gen) *out_gen = c->gen;
             return (VkSpan){c->buf, off, c->ptr + off};
         }
+        c->birth_seq = submit_seq;
     }
     uint64_t done = vk_completed_seq();
     int pick = -1;
     for (int i = 0; i < nchunks; i++)
         if (i != active && chunks[i].seq <= done && chunks[i].size >= size) { pick = i; break; }
     if (pick < 0) pick = new_chunk(size > CHUNK_SIZE ? size : CHUNK_SIZE);
+    else {
+        chunks[pick].gen++;
+        if (!chunks[pick].gen) chunks[pick].gen = 1;
+    }
     active = pick;
     chunks[pick].used = size;
     chunks[pick].seq = pending;
+    chunks[pick].birth_seq = submit_seq;
     stat_upload_bytes += size;
+    __atomic_fetch_add(&cum_upload_bytes, size, __ATOMIC_RELAXED);
+    if (out_idx) *out_idx = (uint32_t)pick;
+    if (out_gen) *out_gen = chunks[pick].gen;
     return (VkSpan){chunks[pick].buf, 0, chunks[pick].ptr};
+}
+
+VkSpan vk_transient(uint64_t size, uint64_t align) {
+    return vk_transient_ex(size, align, NULL, NULL);
 }
 
 // GPU -> CPU copies: the ring is write-combined (often device-local over the BAR), where CPU reads crawl (a
@@ -881,10 +1011,15 @@ VkSpan vk_readback(uint64_t size) {
     return (VkSpan){buf, 0, ptr};
 }
 
-VkSpan vk_transient_copy(const void *data, uint64_t size, uint64_t align) {
-    VkSpan s = vk_transient(size ? size : 16, align);
+static VkSpan vk_transient_copy_ex(const void *data, uint64_t size, uint64_t align,
+                                   uint32_t *out_idx, uint32_t *out_gen) {
+    VkSpan s = vk_transient_ex(size ? size : 16, align, out_idx, out_gen);
     if (size) memcpy(s.ptr, data, size);
     return s;
+}
+
+VkSpan vk_transient_copy(const void *data, uint64_t size, uint64_t align) {
+    return vk_transient_copy_ex(data, size, align, NULL, NULL);
 }
 
 // Per-draw constants that usually repeat within a submission (scale table, tint, driver constants):
@@ -912,42 +1047,64 @@ static void hash_words2(const void *p, size_t n, uint64_t *out_h1, uint64_t *out
 }
 #define DEDUPE_SETS 128
 #define DEDUPE_WAYS 4
-static VkSpan copy_dedupe(int slot, const void *data, uint64_t size, uint64_t align) {
-    static struct { uint64_t seq, size, h; int slot; uint8_t data[0x800]; VkSpan span; } tab[DEDUPE_SETS][DEDUPE_WAYS];
+static uint64_t gcopy_gen;      // bumped on hard reset (exec_reset)
+static VkSpan copy_dedupe_ex(int slot, const void *data, uint64_t size, uint64_t align,
+                               uint32_t *out_cidx, uint32_t *out_cgen) {
+    static struct { uint64_t seq, gen, size, h; uint32_t cidx, cgen; int slot; uint8_t data[0x800]; VkSpan span; } tab[DEDUPE_SETS][DEDUPE_WAYS];
     static uint8_t rr[DEDUPE_SETS];
     uint64_t seq = vk_pending_seq();
-    if (size > sizeof tab[0][0].data) return vk_transient_copy(data, size, align);
+    bool persist = ubo_persist_on();
+    if (size > sizeof tab[0][0].data) return vk_transient_copy_ex(data, size, align, out_cidx, out_cgen);
     uint64_t h = hash_words(0xcbf29ce484222325ull ^ ((uint64_t)slot * 0x9E3779B97F4A7C15ull) ^ size, data, size);
     uint32_t set = (uint32_t)(h ^ (h >> 17) ^ (h >> 33)) & (DEDUPE_SETS - 1);
     int way = -1;
     for (int w = 0; w < DEDUPE_WAYS; w++) {
-        if (tab[set][w].seq == seq && tab[set][w].slot == slot && tab[set][w].size == size && tab[set][w].h == h &&
+        bool alive = tab[set][w].gen == gcopy_gen &&
+                     (persist ? vk_chunk_alive_and_pin(tab[set][w].cidx, tab[set][w].cgen) : (tab[set][w].seq == seq));
+        if (alive && tab[set][w].slot == slot && tab[set][w].size == size && tab[set][w].h == h &&
             !memcmp(tab[set][w].data, data, size)) {
+            tab[set][w].seq = seq;
+            if (out_cidx) *out_cidx = tab[set][w].cidx;
+            if (out_cgen) *out_cgen = tab[set][w].cgen;
             return tab[set][w].span;
         }
-        if (way < 0 && tab[set][w].seq != seq) way = w;
+        if (way < 0 && !alive) way = w;
     }
     if (way < 0) way = rr[set]++ & (DEDUPE_WAYS - 1);
-    VkSpan s = vk_transient_copy(data, size, align);
+    uint32_t cidx = 0, cgen = 0;
+    VkSpan s = vk_transient_copy_ex(data, size, align, &cidx, &cgen);
     tab[set][way].seq = seq;
+    tab[set][way].gen = gcopy_gen;
+    tab[set][way].cidx = cidx;
+    tab[set][way].cgen = cgen;
     tab[set][way].slot = slot;
     tab[set][way].size = size;
     tab[set][way].h = h;
     memcpy(tab[set][way].data, data, size);
     tab[set][way].span = s;
+    if (out_cidx) *out_cidx = cidx;
+    if (out_cgen) *out_cgen = cgen;
     return s;
 }
+static VkSpan copy_dedupe(int slot, const void *data, uint64_t size, uint64_t align) {
+    return copy_dedupe_ex(slot, data, size, align, NULL, NULL);
+}
 
-// Guest memory copied once per submission: draws binding unchanged ranges across command lists share the copy.
+// Guest memory copied once per submission: draws binding unchanged ranges across command lists/submits share the copy.
 #define GCOPY_SETS 1024
 #define GCOPY_WAYS 4
-typedef struct { uint64_t addr, size, seq, h1, h2; uint32_t list_gen; bool valid_full; VkSpan span; } GCopyEnt;
+typedef struct {
+    uint64_t addr, size, seq, gen, h1, h2;
+    uint32_t list_gen, cidx, cgen, wgen;
+    bool valid_full;
+    VkSpan span;
+} GCopyEnt;
 static GCopyEnt gcopy[GCOPY_SETS][GCOPY_WAYS];
 static uint8_t gcopy_rr[GCOPY_SETS];
-static uint64_t gcopy_gen;      // bumped on hard reset (exec_reset)
 static uint32_t gcopy_list_gen = 1;  // bumped at list boundaries / UBO updates to trigger RAM recheck
 static void guest_copy_flush(void) { gcopy_list_gen++; }
 static void guest_copy_hard_reset(void) { gcopy_gen++; gcopy_list_gen = 1; }
+int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
 static VkSpan guest_copy(uint64_t addr, uint64_t size) {
     if (!size) size = 16;
     if (!addr) {
@@ -955,27 +1112,42 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size) {
         memset(z.ptr, 0, size);
         return z;
     }
+    bool persist = ubo_persist_on();
+    bool watch = persist && ubo_watch_on();
     uint64_t seq = vk_pending_seq() + (gcopy_gen << 40), h = (addr * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full);
     uint32_t set = (uint32_t)(h ^ (h >> 32)) & (GCOPY_SETS - 1);
     GCopyEnt *target = NULL;
     int empty_way = -1;
     for (int w = 0; w < GCOPY_WAYS; w++) {
         GCopyEnt *e = &gcopy[set][w];
-        if (e->seq == seq && e->addr == addr && e->size == size) {
-            if (e->list_gen == gcopy_list_gen) return e->span;
-            target = e;
-            break;
+        bool same_boot = (e->gen == gcopy_gen);
+        if (same_boot && e->addr == addr && e->size == size) {
+            if (e->seq == seq && e->list_gen == gcopy_list_gen) return e->span;
+            if (e->seq == seq || (persist && e->valid_full && vk_chunk_alive_and_pin(e->cidx, e->cgen))) {
+                target = e;
+                break;
+            }
         }
-        if (empty_way < 0 && e->seq != seq) empty_way = w;
+        if (empty_way < 0 && (!same_boot || e->seq != seq)) empty_way = w;
     }
     bool valid_full = guest_mem_validate_range(addr, size, 1, GMEM_PERM_R) == GMEM_OK;
     uint64_t cur_h1 = 0, cur_h2 = 0;
+    uint32_t cur_wgen = 0;
     bool have_hash = false;
     if (target && valid_full && target->valid_full) {
+        int pg_ch = watch ? vk_pages_changed(addr, size, target->wgen, &cur_wgen) : -1;
+        if (pg_ch == 0) {
+            target->seq = seq;
+            target->list_gen = gcopy_list_gen;
+            target->wgen = cur_wgen;
+            return target->span;
+        }
         hash_words2((const void *)(uintptr_t)addr, size, &cur_h1, &cur_h2);
         have_hash = true;
         if (cur_h1 == target->h1 && cur_h2 == target->h2) {
+            target->seq = seq;
             target->list_gen = gcopy_list_gen;
+            target->wgen = cur_wgen;
             return target->span;
         }
     }
@@ -985,12 +1157,16 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size) {
     }
     VkSpan s;
     uint64_t h1 = 0, h2 = 0;
+    uint32_t cidx = 0, cgen = 0;
     if (valid_full) {
         if (have_hash) { h1 = cur_h1; h2 = cur_h2; }
-        else hash_words2((const void *)(uintptr_t)addr, size, &h1, &h2);
-        s = vk_transient_copy((const void *)(uintptr_t)addr, size, 256);
+        else {
+            hash_words2((const void *)(uintptr_t)addr, size, &h1, &h2);
+            if (watch) vk_pages_changed(addr, size, 0, &cur_wgen);
+        }
+        s = vk_transient_copy_ex((const void *)(uintptr_t)addr, size, 256, &cidx, &cgen);
     } else {
-        s = vk_transient(size, 256);
+        s = vk_transient_ex(size, 256, &cidx, &cgen);
         memset(s.ptr, 0, size);
         uint64_t off = 0;
         while (off < size) {
@@ -1001,7 +1177,8 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size) {
             off += chunk;
         }
     }
-    target->addr = addr; target->size = size; target->seq = seq;
+    target->addr = addr; target->size = size; target->seq = seq; target->gen = gcopy_gen;
+    target->cidx = cidx; target->cgen = cgen; target->wgen = cur_wgen;
     target->h1 = h1; target->h2 = h2;
     target->list_gen = gcopy_list_gen;
     target->valid_full = valid_full;
@@ -1035,6 +1212,7 @@ static void set_state(_Atomic int *state, int v) {
 
 static void *worker(void *a) {
     (void)a;
+    plat_thread_idle();
     for (;;) {
         pthread_mutex_lock(&jobs_lock);
         while (!jobs_head && !ljobs_head) pthread_cond_wait(&jobs_cond, &jobs_lock);
@@ -1059,6 +1237,7 @@ static void *worker(void *a) {
 }
 
 static void *heavy_worker(void *a) {
+    plat_thread_idle();
     int slot = (int)(intptr_t)a;
     for (;;) {
         pthread_mutex_lock(&jobs_lock);
@@ -1089,6 +1268,7 @@ static pthread_mutex_t tjobs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t tjobs_cond = PTHREAD_COND_INITIALIZER;
 static void *translator(void *a) {
     (void)a;
+    plat_thread_idle();
     for (;;) {
         pthread_mutex_lock(&tjobs_lock);
         while (!tjobs_head) pthread_cond_wait(&tjobs_cond, &tjobs_lock);
@@ -1212,6 +1392,8 @@ static struct {
     uint32_t ws_ubo_gen;
     uint32_t pass_gen;
     void *last_base_pr;
+    void *last_eq_base, *last_eq_pr;
+    uint8_t last_eq_checked;
     uint32_t last_origin_depth;
     ShaderKey last_vkey, last_fkey;
     void *last_pipe_pr;
@@ -1301,6 +1483,53 @@ static bool wait_built(_Atomic int *state, uint64_t *waited_ns) {
     atomic_store(&wait_budget_ns, el < all ? all - el : 0);
     atomic_fetch_add(&stat_build_wait_ns, el);
     return s == 1;
+}
+
+void vk_frametime_note_present(uint64_t frame, uint64_t dt_ns) {
+    if (__builtin_expect(!ft_enabled(), 1)) return;
+    pthread_mutex_lock(&ft_log_lock);
+    static int opened;
+    static uint64_t prev_draws, prev_passes, prev_flushes, prev_sub_cpu, prev_up, prev_wait;
+    if (!opened) {
+        opened = 1;
+        const char *path = getenv("LARECOMP_FRAMETIME_LOG");
+        if (path && path[0]) {
+            ft_log_fp = fopen(path, "w");
+            if (ft_log_fp) {
+                setvbuf(ft_log_fp, NULL, _IOLBF, 0);
+                fprintf(ft_log_fp, "frame,dt_ms,draws,passes,flushes,submit_cpu_ms,upload_kb,wait_ms\n");
+            } else {
+                LOG("[vk] failed to open LARECOMP_FRAMETIME_LOG='%s': %s\n", path, strerror(errno));
+            }
+        }
+    }
+    if (ft_log_fp) {
+        uint64_t d = __atomic_load_n(&cum_draws, __ATOMIC_RELAXED);
+        uint64_t p = __atomic_load_n(&cum_passes, __ATOMIC_RELAXED);
+        uint64_t f = __atomic_load_n(&cum_submits, __ATOMIC_RELAXED);
+        uint64_t sc = __atomic_load_n(&cum_submit_cpu, __ATOMIC_RELAXED);
+        uint64_t u = __atomic_load_n(&cum_upload_bytes, __ATOMIC_RELAXED);
+        uint64_t w = __atomic_load_n(&cum_wait, __ATOMIC_RELAXED);
+        fprintf(ft_log_fp, "%llu,%.3f,%llu,%llu,%llu,%.3f,%.2f,%.3f\n",
+                (unsigned long long)frame,
+                dt_ns / 1e6,
+                (unsigned long long)(d - prev_draws),
+                (unsigned long long)(p - prev_passes),
+                (unsigned long long)(f - prev_flushes),
+                (sc - prev_sub_cpu) / 1e6,
+                (u - prev_up) / 1024.0,
+                (w - prev_wait) / 1e6);
+        prev_draws = d; prev_passes = p; prev_flushes = f;
+        prev_sub_cpu = sc; prev_up = u; prev_wait = w;
+    }
+    pthread_mutex_unlock(&ft_log_lock);
+}
+
+void vk_frametime_flush(void) {
+    if (!ft_log_fp) return;
+    pthread_mutex_lock(&ft_log_lock);
+    if (ft_log_fp) fflush(ft_log_fp);
+    pthread_mutex_unlock(&ft_log_lock);
 }
 
 // (LARECOMP_VK_PROF) called once per presented frame: frames over 50 ms are logged with where their time went.
@@ -1717,6 +1946,7 @@ static void begin_pass_mode(VkImageView depth_eq_view) {
     g_pass_wrote_clear = (st.clear_color_mask != 0) || st.clear_depth || st.clear_stencil;
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     stat_passes++;
+    __atomic_fetch_add(&cum_passes, 1, __ATOMIC_RELAXED);
 }
 
 static void begin_pass(void) { begin_pass_mode(VK_NULL_HANDLE); }
@@ -4100,6 +4330,7 @@ typedef struct {
     bool import_failed;
 } AliasPool;
 static AliasPool g_alias_pools[ALIAS_POOL_MAX];
+static int g_alias_last = -1;
 static pthread_mutex_t g_alias_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static bool alias_direct_on(void) {
@@ -4111,24 +4342,66 @@ static bool alias_direct_on(void) {
     return on != 0;
 }
 
+static bool merge_alias_pools_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("ENGAGE_MERGE_ALIAS_POOLS");
+        on = (!e || atoi(e) != 0) ? 1 : 0;
+    }
+    return on != 0;
+}
+
+static void alias_add_range_locked(uint64_t base, uint64_t size) {
+    if (!size) return;
+    int free_i = -1, unimported_i = -1;
+    for (int i = 0; i < ALIAS_POOL_MAX; i++) {
+        if (g_alias_pools[i].active && g_alias_pools[i].base <= base &&
+            g_alias_pools[i].base + g_alias_pools[i].size >= base + size)
+            return;
+        if (!g_alias_pools[i].active && free_i < 0) free_i = i;
+        else if (g_alias_pools[i].active && !g_alias_pools[i].buf && unimported_i < 0) unimported_i = i;
+    }
+    int slot = free_i >= 0 ? free_i : unimported_i;
+    if (slot >= 0) g_alias_pools[slot] = (AliasPool){.base = base, .size = size, .active = true};
+}
+
 void vk_alias_pool_register(uint64_t storage, uint64_t size) {
     if (!size || storage < ALIAS_BASE || storage + size < storage || storage + size > ALIAS_BASE + ALIAS_SIZE) return;
     if ((storage & 4095ull) || (size & 4095ull)) return;
     pthread_mutex_lock(&g_alias_pool_lock);
-    int free_i = -1, unimported_i = -1;
     for (int i = 0; i < ALIAS_POOL_MAX; i++) {
         if (g_alias_pools[i].active && g_alias_pools[i].base <= storage &&
             g_alias_pools[i].base + g_alias_pools[i].size >= storage + size) {
             pthread_mutex_unlock(&g_alias_pool_lock);
             return;
         }
-        if (!g_alias_pools[i].active && free_i < 0) free_i = i;
-        else if (g_alias_pools[i].active && !g_alias_pools[i].buf && unimported_i < 0) unimported_i = i;
     }
-    int slot = free_i >= 0 ? free_i : unimported_i;
-    if (slot >= 0) {
-        g_alias_pools[slot] = (AliasPool){.base = storage, .size = size, .active = true};
+    if (merge_alias_pools_on()) {
+        uint64_t m0 = storage, m1 = storage + size;
+        int merged_into = -1;
+        for (int i = 0; i < ALIAS_POOL_MAX; i++) {
+            AliasPool *p = &g_alias_pools[i];
+            if (!p->active || p->buf || p->import_failed) continue;
+            uint64_t p0 = p->base, p1 = p->base + p->size;
+            if (m0 <= p1 && m1 >= p0) {
+                if (p0 < m0) m0 = p0;
+                if (p1 > m1) m1 = p1;
+                if (merged_into < 0) {
+                    merged_into = i;
+                } else {
+                    memset(p, 0, sizeof *p);
+                    if (g_alias_last == i) g_alias_last = -1;
+                }
+            }
+        }
+        if (merged_into >= 0) {
+            g_alias_pools[merged_into].base = m0;
+            g_alias_pools[merged_into].size = m1 - m0;
+            pthread_mutex_unlock(&g_alias_pool_lock);
+            return;
+        }
     }
+    alias_add_range_locked(storage, size);
     pthread_mutex_unlock(&g_alias_pool_lock);
 }
 
@@ -4137,24 +4410,33 @@ void vk_alias_pool_unregister(uint64_t addr, uint64_t size) {
     uint64_t end = addr + size;
     VkBuffer dead_buf[64];
     VkDeviceMemory dead_mem[64];
-    int ndead = 0;
+    uint64_t rem_base[64], rem_size[64];
+    int ndead = 0, nrem = 0;
 
     pthread_mutex_lock(&g_alias_pool_lock);
     for (int i = 0; i < ALIAS_POOL_MAX; i++) {
         AliasPool *p = &g_alias_pools[i];
         if (!p->active) continue;
-        if (p->base < end && p->base + p->size > addr) {
+        uint64_t p0 = p->base, p1 = p->base + p->size;
+        if (p0 < end && p1 > addr) {
+            if (p0 < addr && nrem < 64) { rem_base[nrem] = p0; rem_size[nrem] = addr - p0; nrem++; }
+            if (p1 > end && nrem < 64) { rem_base[nrem] = end; rem_size[nrem] = p1 - end; nrem++; }
             if (p->buf && ndead < 64) {
                 dead_buf[ndead] = p->buf;
                 dead_mem[ndead] = p->mem;
                 ndead++;
             }
             memset(p, 0, sizeof *p);
+            if (g_alias_last == i) g_alias_last = -1;
         }
     }
+    for (int i = 0; i < nrem; i++) alias_add_range_locked(rem_base[i], rem_size[i]);
     pthread_mutex_unlock(&g_alias_pool_lock);
 
     if (ndead > 0 && g_vk.dev) {
+        // Queued lists may still use the pools: empty the queue first, without the lock its worker needs. What is queued
+        // meanwhile no longer finds them in the table. Under the lock, only the GPU work recorded so far is waited for.
+        if (drain_guard_on()) vk_async_drain();
         vk_backend_lock();
         renderer_sync();
         for (int i = 0; i < ndead; i++) {
@@ -4211,11 +4493,24 @@ static bool alias_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSi
     uint64_t end = addr + size;
     if (end < addr || addr < ALIAS_BASE || end > ALIAS_BASE + ALIAS_SIZE) return false;
     pthread_mutex_lock(&g_alias_pool_lock);
+    if (g_alias_last >= 0 && g_alias_last < ALIAS_POOL_MAX) {
+        AliasPool *lp = &g_alias_pools[g_alias_last];
+        if (lp->active && addr >= lp->base && end <= lp->base + lp->size) {
+            if (!lp->buf && !lp->import_failed) alias_pool_import(lp);
+            if (lp->buf) {
+                *buf = lp->buf;
+                *off = addr - lp->base;
+                pthread_mutex_unlock(&g_alias_pool_lock);
+                return true;
+            }
+        }
+    }
     for (int i = 0; i < ALIAS_POOL_MAX; i++) {
         AliasPool *p = &g_alias_pools[i];
         if (!p->active || addr < p->base || end > p->base + p->size) continue;
         if (!p->buf && !p->import_failed) alias_pool_import(p);
         if (p->buf) {
+            g_alias_last = i;
             *buf = p->buf;
             *off = addr - p->base;
             pthread_mutex_unlock(&g_alias_pool_lock);
@@ -4230,19 +4525,42 @@ static bool alias_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSi
 // Vertex / index data from imported guest pools (ALIAS_BASE or HEAP_BASE):
 // read in place - no per-draw copy, no index scan for the copy size. The game fences its
 // CPU writes as on the Switch. LARECOMP_VK_COPY_VERTICES=1 forces copies.
+static uint64_t stat_copy_waits;
+static bool copy_order_on(void) {  // ENGAGE_COPY_ORDER=0: copies overwrite data in use (old behaviour)
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("ENGAGE_COPY_ORDER"); on = (e && atoi(e) == 0) ? 0 : 1; }
+    return on != 0;
+}
 static bool guest_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
     static int copy = -1;
     if (copy < 0) copy = getenv("LARECOMP_VK_COPY_VERTICES") != NULL;
     if (copy) return false;
-    if (addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE)
-        return alias_direct(addr, size, buf, off);
+    if (copy_order_on() && copy_hazard_dynamic(addr, size, vk_frame_counter())) return false;
+    if (addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE) {
+        if (!alias_direct(addr, size, buf, off)) return false;
+        if (copy_order_on()) copy_hazard_read(addr, size, vk_pending_seq());
+        return true;
+    }
     if (addr < HEAP_BASE) return false;
     if (addr + size > HEAP_BASE + gmem_size && kernel_heap_size() != gmem_tried) { gmem_tried = kernel_heap_size(); gmem_info(); }
     if (!gmem_buf || addr + size > HEAP_BASE + gmem_size) return false;
     if (vcache_lookup(addr, size, buf, off)) return true;
     *buf = gmem_buf;
     *off = addr - HEAP_BASE;
+    if (copy_order_on()) copy_hazard_read(addr, size, vk_pending_seq());
     return true;
+}
+
+// A buffer copy is made by the CPU now; on the Switch the GPU makes it after the draws before it. Wait for the work that
+// still reads the destination in place (the dialogue panel's vertices: white for a frame when its text changed).
+static void copy_order_wait(uint64_t dst, uint64_t size) {
+    if (!copy_order_on()) return;
+    uint64_t seq = copy_hazard_copy(dst, size, vk_frame_counter());
+    if (!seq || vk_completed_seq() >= seq) return;
+    if (seq >= vk_pending_seq()) renderer_submit_now();
+    wait_why = "buffer copy over data in use";
+    __atomic_fetch_add(&stat_copy_waits, 1, __ATOMIC_RELAXED);
+    vk_wait_seq(seq);
 }
 
 static int g_cs_n;  // (compute program table below)
@@ -4256,6 +4574,7 @@ void vk_exec_reset(void) {
     for (int i = 0; i < nwarm_pipes; i++) warm_insert(warm_pipes[i]);  // (by content: still valid)
     g_cs_n = 0;
     guest_copy_hard_reset();
+    copy_hazard_reset();
     csnap_reset();
     pthread_mutex_lock(&g_alias_pool_lock);
     for (int i = 0; i < ALIAS_POOL_MAX; i++) {
@@ -4282,6 +4601,18 @@ void vk_exec_reset(void) {
     vc_bytes = 0;
     if (vc_page_gpu) memset(vc_page_gpu, 0, PT_PAGES);
     vc_epoch++;
+    for (int i = 0; i < nchunks; i++) {
+        chunks[i].seq = 0;
+        chunks[i].used = 0;
+        chunks[i].gen++;
+        if (!chunks[i].gen) chunks[i].gen = 1;
+    }
+    active = -1;
+    g_alias_last = -1;
+    {
+        extern void vk_desc_persist_reset(void);
+        vk_desc_persist_reset();
+    }
     st_defaults();
 }
 
@@ -4457,9 +4788,29 @@ static float g_mirror_w;  // mirror mode's composite: its render target width (r
 
 #define DESC_CACHE_SETS 512
 #define DESC_CACHE_WAYS 4
+#define DESC_ARENAS 8
+typedef struct {
+    VkDescriptorPool pool;
+    uint32_t gen;
+    uint64_t last_seq;
+} DescArena;
+static DescArena desc_arenas[DESC_ARENAS];
+static int cur_desc_arena;
+
+static bool desc_persist_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("ENGAGE_DESC_PERSIST");
+        on = (!e || atoi(e) != 0) ? 1 : 0;
+    }
+    return on != 0;
+}
+
 typedef struct {
     uint64_t seq, hash;
-    uint32_t vgen;
+    uint32_t vgen, arena_gen;
+    uint8_t arena_id;
+    bool persist;
     int n;
     VkDescriptorSetLayout layout;
     VkDescriptorSet ds;
@@ -4469,11 +4820,84 @@ typedef struct {
 static DescCacheEntry g_desc_cache[DESC_CACHE_SETS][DESC_CACHE_WAYS];
 static uint8_t g_desc_cache_rr[DESC_CACHE_SETS];
 
+void vk_desc_persist_reset(void) {
+    for (int i = 0; i < DESC_ARENAS; i++) {
+        if (desc_arenas[i].pool && g_vk.dev) vkResetDescriptorPool(g_vk.dev, desc_arenas[i].pool, 0);
+        desc_arenas[i].gen++;
+        if (!desc_arenas[i].gen) desc_arenas[i].gen = 1;
+        desc_arenas[i].last_seq = 0;
+    }
+    cur_desc_arena = 0;
+    memset(g_desc_cache, 0, sizeof g_desc_cache);
+}
+
+static VkDescriptorSet vk_alloc_persist_set(VkDescriptorSetLayout layout, uint8_t *out_arena, uint32_t *out_gen,
+                                            bool *out_persist) {
+    for (int pass = 0; pass < 2; pass++) {
+        DescArena *a = &desc_arenas[cur_desc_arena];
+        if (!a->pool) {
+            VkDescriptorPoolSize sizes[] = {
+                {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16384},
+                {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048},
+                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384},
+                {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 512},
+                {VK_DESCRIPTOR_TYPE_SAMPLER, 512},
+                {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 512},
+            };
+            VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 4096,
+                                             .poolSizeCount = (uint32_t)(sizeof sizes / sizeof *sizes), .pPoolSizes = sizes};
+            VK_CHECK(vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &a->pool));
+            a->gen = 1;
+            a->last_seq = 0;
+        }
+        VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                          .descriptorPool = a->pool, .descriptorSetCount = 1, .pSetLayouts = &layout};
+        VkDescriptorSet set;
+        VkResult r = vkAllocateDescriptorSets(g_vk.dev, &ai, &set);
+        if (r == VK_SUCCESS) {
+            a->last_seq = vk_pending_seq();
+            *out_arena = (uint8_t)cur_desc_arena;
+            *out_gen = a->gen;
+            *out_persist = true;
+            return set;
+        }
+        if (pass > 0) break;
+        // Prefer an uncreated or already-completed arena (0 GPU wait); never reset an arena in use by the current unsubmitted CB.
+        uint64_t done = vk_completed_seq();
+        int pick = -1;
+        for (int off = 1; off <= DESC_ARENAS; off++) {
+            int j = (cur_desc_arena + off) % DESC_ARENAS;
+            if (!desc_arenas[j].pool || desc_arenas[j].last_seq <= done) { pick = j; break; }
+        }
+        if (pick < 0) {
+            for (int off = 1; off <= DESC_ARENAS; off++) {
+                int j = (cur_desc_arena + off) % DESC_ARENAS;
+                if (desc_arenas[j].last_seq <= submit_seq) { pick = j; break; }
+            }
+        }
+        if (pick < 0) break;
+        cur_desc_arena = pick;
+        DescArena *next = &desc_arenas[cur_desc_arena];
+        if (next->pool) {
+            if (next->last_seq > done) vk_wait_seq(next->last_seq);
+            VK_CHECK(vkResetDescriptorPool(g_vk.dev, next->pool, 0));
+            next->gen++;
+            if (!next->gen) next->gen = 1;
+            next->last_seq = 0;
+        }
+    }
+    // Every persistent arena was touched in the current unsubmitted command buffer: fall back to per-submit pool safely.
+    *out_arena = 0;
+    *out_gen = 0;
+    *out_persist = false;
+    return vk_alloc_set(layout);
+}
+
 #define RSCALE_SETS 64
 #define RSCALE_WAYS 4
 typedef struct {
-    uint64_t seq, h;
-    uint32_t nt;
+    uint64_t seq, gen, h;
+    uint32_t nt, cidx, cgen;
     int sg;
     float mirror_w;
     float row0[4];
@@ -4602,15 +5026,19 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
                 VkSpan rspan = {0};
                 bool rhit = false;
                 int rway = -1;
+                bool rpersist = ubo_persist_on();
                 for (int r_w = 0; r_w < RSCALE_WAYS; r_w++) {
                     RScaleCacheEnt *re = &g_rscale_cache[rset][r_w];
-                    if (re->seq == seq && re->h == rh && re->sg == sg && re->nt == nt &&
+                    bool alive = re->gen == gcopy_gen &&
+                                 (rpersist ? vk_chunk_alive_and_pin(re->cidx, re->cgen) : (re->seq == seq));
+                    if (alive && re->h == rh && re->sg == sg && re->nt == nt &&
                         memcmp(&re->mirror_w, &rk.mirror_w, key_bytes - 4) == 0) {
+                        re->seq = seq;
                         rspan = re->span;
                         rhit = true;
                         break;
                     }
-                    if (rway < 0 && re->seq != seq) rway = r_w;
+                    if (rway < 0 && !alive) rway = r_w;
                 }
                 if (!rhit) {
                     if (rway < 0) rway = g_rscale_rr[rset]++ & (RSCALE_WAYS - 1);
@@ -4618,9 +5046,11 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
                     memcpy(rs[0], rk.row0, 16);
                     rs[65][0] = rk.mirror_w;
                     for (uint32_t t = 0; t < nt; t++) { rs[1 + t][0] = rk.sc[t][0]; rs[1 + t][1] = rk.sc[t][1]; }
-                    rspan = copy_dedupe(sg ? DEDUPE_RSCALE_F : DEDUPE_RSCALE_V, rs, sizeof rs, 256);
+                    uint32_t rcidx = 0, rcgen = 0;
+                    rspan = copy_dedupe_ex(sg ? DEDUPE_RSCALE_F : DEDUPE_RSCALE_V, rs, sizeof rs, 256, &rcidx, &rcgen);
                     RScaleCacheEnt *re = &g_rscale_cache[rset][rway];
-                    re->seq = seq; re->h = rh; re->nt = nt; re->sg = sg;
+                    re->seq = seq; re->gen = gcopy_gen; re->h = rh; re->nt = nt; re->sg = sg;
+                    re->cidx = rcidx; re->cgen = rcgen;
                     memcpy(&re->mirror_w, &rk.mirror_w, key_bytes - 4);
                     re->span = rspan;
                 }
@@ -4711,7 +5141,9 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     }
     if (desc_cache_on) {
         extern uint32_t vk_view_gen;
-        uint64_t cur_seq = sub()->seq;
+        bool persist = desc_persist_on();
+        uint64_t sub_seq = sub()->seq;
+        uint64_t cur_seq = persist ? vk_pending_seq() : sub_seq;
         uint32_t cur_vgen = vk_view_gen;
         uint64_t h = (uint64_t)(uintptr_t)layout ^ ((uint64_t)n * 0x9E3779B97F4A7C15ull);
         if (n) {
@@ -4722,24 +5154,35 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         int way = -1;
         for (int w_i = 0; w_i < DESC_CACHE_WAYS; w_i++) {
             DescCacheEntry *ce = &g_desc_cache[set][w_i];
-            if (ce->seq == cur_seq && ce->vgen == cur_vgen && ce->hash == h && ce->layout == layout && ce->n == n &&
+            bool ce_alive = ce->persist
+                ? (persist && ce->arena_id < DESC_ARENAS && desc_arenas[ce->arena_id].gen == ce->arena_gen)
+                : (ce->seq == sub_seq);
+            if (ce_alive && ce->vgen == cur_vgen && ce->hash == h && ce->layout == layout && ce->n == n &&
                 (!n || (memcmp(ce->meta, meta, (size_t)n * sizeof meta[0]) == 0 &&
                         memcmp(ce->val, val, (size_t)n * sizeof val[0]) == 0))) {
+                if (ce->persist) desc_arenas[ce->arena_id].last_seq = cur_seq;
+                ce->seq = ce->persist ? cur_seq : sub_seq;
                 return ce->ds;
             }
-            if (way < 0 && ce->seq != cur_seq) way = w_i;
+            if (way < 0 && !ce_alive) way = w_i;
         }
         if (way < 0) way = g_desc_cache_rr[set]++ & (DESC_CACHE_WAYS - 1);
         DescCacheEntry *ce = &g_desc_cache[set][way];
-        VkDescriptorSet ds = vk_alloc_set(layout);
+        uint8_t aid = 0;
+        uint32_t agen = 0;
+        bool used_persist = false;
+        VkDescriptorSet ds = persist ? vk_alloc_persist_set(layout, &aid, &agen, &used_persist) : vk_alloc_set(layout);
         for (int i = 0; i < n; i++) w[i].dstSet = ds;
         if (n) vkUpdateDescriptorSets(g_vk.dev, (uint32_t)n, w, 0, NULL);
-        ce->seq = cur_seq;
+        ce->seq = used_persist ? cur_seq : sub_seq;
         ce->vgen = cur_vgen;
         ce->hash = h;
         ce->layout = layout;
         ce->n = n;
         ce->ds = ds;
+        ce->persist = used_persist;
+        ce->arena_id = aid;
+        ce->arena_gen = agen;
         if (n) {
             memcpy(ce->meta, meta, (size_t)n * sizeof meta[0]);
             memcpy(ce->val, val, (size_t)n * sizeof val[0]);
@@ -5310,6 +5753,9 @@ static void draw_(CmdRec *r, bool indexed) {
             SKIP(SK_PROG, "vs %llx fs %llx state %d\n", (unsigned long long)st.program->stages[0].code_addr,
                  (unsigned long long)st.program->stages[1].code_addr, pr ? atomic_load(&pr->state) : -1);
         st.last_base_pr = pr;
+        st.last_eq_base = NULL;
+        st.last_eq_pr = NULL;
+        st.last_eq_checked = 0;
         st.last_origin_depth = origin_depth;
         st.last_vkey = vkey;
         st.last_fkey = fkey;
@@ -5410,9 +5856,24 @@ static void draw_(CmdRec *r, bool indexed) {
     VkImageView depth_eq_view = depth_equal_view(pr->fi);
     Prog *plain_pr = pr;
     if (depth_eq_view) {  // (never waited for: until it is built the draw uses the one-sided tolerance alone)
-        if (!have_var_keys) { var_vkey = st.last_vkey; var_fkey = st.last_fkey; }
-        var_fkey.glsl |= SHADER_KEY_GLSL_DEPTH_EQ;
-        Prog *eq = get_program(st.program, &var_vkey, &var_fkey);
+        static int fast_eq = -1;
+        if (fast_eq < 0) {
+            const char *e = getenv("ENGAGE_FAST_DEPTH_EQ_LOOKUP");
+            fast_eq = (!e || atoi(e) != 0) ? 1 : 0;
+        }
+        Prog *eq = NULL;
+        if (fast_eq && !have_var_keys && st.last_eq_base == st.last_base_pr && st.last_eq_checked) {
+            eq = (Prog *)st.last_eq_pr;
+        } else {
+            if (!have_var_keys) { var_vkey = st.last_vkey; var_fkey = st.last_fkey; }
+            var_fkey.glsl |= SHADER_KEY_GLSL_DEPTH_EQ;
+            eq = get_program(st.program, &var_vkey, &var_fkey);
+            if (!have_var_keys && eq && atomic_load(&eq->state) == 1) {
+                st.last_eq_base = st.last_base_pr;
+                st.last_eq_pr = eq;
+                st.last_eq_checked = 1;
+            }
+        }
         if (eq && atomic_load(&eq->state) == 1 && eq->has_depth_eq) pr = eq;
         else depth_eq_view = VK_NULL_HANDLE;
     }
@@ -5752,7 +6213,7 @@ select_pipeline:
         bool fullscreen_fill = pr->fi->ntex == 0 && fullscreen_quad;
         if (fullscreen_quad && !reads_scene && pr->fi->ntex == 1 && (tex_sc[1][0][0] != 1 || tex_sc[1][0][1] != 1)) reads_scene = true;
         static uint64_t wide_frame = ~0ull;
-        if (reads_scene) wide_frame = renderer_present_count();
+        if (reads_scene) wide_frame = vk_frame_counter();
         bool fade_fill = false;
         if (fullscreen_fill && st.ubuf[1][0].addr && st.ubuf[1][0].size >= 12 &&
             guest_mem_validate_range(st.ubuf[1][0].addr, 12, 1, GMEM_PERM_R) == GMEM_OK) {
@@ -5760,7 +6221,7 @@ select_pipeline:
             bool black = c[0] < 0.01f && c[1] < 0.01f && c[2] < 0.01f, white = c[0] > 0.99f && c[1] > 0.99f && c[2] > 0.99f;
             fade_fill = black || white;
         }
-        bool composite = reads_scene || fade_fill || (fullscreen_fill && wide_frame == renderer_present_count());
+        bool composite = reads_scene || fade_fill || (fullscreen_fill && wide_frame == vk_frame_counter());
         if (!composite) wide_frame = ~0ull;
         if (!composite) {
             int pw, ph;
@@ -5946,7 +6407,7 @@ select_pipeline:
         else vkCmdDrawIndexed(cb, icount, run_n[ri], 0, base_vertex, base_inst + run_at[ri]);
     }
     stat_draws++;
-    cum_draws++;
+    __atomic_fetch_add(&cum_draws, 1, __ATOMIC_RELAXED);
     if (g_gpuprof_frame && gp_n && gp_per_draw <= 0) {
         if (!gp_draws[gp_n - 1]) {  // first draw of the row: its fragment shader hash
             size_t l = strlen(gp_label[gp_n - 1]);
@@ -6122,7 +6583,7 @@ static void debug_draw(Prog *pr, CmdRec *r, bool indexed) {
         static uint64_t done[32];
         static int ndone;
         static uint64_t done_frame = ~0ull;
-        if (done_frame != renderer_present_count()) done_frame = renderer_present_count(), ndone = 0;
+        if (done_frame != vk_frame_counter()) done_frame = vk_frame_counter(), ndone = 0;
         for (int k = 0; k < ndone; k++) if (done[k] == g_cur_fs_hash) want = false;
         if (want && ndone < 32) {
             extern uint32_t g_save_layer;
@@ -6590,7 +7051,32 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     bool fsr = up && g_settings.upscaler == UPSCALE_FSR1;  // (an upscale only)
     bool prepass = post_prepass_enabled();
     if (!smaa && !fsr) {
-        if (prepass) vk_full_barrier(cb);
+        if (prepass) {
+            static int exact = -1;
+            if (exact < 0) {
+                const char *e = getenv("ENGAGE_EXACT_POST_BARRIER");
+                exact = (!e || atoi(e) != 0) ? 1 : 0;
+            }
+            if (exact) {
+                VkImageMemoryBarrier2 ib = {
+                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                    .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                    .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                    .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+                    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                    .image = b->image,
+                    .subresourceRange = {b->aspect, 0, b->levels ? b->levels : 1, 0, b->layers ? b->layers : 1},
+                };
+                VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib};
+                vkCmdPipelineBarrier2(cb, &di);
+            } else {
+                vk_full_barrier(cb);
+            }
+        }
         return v;
     }
     extern void vk_frame_suspend(void);
@@ -7082,6 +7568,7 @@ static void exec_list(uint64_t handle, int depth) {
             if (r->x[2] &&
                 guest_mem_validate_range(r->x[1], r->x[2], 1, GMEM_PERM_RW) == GMEM_OK &&
                 guest_mem_validate_range(r->x[0], r->x[2], 1, GMEM_PERM_R) == GMEM_OK) {
+                copy_order_wait(r->x[1], r->x[2]);
                 memmove((void *)(uintptr_t)r->x[1], (void *)(uintptr_t)r->x[0], r->x[2]);
                 guest_copy_flush();
                 st.ws_ubo_gen++;
@@ -7104,6 +7591,7 @@ static void backend_execute_acquired(const void *commands, uint64_t handle) {
     if (sync_submit < 0) sync_submit = getenv("LARECOMP_SYNC_SUBMIT") ? 1 : 0;
     if (sync_submit) renderer_flush();
     else if (!vk_batch_submits_on()) renderer_submit_now();
+    else if (!in_pass && (sub()->npools >= 12 || cq[cur_sub].n >= CQ_MAX - 4)) renderer_submit_now();
     else guest_copy_flush();  // batched lists: CPU may mutate guest UBOs between submissions
     nvn_command_release(handle);
     vk_backend_unlock();

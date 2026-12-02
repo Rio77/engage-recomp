@@ -18,6 +18,8 @@ enum { AA_OFF = 0, AA_SMAA = 1 };
 enum { SHADER_WAIT_OFF = 0, SHADER_WAIT_BALANCED = 1, SHADER_WAIT_FULL = 2 };
 enum { MOUSE_CAM_OFF = 0, MOUSE_CAM_HOLD = 1, MOUSE_CAM_ALWAYS = 2 };  // mouse_cam (runtime/hle/input.c)
 enum { PROMPTS_AUTO = 0, PROMPTS_NINTENDO = 1, PROMPTS_XBOX = 2, PROMPTS_PLAYSTATION = 3 };
+enum { VIBRATION_OFF = 0, VIBRATION_ON = 1 };  // vibration (runtime/hle/rumble.c)
+enum { VIBRATION_NORMAL = 150, VIBRATION_STRONG = 200 };  // vibration_strength (percent)
 enum { CHAOS_LETTERS_OFF = 0, CHAOS_LETTERS_EXPLORED = 1, CHAOS_LETTERS_MAP = 2 /* explored, all with the Map */ };
 // System language served to the game (runtime/services/am.c GetDesiredLanguage, services/hid_set.c GetLanguageCode):
 // the game picks its text language from it, as it would from the Switch's own system setting. LANG_AUTO follows the
@@ -68,6 +70,10 @@ typedef struct {
     // cosmetics (runtime/ui/cosmetics.mm; applied live by runtime/nvn/texpatch.c), never part of a seed
     int tunic;           // index into g_tunic_colours (0 = Default: the game's / the seed's own)
     int hearts;          // index into g_heart_colours (0 = Default red)
+    // Engage extras (Game tab): runtime/hle/rumble.c, the generator's outfit patch (tools/patches.py)
+    int vibration;           // VIBRATION_*: combat hits (and the fishing minigame's own vibration)
+    int vibration_strength;  // VIBRATION_NORMAL or VIBRATION_STRONG (percent of the base amplitudes)
+    bool somniel_outfits;    // the outfit worn in Somniel also in combat, conversations and real-time scenes
     char rando_seed[128];  // active randomizer seed (rando/<name>/), empty = vanilla
 } Settings;
 

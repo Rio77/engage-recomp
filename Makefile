@@ -36,7 +36,7 @@ MINFLAG  := $(if $(MACOS_MIN),-mmacosx-version-min=$(MACOS_MIN))
 CC       := clang $(MINFLAG) $(CROSS)
 CXX      := clang++ $(MINFLAG) $(CROSS)
 IMGUI    := third_party/imgui
-GENFLAGS := -O1 -g0 -fno-strict-aliasing -Wno-return-type -Wno-unused-label -fvisibility=hidden -Iruntime
+GENFLAGS := -O1 -g0 -momit-leaf-frame-pointer -mllvm -capture-tracking-max-uses-to-explore=2000 -fno-strict-aliasing -Wno-return-type -Wno-unused-label -fvisibility=hidden -Iruntime
 
 # The game code (made by `make gen` from your own game files) is its own library next to the app (runtime/gamelib.h);
 # the app itself holds none of it
@@ -327,7 +327,7 @@ appimages:
 smoketest:
 	tools/linux/smoketest.sh
 
-.PHONY: dmg all gen gen-main gen-helper gen-objs runtime-objs deps deps-windows app dist rando-helper appimage appimages smoketest test-nvn test-nvn-sanitizers test-maxwell-depth-equal test-nfp test-settings
+.PHONY: dmg all gen gen-main gen-helper gen-objs runtime-objs deps deps-windows app dist rando-helper appimage appimages smoketest test-nvn test-nvn-sanitizers test-maxwell-depth-equal test-nfp test-settings test-libc-hle test-guest-abi test-kernel-regions test-eshop test-vk-queue test-steady-clock
 
 NVN_TEST_PHASE ?= 5
 NVN_TEST_CFLAGS := -O2 -g -fno-strict-aliasing -ffunction-sections -fdata-sections -Iruntime -Iruntime/nvn $(OSFLAGS) -DNVN_TEST_PHASE=$(NVN_TEST_PHASE)
@@ -366,6 +366,47 @@ test-settings:
 	@mkdir -p $(B)/nvn-tests
 	$(CC) -O2 -g -fno-strict-aliasing -Wall -Wextra -Iruntime -Iruntime/nvn $(OSFLAGS) tools/test_settings.c runtime/settings.c runtime/nvn/output_scale.c -lm -o $(B)/nvn-tests/test_settings
 	$(B)/nvn-tests/test_settings
+
+test-libc-hle:
+	@mkdir -p $(B)/nvn-tests
+	$(CC) -O2 -g -fno-strict-aliasing -Wall -Wextra -Iruntime $(OSFLAGS) tools/test_libc_hle.c runtime/hle/libc_fast.c runtime/guest_mem.c -Wl,--gc-sections -pthread -o $(B)/nvn-tests/test_libc_hle
+	$(B)/nvn-tests/test_libc_hle
+	ENGAGE_HLE_LIBC=0 TEST_EXPECT_LIBC_OFF=1 $(B)/nvn-tests/test_libc_hle
+	ENGAGE_HLE_TLS=0 TEST_EXPECT_TLS_OFF=1 $(B)/nvn-tests/test_libc_hle
+
+# (the code generator's contract with the runtime: the guest half is built like generated code)
+test-guest-abi:
+	@mkdir -p $(B)/nvn-tests
+	$(CC) $(GENFLAGS) -DGUEST -c tools/test_guest_abi.c -o $(B)/nvn-tests/guest_abi.o
+	$(CC) -O2 -g -fno-strict-aliasing -Iruntime $(OSFLAGS) tools/test_guest_abi.c runtime/engage_unwind.c $(B)/nvn-tests/guest_abi.o -pthread -o $(B)/nvn-tests/test_guest_abi
+	$(B)/nvn-tests/test_guest_abi
+
+test-kernel-regions:
+	@mkdir -p $(B)/nvn-tests
+	$(CC) -O2 -g -fno-strict-aliasing -Iruntime $(OSFLAGS) tools/test_kernel_regions.c runtime/guest_mem.c -no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -pthread -o $(B)/nvn-tests/test_kernel_regions
+	$(B)/nvn-tests/test_kernel_regions
+	ENGAGE_RESERVE_HLE=0 TEST_EXPECT_HLE_FREE=1 $(B)/nvn-tests/test_kernel_regions
+
+test-eshop:
+	@mkdir -p $(B)/nvn-tests
+	$(CC) -O2 -g -fno-strict-aliasing -Iruntime $(OSFLAGS) tools/test_eshop.c runtime/hle/eshop.c -Wl,--gc-sections -o $(B)/nvn-tests/test_eshop
+	$(B)/nvn-tests/test_eshop
+
+test-steady-clock:
+	@mkdir -p $(B)/nvn-tests
+	$(CC) -O2 -g -fno-strict-aliasing -Iruntime $(OSFLAGS) tools/test_steady_clock.c -no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -pthread -o $(B)/nvn-tests/test_steady_clock
+	$(B)/nvn-tests/test_steady_clock
+	ENGAGE_STEADY_RTC=0 $(B)/nvn-tests/test_steady_clock
+
+# (the render work queue: frame numbering, per-frame clears, lock order; no GPU needed)
+VKQ_LINK := -no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -L$(DEPS)/lib -Wl,-rpath,$(DEPS)/lib -lSDL3 -pthread -lm
+test-vk-queue:
+	@mkdir -p $(B)/nvn-tests
+	for t in present_frame frame_fresh backend_drain astc_wait; do $(CC) $(NVN_TEST_CFLAGS) -I$(DEPS)/include tools/test_$$t.c $(VKQ_LINK) -o $(B)/nvn-tests/test_$$t && $(B)/nvn-tests/test_$$t || exit 1; done
+	ENGAGE_FRAME_AT_WORKER=0 $(B)/nvn-tests/test_present_frame
+	$(CC) $(NVN_TEST_CFLAGS) tools/test_copy_hazard.c -o $(B)/nvn-tests/test_copy_hazard && $(B)/nvn-tests/test_copy_hazard
+	$(CC) -O2 -Wall tools/test_stick_deadzone.c -lm -o $(B)/nvn-tests/test_stick_deadzone && $(B)/nvn-tests/test_stick_deadzone
+	$(CC) -O2 -Wall tools/test_rumble_mix.c -o $(B)/nvn-tests/test_rumble_mix && $(B)/nvn-tests/test_rumble_mix
 
 test-nvn-sanitizers:
 	@mkdir -p $(B)/nvn-san

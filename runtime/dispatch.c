@@ -46,9 +46,12 @@ __attribute__((section(".hle$a"), used)) static const HleImpl __start_hle_impls[
 __attribute__((section(".hle$z"), used)) static const HleImpl __stop_hle_impls[1];
 #endif
 
+__attribute__((weak)) bool hle_libc_fast_allow(const char *name);
+
 HostFn hle_lookup_impl(const char *name) {
     const char *skip = getenv("LARECOMP_HLE_SKIP");  // debugging: disable HLE for names containing this
     if (skip && strstr(name, skip)) return NULL;
+    if (hle_libc_fast_allow && !hle_libc_fast_allow(name)) return NULL;
     const HleImpl *start = __start_hle_impls, *stop = __stop_hle_impls;
     __asm__("" : "+r"(start), "+r"(stop));  // separate objects: keep the compiler from reasoning about them
     for (const HleImpl *p = start; p < stop; p++)
@@ -137,9 +140,18 @@ static void build_table_index(FnTable *ft) {
     ft->npages = npages;
 }
 
+static unsigned g_dcache_mask = (1u << 13) - 1u;  // default 8192 slots = 128 KB (ENGAGE_DCACHE_BITS)
+
 void dispatch_init(void) {  // (after gamelib_load)
     static bool built;
     if (built) return;
+    const char *bits_env = getenv("ENGAGE_DCACHE_BITS");
+    if (bits_env && bits_env[0]) {
+        int b = atoi(bits_env);
+        if (b < 10) b = 10;
+        if (b > 15) b = 15;
+        g_dcache_mask = (1u << b) - 1u;
+    }
     const GameLibTables *g = gamelib_tables();
     uint64_t nm = *g->main_count, ns = *g->sdk_count;
     tables[0] = (FnTable){g->main_addrs, g->main_fns, nm, g->main_addrs[0], g->main_addrs[nm - 1], NULL, 0};
@@ -175,33 +187,55 @@ GuestFn dispatch_lookup(uint64_t addr) {
 }
 
 // Direct-mapped thread-local cache in front of the O(1) module index
-#define DCACHE 32768
-static __thread struct { uint64_t addr; GuestFn fn; } dcache[DCACHE];
+#define DCACHE_MAX 32768
+static __thread struct { uint64_t addr; GuestFn fn; } dcache[DCACHE_MAX];
 
 static inline unsigned dcache_slot(uint64_t pc) {
-    return (unsigned)((pc >> 2) ^ (pc >> 17)) & (DCACHE - 1);
+    return (unsigned)((pc >> 2) ^ (pc >> 17)) & g_dcache_mask;
+}
+
+static inline bool hle_dcache_on(void) {
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char *e = getenv("ENGAGE_HLE_DCACHE");
+        on = (!e || atoi(e) != 0) ? 1 : 0;
+    }
+    return on != 0;
 }
 
 __attribute__((noinline)) static GuestFn dispatch_slow(Cpu *c) {
     uint64_t pc = c->pc;
+    unsigned h = dcache_slot(pc);
     if (pc >= HLE_BASE && pc < HLE_BASE + HLE_SIZE) {
-        rt_unwind_point();  // (HLE calls aren't cached below, so every one passes here: a reboot's safe point)
+        rt_unwind_point();
         int i = (int)((pc - HLE_BASE) / 16);
         if (i < hle_count) {
-            if (hle_slots[i].fn) return hle_slots[i].fn;
+            if (hle_slots[i].fn) {
+                if (hle_dcache_on()) {
+                    dcache[h].addr = pc;
+                    dcache[h].fn = hle_slots[i].fn;
+                }
+                return hle_slots[i].fn;
+            }
             unimpl_pc = pc;
             return hle_unimplemented;
         }
     }
-    for (int i = 0; i < override_count; i++)
-        if (overrides[i].addr == pc) return overrides[i].fn;
+    for (int i = 0; i < override_count; i++) {
+        if (overrides[i].addr == pc) {
+            if (hle_dcache_on()) {
+                dcache[h].addr = pc;
+                dcache[h].fn = overrides[i].fn;
+            }
+            return overrides[i].fn;
+        }
+    }
     GuestFn f = dispatch_lookup(pc);
     if (!f) {
         uint64_t off;
         const char *s = loader_symbol_at(c->x[30], &off);
         FATAL("no function at %llx (lr=%llx %s+%llx)\n", pc, c->x[30], s ? s : "?", off);
     }
-    unsigned h = dcache_slot(pc);
     dcache[h].addr = pc;
     dcache[h].fn = f;
     return f;
@@ -217,6 +251,7 @@ __attribute__((noinline)) static void dispatch_miss(Cpu *c) {
 
 // Always tail-calls, so chains of indirect jumps don't grow the host stack.
 void rt_dispatch(Cpu *c) {
+    if (__builtin_expect(g_rt_unwind != 0, 0)) rt_unwind_point();
     unsigned h = dcache_slot(c->pc);
     if (__builtin_expect(dcache[h].addr == c->pc, 1)) {
         GuestFn f = dcache[h].fn;

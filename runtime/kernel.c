@@ -121,6 +121,17 @@ static pthread_cond_t pause_cv = PTHREAD_COND_INITIALIZER;
 static int g_pause_active;  // protected by g_klock
 void fnprof_set_pause_active(bool active) __attribute__((weak));
 
+static KThread *g_threads;      // every thread of this boot (g_klock)
+static uint8_t g_poll_flag;     // what every guest thread's Cpu.poll_flag is (g_klock)
+
+// Caller holds g_klock. thread_new copies the state under it too: a thread started during a pause or a profile polls
+// from its first function. (The first call comes from a constructor, before any thread.)
+void kernel_set_poll_flag(bool on) {
+    g_poll_flag = on;
+    for (KThread *t = g_threads; t; t = t->anext)
+        __atomic_store_n(&t->cpu.poll_flag, g_poll_flag, __ATOMIC_SEQ_CST);
+}
+
 static void pause_count_update(int delta) {
     g_pause_active += delta;
     if (g_pause_active < 0) g_pause_active = 0;
@@ -256,13 +267,17 @@ int kernel_data_regions(uint64_t *addr, uint64_t *size, int max) {
     return n;
 }
 
-static void region_add(uint64_t addr, uint64_t size, uint32_t type, uint32_t perm) {
+static void region_insert(uint64_t addr, uint64_t size, uint32_t type, uint32_t perm) {
     if (nregions == 4096) FATAL("too many regions\n");
-    plat_commit(addr, size);  // back it before the OS writes there (Windows: file reads into the heap)
     int i = nregions++;
     while (i > 0 && regions[i - 1].addr > addr) { regions[i] = regions[i - 1]; i--; }
     regions[i] = (Region){addr, size, type, perm};
     regions_publish();
+}
+
+static void region_add(uint64_t addr, uint64_t size, uint32_t type, uint32_t perm) {
+    plat_commit(addr, size);  // back it before the OS writes there (Windows: file reads into the heap)
+    region_insert(addr, size, type, perm);
 }
 
 static void region_remove(uint64_t addr) {
@@ -408,8 +423,6 @@ static uint64_t next_thread_id = 0x50;
 // none of those hold a host lock across a call into the guest, so nothing stays locked. svcExitThread ends a
 // thread the same way.
 volatile int g_rt_unwind;
-static KThread *g_threads;  // every thread of this boot (g_klock)
-
 void rt_unwind_point(void) {
     if (__builtin_expect(g_rt_unwind, 0) && t_cur) longjmp(t_cur->unwind, 1);
 }
@@ -457,6 +470,7 @@ static KThread *thread_new(uint64_t entry, uint64_t arg, uint64_t stack_top, int
     tls_next += 0x200;
     t->cpu.tpidrro = t->tlr;
     t->anext = g_threads;
+    t->cpu.poll_flag = g_poll_flag;
     g_threads = t;
     pthread_mutex_unlock(&g_klock);
     return t;
@@ -975,6 +989,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         if (!o || o->type != KOBJ_SHMEM) { x[0] = R_INVALID_HANDLE; break; }
         KSharedMem *s = (KSharedMem *)o;
         memset((void *)x[1], 0, x[2]);
+        LOG("[kernel] shared memory %x at %llx (%llx)\n", (uint32_t)x[0], (unsigned long long)x[1], (unsigned long long)x[2]);
         s->guest_addr = x[1];  // HLE services write straight into the guest's mapping
         pthread_mutex_lock(&region_lock);
         region_add(x[1], x[2], 6, 3);
@@ -1265,6 +1280,14 @@ void kernel_init(void) {
     }
     // Reserve the heap, alias, stack, and TLS regions.
     region_add(TLS_BASE, TLS_SIZE, 0xC, 3);
+    // Host memory in the guest's window (hle_alloc backs the heap as it goes): not free, or the SDK, which maps shared
+    // memory at a random free address (svcGetInfo 12, svcQueryMemory), may put the pads' state on top of it.
+    // ENGAGE_RESERVE_HLE=0 reports it free as before.
+    const char *reserve = getenv("ENGAGE_RESERVE_HLE");
+    if (!reserve || strcmp(reserve, "0")) {
+        region_insert(HLE_BASE, HLE_SIZE, 0xC, 0);
+        region_insert(HLE_HEAP, HLE_HEAP_SIZE, 0xC, 3);
+    }
     for (int i = 0; i < g_nmodules; i++) {
         Module *m = &g_modules[i];
         region_add(m->base + m->text_off, m->ro_off - m->text_off, 3, 5);

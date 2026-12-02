@@ -37,6 +37,7 @@ Settings g_settings = {
     .movie_audio = true,
     .show_fps = false,
     .engage_fps = 60,
+    .vibration_strength = VIBRATION_NORMAL,
     .pad_menu_combo = true,
     .inv_keys = true,
     .tracker = true,
@@ -152,6 +153,12 @@ void settings_load(void) {
         }
         else if (!strcmp(key, "mouse_invert")) g_settings.mouse_invert = atoi(val) != 0;
         else if (!strcmp(key, "pad_menu_combo")) g_settings.pad_menu_combo = atoi(val) != 0;
+        else if (!strcmp(key, "vibration"))  // ("combat" / "all": the first test builds' names for on)
+            g_settings.vibration = !strcmp(val, "on") || !strcmp(val, "combat") || !strcmp(val, "all") ? VIBRATION_ON
+                                                                                                         : VIBRATION_OFF;
+        else if (!strcmp(key, "vibration_strength"))
+            g_settings.vibration_strength = atoi(val) > VIBRATION_NORMAL ? VIBRATION_STRONG : VIBRATION_NORMAL;
+        else if (!strcmp(key, "somniel_outfits")) g_settings.somniel_outfits = atoi(val) != 0;
         else if (!strcmp(key, "move_360")) g_settings.move_360 = atoi(val) != 0;
         else if (!strcmp(key, "blur_removal")) g_settings.blur_removal = atoi(val) != 0;
         else if (!strcmp(key, "hide_hero_icon")) g_settings.hide_hero_icon = atoi(val) != 0;
@@ -220,6 +227,8 @@ void settings_save(void) {
     fprintf(f, "mouse_camera = %s\nmouse_sensitivity = %.2f\nmouse_invert = %d\n", mcams[g_settings.mouse_cam % 3],
             g_settings.mouse_sens, g_settings.mouse_invert);
     fprintf(f, "pad_menu_combo = %d\n", g_settings.pad_menu_combo);
+    fprintf(f, "vibration = %s\nvibration_strength = %d\nsomniel_outfits = %d\n", g_settings.vibration ? "on" : "off",
+            g_settings.vibration_strength, g_settings.somniel_outfits);
     fprintf(f, "move_360 = %d\nblur_removal = %d\nhide_hero_icon = %d\n", g_settings.move_360, g_settings.blur_removal,
             g_settings.hide_hero_icon);
     static const char *const prompts[] = {"auto", "nintendo", "xbox", "playstation"};

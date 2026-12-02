@@ -46,8 +46,11 @@ typedef struct EngageEhFrame {
 void engage_eh_enter(EngageEhFrame *frame, Cpu *c, uint64_t begin, uint64_t end);
 void engage_eh_leave(EngageEhFrame *frame);
 
+// setjmp returns a second time with registers the unwinder wrote: c escapes first (the asm), so the compiler reloads
+// them instead of reusing values from before the call (runtime/cpu.h CPU_ARG).
 #define ENGAGE_EH_CALL(c, begin, end, call) do {                     \\
     EngageEhFrame frame;                                           \\
+    __asm__ volatile("" : : "r"(c) : "memory");                    \\
     engage_eh_enter(&frame, (c), (begin), (end));                    \\
     if (setjmp(frame.landing) == 0) {                               \\
         call;                                                      \\
@@ -153,8 +156,8 @@ def main():
 
     generated = ROOT / "generated/main"
     entries = {int(addr, 16) for addr in re.findall(
-        r"^void f_([0-9a-f]+)\(Cpu \*c\);$", (generated / "main_table.c").read_text(), re.MULTILINE)}
-    definitions = re.compile(r"^void(?: __attribute__\(\(optnone\)\))? f_([0-9a-f]+)\(Cpu \*c\) \{", re.MULTILINE)
+        r"^void f_([0-9a-f]+)\(CPU_REF\);$", (generated / "main_table.c").read_text(), re.MULTILINE)}
+    definitions = re.compile(r"^void(?: __attribute__\(\(optnone\)\))? f_([0-9a-f]+)\(CPU_ARG\) \{", re.MULTILINE)
     remaining = {BASE + addr for addr in selected}
     updates = {}
     chunks = sorted(generated.glob("main_*.c"))
@@ -199,10 +202,10 @@ def main():
             for p_lines, _ in parts:
                 all_lines.extend(p_lines)
             replacement = "\n".join(all_lines)
-            pattern = re.compile(rf"^void(?: __attribute__\(\(optnone\)\))? f_{begin:x}\(Cpu \*c\) \{{\n.*?^\}}", re.MULTILINE | re.DOTALL)
-            prototypes = "".join(f"void f_{addr:x}(Cpu *c);\n" for addr in sorted(all_refs & entries))
-            source = re.sub(rf"^void f_{begin:x}_(?:p\d+|r)\(Cpu \*c\);\n", "", source, flags=re.MULTILINE)
-            source = re.sub(rf"^void f_{begin:x}_(?:p\d+|r)\(Cpu \*c\) \{{\n.*?^\}}\n?", "", source, flags=re.MULTILINE | re.DOTALL)
+            pattern = re.compile(rf"^void(?: __attribute__\(\(optnone\)\))? f_{begin:x}\(CPU_ARG\) \{{\n.*?^\}}", re.MULTILINE | re.DOTALL)
+            prototypes = "".join(f"void f_{addr:x}(CPU_REF);\n" for addr in sorted(all_refs & entries))
+            source = re.sub(rf"^void f_{begin:x}_(?:p\d+|r)\(CPU_REF\);\n", "", source, flags=re.MULTILINE)
+            source = re.sub(rf"^void f_{begin:x}_(?:p\d+|r)\(CPU_ARG\) \{{\n.*?^\}}\n?", "", source, flags=re.MULTILINE | re.DOTALL)
             source = pattern.sub(lambda _: prototypes + replacement, source, count=1)
             if '#include "engage_unwind.h"' not in source:
                 source = '#include "engage_unwind.h"\n' + source

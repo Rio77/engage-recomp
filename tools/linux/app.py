@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -21,7 +22,7 @@ from engage_build import GAMELIB_ID, build, reusable_gamelib, save_incremental_c
 from install_core import Installation, atomic_json, digest, sync_dir
 from processes import stop_session
 
-VERSION = '0.3.4'
+VERSION = '0.3.5'
 BUNDLE = Path(__file__).resolve().parents[2] / 'bin'
 ES = os.environ.get('LANG', '').startswith('es')
 SHADER_CACHE_RESERVE = 512 * 1024**2
@@ -176,7 +177,7 @@ def launchers(root, app):
     for name, mode in [('Engage Recomp', '--play')]:
         # Shell arguments are quoted independently; paths with spaces remain intact.
         script = root / (name.replace(' ', '-') + '.sh')
-        script.write_text('#!/bin/sh\nexport APPIMAGE_EXTRACT_AND_RUN=1\nexec ' +
+        script.write_text('#!/bin/sh\nexec ' +
             shlex.join(['python3', str(wrapper), str(app), '--root', str(root), mode]) + '\n')
         script.chmod(0o755)
         desktop = root / (name.replace(' ', '-') + '.desktop')
@@ -558,7 +559,9 @@ def install(args):
                 if process.poll() is None:
                     stop_session(process)
                 if progress and qdbus: subprocess.run([qdbus, *shlex.split(progress), 'close'], capture_output=True)
-        stored = installation.add_app(app, digest(app))
+        app_hash = digest(app)
+        stored = installation.add_app(app, app_hash)
+        installation.install_runtime(stored, app_hash)
         installation.commit(token, digest(stored), VERSION)
         compile_dir = workspace / 'compile'
         if compile_dir.is_dir():
@@ -736,17 +739,59 @@ def main():
             cwd=installation.root, env=env, pass_fds=(lock_fd,))
         progress = None
         status = 0
+        term_sig = {'val': None}
+
+        class _SignalExit(BaseException):
+            pass
+
+        def _stop_child(signum, _frame):
+            first = term_sig['val'] is None
+            term_sig['val'] = signum
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+            if first:
+                raise _SignalExit()
+
+        prev_sigs = {}
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            try:
+                prev_sigs[sig] = signal.signal(sig, _stop_child)
+            except (OSError, ValueError):
+                pass
         try:
             if complete_frames:
                 progress = subprocess.Popen(
                     [sys.executable, str(Path(__file__).with_name('preparation_window.py')),
                      str(installation.root), str(process.pid), str(BUNDLE / 'icon.png')],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            status = process.wait()
+            try:
+                status = process.wait()
+            except _SignalExit:
+                pass
+            if term_sig['val'] is not None and process.poll() is None:
+                deadline = time.monotonic() + 5.0
+                while process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if process.poll() is None:
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+                process.wait()
         finally:
+            for sig, prev in prev_sigs.items():
+                try:
+                    signal.signal(sig, prev)
+                except (OSError, ValueError):
+                    pass
             if progress is not None:
                 if progress.poll() is None: progress.terminate()
                 progress.wait()
+        if term_sig['val'] is not None:
+            sys.exit(128 + term_sig['val'])
         if status == 42 or rebuild_marker.is_file():
             rebuild_marker.unlink(missing_ok=True)
             rebuild_gamelib(installation, interactive=not args.noninteractive)

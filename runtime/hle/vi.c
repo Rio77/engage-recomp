@@ -25,7 +25,8 @@ static void *vsync_thread(void *arg) {
             if (warned++ < 20) LOG("[vi] vsync timer late by %llums (host throttling?)\n", (unsigned long long)((now - next) / 1000000));
             next = now;  // don't burst-signal to catch up
         }
-        __atomic_add_fetch(&g_vsync_count, 1, __ATOMIC_RELAXED);
+        extern void time_sync(void);  // services/time.c
+        if (__atomic_add_fetch(&g_vsync_count, 1, __ATOMIC_RELAXED) % 60 == 0) time_sync();
         pthread_mutex_lock(&g_klock);
         kernel_signal(vsync_event);
         pthread_mutex_unlock(&g_klock);

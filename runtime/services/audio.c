@@ -1,8 +1,9 @@
 // audren:u (audio renderer) and audout:u.
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdio.h>
-#include <math.h>
 #include <time.h>
 
 #include <SDL3/SDL.h>
@@ -10,6 +11,62 @@
 #include "../hle.h"
 #include "../settings.h"
 #include "../ipc.h"
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} AudioWake;
+
+static bool audio_event_wake_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("ENGAGE_AUDIO_EVENT_WAKE");
+        on = (!e || atoi(e) != 0) ? 1 : 0;
+    }
+    return on != 0;
+}
+
+static void audio_wake_init(AudioWake *w) {
+    pthread_mutex_init(&w->mu, NULL);
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+#ifdef __linux__
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+#endif
+    pthread_cond_init(&w->cv, &attr);
+    pthread_condattr_destroy(&attr);
+}
+
+static void audio_wake_destroy(AudioWake *w) {
+    pthread_cond_destroy(&w->cv);
+    pthread_mutex_destroy(&w->mu);
+}
+
+static void audio_wake_signal(AudioWake *w) {
+    pthread_mutex_lock(&w->mu);
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+}
+
+static void audio_wake_wait_ms(AudioWake *w, int ms) {
+    struct timespec ts;
+#ifdef __linux__
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
+    clock_gettime(CLOCK_REALTIME, &ts);
+#endif
+    uint64_t add = (uint64_t)ms * 1000000ull;
+    ts.tv_sec += (time_t)((ts.tv_nsec + add) / 1000000000ull);
+    ts.tv_nsec = (long)((ts.tv_nsec + add) % 1000000000ull);
+    pthread_mutex_lock(&w->mu);
+    pthread_cond_timedwait(&w->cv, &w->mu, &ts);
+    pthread_mutex_unlock(&w->mu);
+}
+
+static void audio_stream_get_cb(void *userdata, SDL_AudioStream *stream, int additional_amount, int total_amount) {
+    (void)stream; (void)additional_amount; (void)total_amount;
+    if (userdata) audio_wake_signal((AudioWake *)userdata);
+}
 
 // ------------------------------------------------------------------ audren: a CPU mixer modelled on
 // Ryujinx's AudioRenderer (VoiceState / DataSourceHelper / StateUpdater, copies in notes/ryujinx_audio).
@@ -105,6 +162,7 @@ typedef struct {
     FILE *wav;
     uint32_t wav_bytes;
     pthread_t thread;
+    AudioWake wake;
     volatile bool quit;  // reboot (audio_reset)
 } Renderer;
 
@@ -1133,9 +1191,14 @@ static void *renderer_tick(void *arg) {
     }
     while (!r->quit) {
         if (r->stream) {
-            while (SDL_GetAudioStreamQueued(r->stream) >= target && !r->quit) {
-                struct timespec ts = {0, 1000000};
-                nanosleep(&ts, NULL);
+            if (audio_event_wake_on()) {
+                while (SDL_GetAudioStreamQueued(r->stream) >= target && !r->quit)
+                    audio_wake_wait_ms(&r->wake, 20);
+            } else {
+                while (SDL_GetAudioStreamQueued(r->stream) >= target && !r->quit) {
+                    struct timespec ts = {0, 1000000};
+                    nanosleep(&ts, NULL);
+                }
             }
         } else {
             clock_gettime(CLOCK_MONOTONIC, &now);
@@ -1539,6 +1602,7 @@ static void renderer_open_output(Renderer *r) {
     r->stream = open_audio_stream(&spec, "audren");
     if (!r->stream) return;
     if (getenv("LARECOMP_AUDIO_GAIN")) SDL_SetAudioStreamGain(r->stream, (float)atof(getenv("LARECOMP_AUDIO_GAIN")));
+    if (audio_event_wake_on()) SDL_SetAudioStreamGetCallback(r->stream, audio_stream_get_cb, &r->wake);
     SDL_ResumeAudioStreamDevice(r->stream);
 }
 
@@ -1609,6 +1673,7 @@ SERVICE("audren:u", audren_u) {
         if (r->voices > 1024) r->voices = 1024;
         r->nmix = r->submixes + 1;
         pthread_mutex_init(&r->lock, NULL);
+        audio_wake_init(&r->wake);
         r->voice = calloc(r->voices, sizeof(Voice));
         r->chres = calloc(r->voices, sizeof(ChanRes));
         r->chst = calloc(r->voices, sizeof(ChanState));
@@ -1676,6 +1741,7 @@ typedef struct AudioOut {
     KEvent *event;
     uint64_t played;
     pthread_mutex_t lock;
+    AudioWake wake;
     pthread_t thread;
     volatile bool quit;  // reboot (audio_reset)
 } AudioOut;
@@ -1696,9 +1762,11 @@ static void audio_track(Renderer *r, AudioOut *a) {
 
 static void audout_free(AudioOut *a) {
     a->quit = true;
+    audio_wake_signal(&a->wake);
     pthread_join(a->thread, NULL);
     if (a->stream) SDL_DestroyAudioStream(a->stream);
     if (a->wav) fclose(a->wav);
+    audio_wake_destroy(&a->wake);
     free(a);
 }
 
@@ -1722,8 +1790,10 @@ RT_ON_RESET(audio_reset) {
         Renderer *r = g_rens[i];
         if (r) {
             r->quit = true;
+            audio_wake_signal(&r->wake);
             pthread_join(r->thread, NULL);
             if (r->stream) SDL_DestroyAudioStream(r->stream);
+            audio_wake_destroy(&r->wake);
             if (r->wav) { wav_header(r->wav, r->wav_bytes); fclose(r->wav); }
             for (uint32_t m = 0; m < r->nmix; m++) free(r->mix[m].buf);
             free(r->voice), free(r->chres), free(r->chst), free(r->mix), free(r->fx);  // (reverb delay lines leak)
@@ -1756,12 +1826,20 @@ static void *audout_thread(void *arg) {
         uint64_t size = 0, tag = 0, data = 0;
         if (a->state == 0 && a->queued) { size = a->sizes[0]; tag = a->tags[0]; data = a->datas[0]; }
         pthread_mutex_unlock(&a->lock);
-        if (!size) { struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); continue; }
+        if (!size) {
+            if (audio_event_wake_on()) audio_wake_wait_ms(&a->wake, 20);
+            else { struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); }
+            continue;
+        }
         uint64_t frames = size / (2 * ch);
         if (a->stream) {
             apply_gain(a->stream);
             if (data) SDL_PutAudioStreamData(a->stream, (const void *)(uintptr_t)data, (int)size);
-            while (SDL_GetAudioStreamQueued(a->stream) > target && !a->quit) { struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); }
+            if (audio_event_wake_on()) {
+                while (SDL_GetAudioStreamQueued(a->stream) > target && !a->quit) audio_wake_wait_ms(&a->wake, 20);
+            } else {
+                while (SDL_GetAudioStreamQueued(a->stream) > target && !a->quit) { struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); }
+            }
         } else {
             uint64_t ns = frames * 1000000000ull / (a->rate ? a->rate : 48000);
             struct timespec ts = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)};
@@ -1794,7 +1872,7 @@ static void audio_out(Service *s, IpcReq *req, IpcResp *resp) {
     }
     switch (req->cmd) {
     case 0: OUT(uint32_t, 0) = a->state; resp_size(resp, 4); break;   // GetAudioOutState
-    case 1: a->state = 0; break;                                      // Start
+    case 1: a->state = 0; audio_wake_signal(&a->wake); break;        // Start
     case 2: a->state = 1; break;                                      // Stop
     case 3: case 7: {  // AppendAudioOutBuffer(tag) <- AudioOutBuffer {next, samples, capacity, size, offset}
         IpcBuf *b = in_buf(req, 0);
@@ -1815,6 +1893,7 @@ static void audio_out(Service *s, IpcReq *req, IpcResp *resp) {
             a->queued++;
         }
         pthread_mutex_unlock(&a->lock);
+        audio_wake_signal(&a->wake);
         break;
     }
     case 4: resp->copy_handles[resp->ncopy++] = a->ev_r; break;  // RegisterBufferEvent
@@ -1861,6 +1940,7 @@ SERVICE("audout:u", audout_u) {
         if (a->channels != 1 && a->channels != 2 && a->channels != 6) a->channels = 2;
         a->state = 1;
         pthread_mutex_init(&a->lock, NULL);
+        audio_wake_init(&a->wake);
         a->event = kernel_create_event_pair(&a->ev_w, &a->ev_r);
         if (getenv("LARECOMP_AUDOUT_WAV")) a->wav = fopen(getenv("LARECOMP_AUDOUT_WAV"), "wb");
         if (!(getenv("LARECOMP_NO_AUDIO") && strcmp(getenv("LARECOMP_NO_AUDIO"), "0"))) {
@@ -1868,6 +1948,7 @@ SERVICE("audout:u", audout_u) {
             a->stream = open_audio_stream(&spec, NULL);
             if (a->stream) {
                 if (getenv("LARECOMP_AUDIO_GAIN")) SDL_SetAudioStreamGain(a->stream, (float)atof(getenv("LARECOMP_AUDIO_GAIN")));
+                if (audio_event_wake_on()) SDL_SetAudioStreamGetCallback(a->stream, audio_stream_get_cb, &a->wake);
                 SDL_ResumeAudioStreamDevice(a->stream);
             }
         }

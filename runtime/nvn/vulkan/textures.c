@@ -1,6 +1,7 @@
 // Vulkan textures: NVN formats, images, change-detected uploads from guest memory, views and samplers
 // (counterpart of the texture half of metal.m and the view helpers of renderer.m).
 #include <SDL3/SDL_timer.h>
+#include <errno.h>
 #include <float.h>
 #include <math.h>
 #include <pthread.h>
@@ -196,7 +197,7 @@ static bool tex_scalable(const NvnTexture *t) {
 
 bool renderer_texture_first_write(NvnTexture *t) {
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
-    uint64_t total_frames = renderer_present_count();
+    uint64_t total_frames = vk_frame_counter();
     if (!b || !b->presented || (b->req_sx == b->req_sy) || b->touched_frame == total_frames + 1) return false;
     b->touched_frame = total_frames + 1;
     return true;
@@ -217,7 +218,7 @@ bool renderer_texture_frame_fresh(NvnTexture *t) {
     static int on = -1;
     if (on < 0) on = getenv("LARECOMP_NO_FRAME_CLEAR") == NULL;
     TexBackend *b = t ? (TexBackend *)t->backend : NULL;
-    uint64_t total_frames = renderer_present_count();
+    uint64_t total_frames = vk_frame_counter();
     if (!on || !b || !b->scalable || b->frame_cleared == total_frames + 1) return false;
     b->frame_cleared = total_frames + 1;
     return true;
@@ -585,7 +586,7 @@ static uint64_t fnv_sample(const uint8_t *p, uint64_t n) {
 #define PREDEC_TAB_CAP 4096
 #define PREDEC_MAX_BYTES (1024ull << 20)
 #define PREDEC_MAX_TEX_SRC (64ull << 20)
-#define PREDEC_MAX_TEX_RGBA (32ull << 20)
+#define PREDEC_MAX_TEX_RGBA (128ull << 20)
 #define PREDEC_WORKERS 3
 
 typedef struct {
@@ -615,6 +616,7 @@ typedef struct {
 static pthread_mutex_t predec_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t predec_cond = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t predec_copy_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t predec_done_cond = PTHREAD_COND_INITIALIZER;
 static pthread_once_t predec_once = PTHREAD_ONCE_INIT;
 static PredecJob predec_q[PREDEC_Q_CAP];
 static int predec_q_head, predec_q_count;
@@ -703,6 +705,7 @@ static void predecode_reset_all(void) {
         }
     }
     predec_bytes_cached = 0;
+    pthread_cond_broadcast(&predec_done_cond);
     pthread_mutex_unlock(&predec_mu);
 }
 
@@ -720,6 +723,7 @@ static bool predec_calc_rgba_size(const TexLayout *layout, uint32_t layers, uint
 
 static void *predec_worker_fn(void *arg) {
     (void)arg;
+    plat_thread_idle();
     uint8_t *scratch = NULL;
     size_t scratch_cap = 0;
     for (;;) {
@@ -779,6 +783,7 @@ static void *predec_worker_fn(void *arg) {
         pthread_cond_broadcast(&predec_copy_cond);
         if (!ok_copy || aborted || e->job_id != job_id || e->cancelled) {
             if (e->job_id == job_id && e->state == PREDEC_INFLIGHT) memset(e, 0, sizeof *e);
+            pthread_cond_broadcast(&predec_done_cond);
             pthread_mutex_unlock(&predec_mu);
             free(raw);
             continue;
@@ -813,6 +818,7 @@ static void *predec_worker_fn(void *arg) {
         pthread_mutex_lock(&predec_mu);
         if (my_reset_gen != predec_reset_gen || e->job_id != job_id || e->cancelled || !ok_dec) {
             if (e->job_id == job_id && e->state == PREDEC_INFLIGHT) memset(e, 0, sizeof *e);
+            pthread_cond_broadcast(&predec_done_cond);
             pthread_mutex_unlock(&predec_mu);
             free(rgba_all);
             continue;
@@ -823,6 +829,7 @@ static void *predec_worker_fn(void *arg) {
         e->rgba = rgba_all;
         e->seq_order = ++predec_next_id;
         predec_bytes_cached += j.rgba_total;
+        pthread_cond_broadcast(&predec_done_cond);
         pthread_mutex_unlock(&predec_mu);
     }
     return NULL;
@@ -898,13 +905,38 @@ static uint8_t *predecode_take(NvnTexture *t, uint64_t addr, uint64_t total, uin
         if (e->state == PREDEC_EMPTY) break;
         if (e->t == t && e->addr == addr && e->total == total &&
             e->layers == layers && e->levels == levels && e->bw == bw && e->bh == bh && e->srgb == srgb) {
-            if (e->state == PREDEC_READY) {
+            if (e->state == PREDEC_INFLIGHT) {
+                static int wait_inflight = -1;
+                if (wait_inflight < 0) {
+                    const char *we = getenv("ENGAGE_ASTC_WAIT_INFLIGHT");
+                    wait_inflight = (!we || atoi(we) != 0) ? 1 : 0;
+                }
+                if (wait_inflight) {
+                    uint64_t jid = e->job_id;
+                    // Not for long: the decoders run at idle priority and may not run at all while the CPU is busy.
+                    // ENGAGE_ASTC_WAIT_MS=<n>: how long (-1: without limit, the old behaviour).
+                    static int wait_ms = -2;
+                    if (wait_ms == -2) { const char *me = getenv("ENGAGE_ASTC_WAIT_MS"); wait_ms = me ? atoi(me) : 20; }
+                    struct timespec end;
+                    clock_gettime(CLOCK_REALTIME, &end);
+                    end.tv_nsec += (long)(wait_ms > 0 ? wait_ms % 1000 : 0) * 1000000;
+                    end.tv_sec += (wait_ms > 0 ? wait_ms / 1000 : 0) + end.tv_nsec / 1000000000;
+                    end.tv_nsec %= 1000000000;
+                    while (e->state == PREDEC_INFLIGHT && e->job_id == jid && !e->cancelled) {
+                        if (wait_ms < 0) pthread_cond_wait(&predec_done_cond, &predec_mu);
+                        else if (pthread_cond_timedwait(&predec_done_cond, &predec_mu, &end) == ETIMEDOUT) break;
+                    }
+                    if (e->state == PREDEC_INFLIGHT && e->job_id == jid) e->cancelled = true;  // decoded by the caller instead
+                } else {
+                    e->cancelled = true;
+                }
+            }
+            if (e->state == PREDEC_READY && e->t == t && e->addr == addr && e->total == total &&
+                e->layers == layers && e->levels == levels && e->bw == bw && e->bh == bh && e->srgb == srgb) {
                 rgba = e->rgba;
                 *out_full_hash = e->full_hash;
                 predec_bytes_cached -= e->rgba_total;
                 memset(e, 0, sizeof *e);
-            } else if (e->state == PREDEC_INFLIGHT) {
-                e->cancelled = true;
             }
             break;
         }

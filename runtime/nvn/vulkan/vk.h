@@ -122,6 +122,12 @@ void vk_defer_image(VkImage img, VmaAllocation mem);
 void vk_defer_view(VkImageView v);
 void vk_views_forget(TexBackend *b);  // drop (deferred) the cached views of an image being replaced
 uint64_t vk_frame_counter(void);
+void vk_frametime_note_present(uint64_t frame, uint64_t dt_ns);
+void vk_frametime_flush(void);
+bool vk_async_enqueue_present(NvnTexture *t, const int crop[4], uint32_t tex_w, uint32_t tex_h,
+                              uint64_t frame_idx, bool open_menu_test);
+void vk_present_worker_exec(NvnTexture *t, const int crop[4], uint32_t tex_w, uint32_t tex_h,
+                            uint64_t frame_idx, bool open_menu_test);
 
 // ---- shaders / pipelines (shaders.c, exec.c)
 VkShaderModule vk_compile_glsl(const char *src, int stage, const char *name);  // NULL on failure (logged)

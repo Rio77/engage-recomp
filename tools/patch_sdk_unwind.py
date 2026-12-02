@@ -11,7 +11,7 @@ def main():
         "    c->sp = (uint64_t)(c->x[16] + 0x0ull);\n"
         "    return;\n"
         "}\n"
-        "void f_7008519e30(Cpu *c) {"
+        "void f_7008519e30(CPU_ARG) {"
     )
     after = before.replace(
         "    return;",

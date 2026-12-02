@@ -1,5 +1,43 @@
 # Engage Recomp
 
+## 0.3.5
+
+**English**
+
+- **Combat vibration** (F1 → Game → Extras): the controller vibrates with every hit
+  in battle (a softer pulse when it is guarded), Normal or Strong. The fishing
+  minigame's own vibration now works too.
+- **Somniel outfits everywhere** (F1 → Game → Extras): the outfit a unit wears in
+  Somniel is also worn in battle, conversations, supports and real-time scenes.
+  Engaged units keep their Engage attire.
+- **Performance**: a faster CPU path for the recompiled game code and a lighter
+  Vulkan backend (asynchronous presentation and submission, one submission per
+  frame, persistent buffers, direct vertex reads).
+- **Fixed**: white or multicoloured UI panels in dialogues, dark flicker under the
+  UI, a freeze when talking to some NPCs, an intermittent hang, the title screen's
+  DLC (eShop) page hanging, and the accessory room camera moving on its own.
+- Also: once-a-day amiibo limit with the real clock, ASTC texture waits, stick dead
+  zone, AppImage runner signals and runtime extraction, temporary files left behind.
+
+**Español**
+
+- **Vibración en combate** (F1 → Game → Extras): el mando vibra con cada golpe del
+  combate (más suave si se bloquea), en Normal o Fuerte. También funciona la
+  vibración del minijuego de pesca.
+- **Trajes de Somniel en todas partes** (F1 → Game → Extras): el traje que una
+  unidad lleva en Somniel se ve también en combates, conversaciones, apoyos y
+  escenas en tiempo real. En Engage se mantiene el atuendo de Engage.
+- **Rendimiento**: el código recompilado del juego usa menos CPU y el backend
+  Vulkan es más ligero (presentación y envío asíncronos, un envío por frame,
+  búferes persistentes, lectura directa de vértices).
+- **Corregido**: cuadros blancos o de colores en la interfaz de los diálogos,
+  parpadeo oscuro bajo la interfaz, congelación al hablar con algunos NPC, un
+  bloqueo intermitente, la página de DLC (eShop) del título que se quedaba
+  colgada y la cámara de la sala de accesorios que se movía sola.
+- Además: límite diario de amiibo con el reloj real, esperas de texturas ASTC,
+  zona muerta del stick, señales y extracción del runtime en el lanzador
+  AppImage, archivos temporales que quedaban sin borrar.
+
 ## 0.3.4
 
 - Amiibo (`nfp:user` / `nfp:IUser`): evita el cierre en el altar de Somniel al no haber ningún amiibo seleccionado y añade soporte de amiibos virtuales desde la carpeta `<data_root>/Amiibo/` (auto-creada al iniciar/instalar) con selector desplegable en **F1 → Game → Amiibo**, manteniendo la selección armada hasta completarse la lectura en el altar (`ENGAGE_NFP_AMIIBO=0` desactiva la detección).

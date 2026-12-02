@@ -1,6 +1,7 @@
 // Function-entry profiler. LARECOMP_FNPROF=<from>:<to> counts guest function entries (every generated
 // function calls FN_ENTER) between those presented frames, then writes build/fnprof.txt (addr count, most
 // called first). Diffing two runs shows which game functions a change brings in; counts also show hot code.
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,22 +9,27 @@
 #include "hle.h"
 #include "platform.h"
 
-volatile int g_fnprof = 0;  // Dynamic rendezvous: enabled only on GC pause or profiling/tracing
+// Dynamic rendezvous: guest threads take FN_ENTER's slow path only on a GC pause or while profiling/tracing
+// (Cpu.poll_flag of every thread: runtime/kernel.c).
+extern pthread_mutex_t g_klock;
+extern void kernel_set_poll_flag(bool on);  // caller holds g_klock
 static _Atomic bool profile_entries;
 static _Atomic bool g_fnprof_pause;
 static _Atomic bool g_fnprof_env;
 extern void engage_thread_pause_poll(uint64_t pc);
 
-static void fnprof_sync_active(void) {
-    bool on = atomic_load_explicit(&g_fnprof_pause, memory_order_acquire) ||
-              atomic_load_explicit(&profile_entries, memory_order_acquire) ||
-              atomic_load_explicit(&g_fnprof_env, memory_order_acquire);
-    __atomic_store_n(&g_fnprof, on ? 1 : 0, __ATOMIC_SEQ_CST);
+// The sources are read under g_klock: a profile window closing must not clear the flags over a pause just requested.
+static void fnprof_sync_active(bool klock_held) {
+    if (!klock_held) pthread_mutex_lock(&g_klock);
+    kernel_set_poll_flag(atomic_load_explicit(&g_fnprof_pause, memory_order_acquire) ||
+                         atomic_load_explicit(&profile_entries, memory_order_acquire) ||
+                         atomic_load_explicit(&g_fnprof_env, memory_order_acquire));
+    if (!klock_held) pthread_mutex_unlock(&g_klock);
 }
 
-void fnprof_set_pause_active(bool active) {
+void fnprof_set_pause_active(bool active) {  // caller holds g_klock
     atomic_store_explicit(&g_fnprof_pause, active, memory_order_release);
-    fnprof_sync_active();
+    fnprof_sync_active(true);
 }
 
 #define NSLOT (1 << 18)
@@ -93,7 +99,7 @@ static void trace_managed_error(uint64_t object, uint64_t lr) {
     }
 }
 
-void fnprof_hit(uint64_t a, uint64_t lr, uint64_t x0) {
+static void fnprof_hit(uint64_t a, uint64_t lr, uint64_t x0) {
     if (a == 0x7000432ca4ull && ENV("ENGAGE_TRACE_EXCEPTIONS")) trace_managed_error(x0, lr);
     engage_thread_pause_poll(a);
     if (!profile_entries) return;
@@ -106,6 +112,10 @@ void fnprof_hit(uint64_t a, uint64_t lr, uint64_t x0) {
             return;
         }
     }
+}
+
+CPU_PRESERVE_MOST __attribute__((cold)) void fnprof_hit_cpu(Cpu *c, uint64_t addr) {
+    fnprof_hit(addr, c->x[30], c->x[0]);
 }
 
 static int cmp(const void *x, const void *y) {
@@ -123,12 +133,12 @@ void fnprof_frame(uint64_t frame) {
     if (from < 0) return;
     if ((long)frame == from) {
         atomic_store_explicit(&profile_entries, true, memory_order_release);
-        fnprof_sync_active();
+        fnprof_sync_active(false);
         LOG("[fnprof] on at frame %llu\n", (unsigned long long)frame);
     }
     if ((long)frame != to) return;
     atomic_store_explicit(&profile_entries, false, memory_order_release);
-    fnprof_sync_active();
+    fnprof_sync_active(false);
     uint64_t (*rows)[2] = malloc(sizeof(uint64_t[2]) * NSLOT);
     int n = 0;
     for (int i = 0; i < NSLOT; i++)
@@ -149,5 +159,5 @@ __attribute__((constructor)) static void fnprof_early(void) {
     if (e && e[0] == '0' && e[1] == ':') atomic_store_explicit(&profile_entries, true, memory_order_release);
     const char *tr = getenv("ENGAGE_TRACE_EXCEPTIONS");
     if (tr && *tr && strcmp(tr, "0") != 0) atomic_store_explicit(&g_fnprof_env, true, memory_order_release);
-    fnprof_sync_active();
+    fnprof_sync_active(false);
 }

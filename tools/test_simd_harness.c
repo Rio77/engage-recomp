@@ -22,8 +22,7 @@ void rt_svc(Cpu *c, uint32_t imm, uint64_t pc) { (void)c; (void)imm; (void)pc; }
 void rt_brk(Cpu *c, uint32_t imm, uint64_t pc) { (void)c; (void)imm; (void)pc; abort(); }
 void rt_udf(Cpu *c, uint64_t pc) { (void)c; (void)pc; abort(); }
 uint64_t rt_ticks(void) { return 0; }
-volatile int g_fnprof;
-void fnprof_hit(uint64_t addr) { (void)addr; }
+CPU_PRESERVE_MOST void fnprof_hit_cpu(Cpu *c, uint64_t addr) { (void)c; (void)addr; }
 
 static void *map_at(uint64_t addr, size_t len) {
 #ifdef _WIN32

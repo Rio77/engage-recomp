@@ -10,7 +10,7 @@ import struct
 import re
 import time
 
-GAMELIB_ID = 'engage-031-switch-v2'
+GAMELIB_ID = 'engage-035-perf-v6'
 
 
 def reusable_gamelib(path: Path, *, allow_symlink: bool = False) -> bool:
@@ -120,7 +120,9 @@ def build(bundle: Path, workspace: Path, exefs: Path, cheats_path: Path | None =
     resume = os.environ.get('ENGAGE_GAMELIB_RESUME', '0').strip() not in ('', '0', 'false', 'no')
     compiler = [str(bundle / 'zig/zig'), 'cc', '-target', 'x86_64-linux-gnu',
         '-O1', '-g0', '-fno-strict-aliasing', '-Wno-return-type', '-Wno-unused-label',
-        '-fvisibility=hidden', '-mcpu=x86_64_v3', '-fPIC', '-I' + str(source)]
+        '-fvisibility=hidden', '-mcpu=x86_64_v3', '-fPIC', '-momit-leaf-frame-pointer',
+        # (the Cpu has more uses than the default 100 in most functions: without this __restrict does nothing there)
+        '-mllvm', '-capture-tracking-max-uses-to-explore=2000', '-I' + str(source)]
     t_start = time.monotonic()
     probe = workspace / 'compiler-probe.c'
     probe_obj = workspace / 'compiler-probe.o'

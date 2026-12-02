@@ -70,7 +70,7 @@ def unwind_extents(module):
 def split_switches(module, generated):
     table = (generated / "main_table.c").read_text()
     entries = sorted(int(match, 16) for match in
-                     re.findall(r"^void f_([0-9a-f]+)\(Cpu \*c\);$", table, re.MULTILINE))
+                     re.findall(r"^void f_([0-9a-f]+)\(CPU_REF\);$", table, re.MULTILINE))
     entry_set = set(entries)
     switches = {}
     extents = unwind_extents(module) | EXPLICIT_EXTENTS
@@ -175,7 +175,7 @@ def main():
         if not remaining <= switches.keys():
             raise ValueError("Requested address is not a verified split function")
     print(f"Discovered {len(remaining)} split functions with computed branches", flush=True)
-    definition = re.compile(r"^void(?: __attribute__\(\(optnone\)\))? f_([0-9a-f]+)\(Cpu \*c\) \{", re.MULTILINE)
+    definition = re.compile(r"^void(?: __attribute__\(\(optnone\)\))? f_([0-9a-f]+)\(CPU_ARG\) \{", re.MULTILINE)
     chunks = sorted(generated.glob("main_*.c"))
     if CHUNKS_FILTER is not None:
         chunks = [c for c in chunks if c.name in CHUNKS_FILTER]
@@ -187,7 +187,7 @@ def main():
         present = {int(match, 16) for match in definition.findall(source)}
         for begin in sorted(remaining & present):
             end = switches[begin]
-            pattern = re.compile(rf"^void(?: __attribute__\(\(optnone\)\))? f_{begin:x}\(Cpu \*c\) \{{\n.*?^\}}",
+            pattern = re.compile(rf"^void(?: __attribute__\(\(optnone\)\))? f_{begin:x}\(CPU_ARG\) \{{\n.*?^\}}",
                                  re.MULTILINE | re.DOTALL)
             match = pattern.search(updated)
             if not match:
@@ -209,15 +209,15 @@ def main():
             for p_lines, p_refs in parts:
                 route_missing_calls(p_lines, p_refs - entries)
                 all_refs |= p_refs
-            prototypes = "".join(f"void f_{addr:x}(Cpu *c);\n"
+            prototypes = "".join(f"void f_{addr:x}(CPU_REF);\n"
                                  for addr in sorted(all_refs & entries))
             all_lines = list(code)
             for p_lines, _ in parts:
                 all_lines.extend(p_lines)
             replacement = "\n".join(all_lines)
             if match.group() != replacement:
-                updated = re.sub(rf"^void f_{begin:x}_(?:p\d+|r)\(Cpu \*c\);\n", "", updated, flags=re.MULTILINE)
-                updated = re.sub(rf"^void f_{begin:x}_(?:p\d+|r)\(Cpu \*c\) \{{\n.*?^\}}\n?", "", updated, flags=re.MULTILINE | re.DOTALL)
+                updated = re.sub(rf"^void f_{begin:x}_(?:p\d+|r)\(CPU_REF\);\n", "", updated, flags=re.MULTILINE)
+                updated = re.sub(rf"^void f_{begin:x}_(?:p\d+|r)\(CPU_ARG\) \{{\n.*?^\}}\n?", "", updated, flags=re.MULTILINE | re.DOTALL)
                 match = pattern.search(updated)
                 updated = updated[:match.start()] + prototypes + replacement + updated[match.end():]
             remaining.remove(begin)

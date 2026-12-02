@@ -2,6 +2,7 @@
 // rt_aspect_site(); the renderer sets the wide factor (output aspect / 16:9) each frame.
 #include <string.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdlib.h>
 
@@ -10,10 +11,10 @@
 
 #define BACKDROP_HASHES 0x71fe31bbf03c3515ull
 
-static float g_wide = 1.0f;  // output aspect divided by 16:9 (1 = normal)
+static _Atomic float g_wide = 1.0f;  // output aspect divided by 16:9 (1 = normal)
 
-void widescreen_set_factor(float f) { g_wide = f; }
-float widescreen_factor(void) { return g_wide; }
+void widescreen_set_factor(float f) { atomic_store_explicit(&g_wide, f, memory_order_relaxed); }
+float widescreen_factor(void) { return atomic_load_explicit(&g_wide, memory_order_relaxed); }
 
 // Effects drawn as a mesh around the camera, sized to cover a 16:9 view: with the widened camera their outer edge
 // shows (Mysterious Woods fog ring: a hard-edged oval at 32:9, a stray cloud piece at the far left). Their draws
@@ -25,13 +26,14 @@ float widescreen_effect_stretch(uint64_t fs_hash) {
         0xd66b33b13b2eac29ull,  // Mysterious Woods haze layer
         0x1372d4fe34dd4bb4ull,  // Mysterious Woods light-shaft boxes (their sides: vertical streaks at the far left)
     };
-    if (g_wide <= 1.0f) return 1.0f;
+    float wide = widescreen_factor();
+    if (wide <= 1.0f) return 1.0f;
     for (size_t i = 0; i < sizeof k / sizeof k[0]; i++)
-        if (k[i] == fs_hash) return g_wide;
+        if (k[i] == fs_hash) return wide;
     // dungeon darkness around the camera: a hard-edged dark oval once a room shows wider than 16:9 (boxed rooms
     // keep the original vignette)
     extern bool g_room_wide;
-    if (fs_hash == 0xc42e882c08c5e5ebull && g_room_wide) return g_wide;
+    if (fs_hash == 0xc42e882c08c5e5ebull && g_room_wide) return wide;
     return 1.0f;
 }
 
@@ -43,13 +45,13 @@ void widescreen_set_allowed(bool on) { g_allowed = on; }
 
 // Interiors and dungeons use cameras that never load the patched overworld aspect (site 0). Count
 // site-0 loads per presented frame; frames without any are framed 16:9 (pillar/letterboxed).
-static volatile uint64_t g_site0_frame = ~0ull;
+static _Atomic uint64_t g_site0_frame = ~0ull;
 static int g_indoor_streak, g_outdoor_streak;
 
-RT_ON_RESET(widescreen_reset) { g_indoor = false; g_indoor_streak = g_outdoor_streak = 0; }
+RT_ON_RESET(widescreen_reset) { g_indoor = false; g_indoor_streak = g_outdoor_streak = 0; atomic_store_explicit(&g_site0_frame, ~0ull, memory_order_relaxed); }
 
 void widescreen_frame_end(uint64_t frame) {
-    bool saw = g_site0_frame == frame;
+    bool saw = atomic_load_explicit(&g_site0_frame, memory_order_relaxed) == frame;
     if (saw) { g_outdoor_streak++; g_indoor_streak = 0; }
     else { g_indoor_streak++; g_outdoor_streak = 0; }
     bool was = g_indoor;
@@ -60,12 +62,12 @@ void widescreen_frame_end(uint64_t frame) {
 }
 
 float rt_aspect_site(int site) {
-    if (site == 0) { extern uint64_t renderer_present_count(void); g_site0_frame = renderer_present_count(); }
+    if (site == 0) { extern uint64_t renderer_present_count(void); atomic_store_explicit(&g_site0_frame, renderer_present_count(), memory_order_relaxed); }
     static long mask = -2;
     if (mask == -2) mask = getenv("LARECOMP_ASPECT_SITES") ? strtol(getenv("LARECOMP_ASPECT_SITES"), NULL, 0) : -1;
     float base = 16.0f / 9.0f;
     if (mask != -1 && !(mask & (1L << site))) return base;
-    return base * g_wide;  // the output's aspect (wider or narrower than 16:9)
+    return base * widescreen_factor();  // the output's aspect (wider or narrower than 16:9)
 }
 
 // Culling aspect: the game's own value (camera field), widened like the camera.
@@ -80,10 +82,11 @@ float rt_cull_aspect(float orig) {
 float rt_fovy(float orig) {
     static float last = -1;
     if (orig != last && ENV("LARECOMP_LOG_CULL")) { LOG("[widescreen] fovy field %f\n", orig); last = orig; }
-    if (g_wide >= 1.0f || !(orig > 0)) return orig;
+    float cur_wide = widescreen_factor();
+    if (cur_wide >= 1.0f || !(orig > 0)) return orig;
     bool degrees = orig > 3.2f;  // radians otherwise
     float half = (degrees ? orig * (float)M_PI / 180.0f : orig) * 0.5f;
-    float wide = 2.0f * atanf(tanf(half) / g_wide);
+    float wide = 2.0f * atanf(tanf(half) / cur_wide);
     return degrees ? wide * 180.0f / (float)M_PI : wide;
 }
 

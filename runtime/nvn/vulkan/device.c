@@ -491,11 +491,21 @@ static VkPresentModeKHR present_mode(void) {
     return VK_PRESENT_MODE_FIFO_KHR;
 }
 
+static _Atomic int g_win_pixel_w = 0, g_win_pixel_h = 0;
+
+static void update_window_pixel_size(void) {
+    if (!window) return;
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    atomic_store_explicit(&g_win_pixel_w, w, memory_order_relaxed);
+    atomic_store_explicit(&g_win_pixel_h, h, memory_order_relaxed);
+}
+
 static void create_swapchain(void) {
     VkSurfaceCapabilitiesKHR caps;
     VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps));
-    int w, h;
-    SDL_GetWindowSizeInPixels(window, &w, &h);
+    int w = atomic_load_explicit(&g_win_pixel_w, memory_order_relaxed);
+    int h = atomic_load_explicit(&g_win_pixel_h, memory_order_relaxed);
     VkExtent2D ext = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent : (VkExtent2D){(uint32_t)w, (uint32_t)h};
     if (!ext.width || !ext.height) return;  // minimised
     uint32_t nf = 0;
@@ -569,6 +579,32 @@ static void image_barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, V
     vkCmdPipelineBarrier2(cb, &di);
 }
 
+static bool exact_post_barrier_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("ENGAGE_EXACT_POST_BARRIER");
+        on = (!e || atoi(e) != 0) ? 1 : 0;
+    }
+    return on != 0;
+}
+
+static void image_barrier_exact(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to,
+                                VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
+                                VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) {
+    if (!exact_post_barrier_on()) {
+        image_barrier(cb, img, from, to);
+        return;
+    }
+    VkImageMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                               .srcStageMask = src_stage, .srcAccessMask = src_access,
+                               .dstStageMask = dst_stage, .dstAccessMask = dst_access,
+                               .oldLayout = from, .newLayout = to, .image = img,
+                               .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+                               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED};
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
+    vkCmdPipelineBarrier2(cb, &di);
+}
+
 typedef struct { uint32_t image; VkSemaphore acquired; bool ok; } Frame;
 static Frame cur_frame;
 
@@ -576,8 +612,8 @@ static Frame cur_frame;
 // runs directly without an empty swapchain clear+store+load suspend/resume cycle.
 static bool vk_frame_acquire(void) {
     cur_frame.ok = false;
-    int w, h;
-    SDL_GetWindowSizeInPixels(window, &w, &h);
+    int w = atomic_load_explicit(&g_win_pixel_w, memory_order_relaxed);
+    int h = atomic_load_explicit(&g_win_pixel_h, memory_order_relaxed);
     if (!w || !h) return false;  // minimised
     if (!g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height) recreate_swapchain();
     if (!g_vk.swapchain) return false;
@@ -602,7 +638,9 @@ static bool vk_frame_acquire(void) {
 static void vk_frame_start_render(const float clear[4]) {
     if (!cur_frame.ok) return;
     VkCommandBuffer cb = vk_cmd();
-    image_barrier(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    image_barrier_exact(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
     VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_vk.sc_views[cur_frame.image],
                                     .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                     .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -664,7 +702,9 @@ void vk_frame_end(const char *shot_path) {
     vkCmdEndRendering(cb);
     VkSpan shot = {0};
     if (shot_path) save_window_image(cb, &shot);
-    image_barrier(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    image_barrier_exact(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_NONE, 0);
     uint32_t img = cur_frame.image;
     if (!done_sem[img]) done_sem[img] = binary_semaphore();
     uint64_t seq = vk_pending_seq();
@@ -703,9 +743,18 @@ void renderer_set_scale(float sx, float sy);
 uint64_t renderer_present_count(void);
 void renderer_save_texture_tex(TexBackend *b, const char *path);
 
-static uint64_t frames, total_frames, g_frame_counter;
-uint64_t renderer_present_count(void) { return total_frames; }
-uint64_t vk_frame_counter(void) { return g_frame_counter; }
+static uint64_t frames;
+static _Atomic uint64_t total_frames, g_frame_counter;
+uint64_t renderer_present_count(void) { return atomic_load_explicit(&total_frames, memory_order_relaxed); }
+uint64_t vk_frame_counter(void) { return atomic_load_explicit(&g_frame_counter, memory_order_relaxed); }
+// The render side's frame number (per-frame clears, texture checks) advances when the frame's present has EXECUTED, not when
+// the guest queued it: with asynchronous presents the worker is still drawing that frame, and its target was cleared again
+// halfway (black scene under the UI). ENGAGE_FRAME_AT_WORKER=0: advance when queued (old behaviour).
+static bool frame_at_worker_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("ENGAGE_FRAME_AT_WORKER"); on = (e && atoi(e) == 0) ? 0 : 1; }
+    return on != 0;
+}
 static float g_shot_crop[4] = {0, 0, 1, 1};
 static double last_fps_time;
 static NvnTexture *g_last_presented;
@@ -718,17 +767,11 @@ void backend_represent(void) {
     else SDL_Delay(16);
 }
 
-static void backend_present_locked(NvnTexture *t);
 void vk_backend_lock(void);
 void vk_backend_unlock(void);
-void backend_present(NvnTexture *t) {  // (one thread at a time in the backend: exec.c vk_backend_lock)
-    extern void vk_async_drain(void);
-    vk_async_drain();
-    vk_backend_lock();
-    backend_present_locked(t);
-    vk_backend_unlock();
-}
-static void backend_present_locked(NvnTexture *t) {
+
+static void present_worker_impl(NvnTexture *t, const int wc[4], uint32_t tex_w, uint32_t tex_h,
+                                uint64_t frame_idx, bool open_menu_test, const char *win_shot_path) {
     g_last_presented = t;
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
@@ -747,7 +790,7 @@ static void backend_present_locked(NvnTexture *t) {
         if (!post_prepass) vk_frame_start_render(black);
         double dw = g_vk.sc_extent.width, dh = g_vk.sc_extent.height;
         extern void widescreen_frame_end(uint64_t frame);
-        widescreen_frame_end(total_frames);
+        widescreen_frame_end(frame_idx);
         extern void widescreen_set_factor(float f);
         extern bool widescreen_allowed(void);
         // render scale + placement in the window: runtime/nvn/output_scale.c (Video tab "Internal resolution");
@@ -758,21 +801,20 @@ static void backend_present_locked(NvnTexture *t) {
         // interiors / dungeons: their 16:9 centre, or the part inside a room wider than one screen
         extern void widescreen_present_crop(uint64_t, double, float *, double *, double *, double *, double *);
         float crop[4];  // uv origin and size
-        widescreen_present_crop(total_frames, shape, crop, &vx, &vy, &vw, &vh);
+        widescreen_present_crop(frame_idx, shape, crop, &vx, &vy, &vw, &vh);
         // NVN's window crop selects the valid subrectangle of a larger display texture.
         // Compose it with the existing widescreen crop; placement in the host window stays unchanged.
-        const int *wc = t->window_crop;
-        if (wc[0] >= 0 && wc[1] >= 0 && wc[2] > 0 && wc[3] > 0 &&
-            (uint64_t)wc[0] + (uint64_t)wc[2] <= t->width &&
-            (uint64_t)wc[1] + (uint64_t)wc[3] <= t->height) {
-            float cx = (float)wc[0] / t->width, cy = (float)wc[1] / t->height;
-            float cw = (float)wc[2] / t->width, ch = (float)wc[3] / t->height;
+        if (wc[0] >= 0 && wc[1] >= 0 && wc[2] > 0 && wc[3] > 0 && tex_w > 0 && tex_h > 0 &&
+            (uint64_t)wc[0] + (uint64_t)wc[2] <= tex_w &&
+            (uint64_t)wc[1] + (uint64_t)wc[3] <= tex_h) {
+            float cx = (float)wc[0] / tex_w, cy = (float)wc[1] / tex_h;
+            float cw = (float)wc[2] / tex_w, ch = (float)wc[3] / tex_h;
             crop[0] = cx + crop[0] * cw; crop[1] = cy + crop[1] * ch;
             crop[2] *= cw; crop[3] *= ch;
             static int last_crop[4] = {-1, -1, -1, -1};
             if (memcmp(last_crop, wc, sizeof last_crop)) {
                 LOG("[present-crop] %d,%d %dx%d of %ux%u -> viewport %.0f,%.0f %.0fx%.0f\n",
-                    wc[0], wc[1], wc[2], wc[3], t->width, t->height, vx, vy, vw, vh);
+                    wc[0], wc[1], wc[2], wc[3], tex_w, tex_h, vx, vy, vw, vh);
                 memcpy(last_crop, wc, sizeof last_crop);
             }
         }
@@ -785,105 +827,22 @@ static void backend_present_locked(NvnTexture *t) {
         VkImageView src = vk_present_prepare(cb, b, (float)vx, (float)vy, (float)vw, (float)vh, pv, &downsampled);
         if (post_prepass) vk_frame_start_render(black);
         vk_present_blit(cb, b, src, (float)vx, (float)vy, (float)vw, (float)vh, pv, downsampled);
-        static long menu_at = -1;
-        if (menu_at < 0) menu_at = getenv("LARECOMP_MENU_AT") ? atol(getenv("LARECOMP_MENU_AT")) : 0;
-        if (menu_at && (long)total_frames + 1 == menu_at) { extern void menu_test_open(void); menu_test_open(); }
+        if (open_menu_test) { extern void menu_test_open(void); menu_test_open(); }
         menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
-        static long win_shot = -1;
-        if (win_shot < 0) win_shot = getenv("LARECOMP_WINDOW_SHOT") ? atol(getenv("LARECOMP_WINDOW_SHOT")) : 0;
-        bool shot = win_shot && (long)total_frames + 1 == win_shot;
-        vk_frame_end(shot ? "build/window.png" : NULL);
-        if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
+        vk_frame_end(win_shot_path);
     } else {
         extern void renderer_submit_now(void);
         renderer_submit_now();
     }
     extern void vk_prof_frame(uint64_t frame, uint64_t present_ns);
-    vk_prof_frame(total_frames, SDL_GetTicksNS() - t0);
+    vk_prof_frame(frame_idx, SDL_GetTicksNS() - t0);
     frames++;
-    total_frames++;
-    g_frame_counter++;
-    extern void vk_pace_frame(void);
-    vk_pace_frame();  // (exec.c: the game's 30 fps mode when frames don't fit 60)
-    extern void input_frame(uint64_t frame);
-    input_frame(total_frames);
-    static long slow_ms = -1;
-    if (slow_ms < 0) slow_ms = getenv("LARECOMP_SLOW_FRAME_MS") ? atol(getenv("LARECOMP_SLOW_FRAME_MS")) : 0;
-    static long slow_until = -1;  // LARECOMP_SLOW_FRAME_UNTIL=<frame>: the stall ends there (frame pacing recovery tests)
-    if (slow_until < 0) slow_until = getenv("LARECOMP_SLOW_FRAME_UNTIL") ? atol(getenv("LARECOMP_SLOW_FRAME_UNTIL")) : 0;
-    if (slow_ms > 0 && total_frames > 2600 && (!slow_until || (long)total_frames < slow_until)) SDL_Delay((Uint32)slow_ms);
-    extern void fnprof_frame(uint64_t frame);
-    fnprof_frame(total_frames);
-    extern void cheatvm_frame(void);
-    cheatvm_frame();
-    extern void reboot_test_frame(uint64_t frame);  // runtime/main.c (LARECOMP_REBOOT_AT)
-    reboot_test_frame(total_frames);
-    extern void vk_level_change_check(void);
-    vk_level_change_check();
-    static long shot_every = -1;
-    if (shot_every < 0) { const char *e = getenv("LARECOMP_SCREENSHOT_EVERY"); shot_every = e ? atol(e) : 0; }
-    extern bool g_debug_frame;
-    static long debug_at = -1;
-    if (debug_at < 0) { const char *e = getenv("LARECOMP_DEBUG_FRAME"); debug_at = e ? atol(e) : 0; }
-    extern volatile int g_debug_frame_request;
-    const char *debug_request = getenv("ENGAGE_TEST_DEBUG_FRAME");
-    if (debug_request) {
-        FILE *request = fopen(debug_request, "rb");
-        if (request) { fclose(request); remove(debug_request); g_debug_frame_request = 1; }
-    }
-    if (g_debug_frame_request) { g_debug_frame_request = 0; debug_at = (long)total_frames + 1; }
-    // LARECOMP_DEBUG_FRAMES=<n> (with LARECOMP_DEBUG_FRAME / F9): dump n consecutive frames (build/pass_<frame>_NNN.png)
-    static long debug_n = -1;
-    if (debug_n < 0) { const char *e = getenv("LARECOMP_DEBUG_FRAMES"); debug_n = e && atol(e) > 1 ? atol(e) : 1; }
-    g_debug_frame = debug_at && total_frames >= (uint64_t)debug_at && total_frames < (uint64_t)debug_at + (uint64_t)debug_n;
-    {   // LARECOMP_GPUPROF_AT=<frame>[,<frame>...]: GPU time per pass of those frames ("[gpuprof]" in the log)
-        extern bool g_gpuprof_frame;
-        extern void vk_gpuprof_report(void);
-        if (g_gpuprof_frame) { g_gpuprof_frame = false; vk_gpuprof_report(); }
-        const char *e = getenv("LARECOMP_GPUPROF_AT");
-        for (const char *p = e; p && *p;) {
-            long at = strtol(p, (char **)&p, 10);
-            if (at == (long)total_frames) { g_gpuprof_frame = true; break; }
-            if (*p == ',') p++; else break;
-        }
-    }
-    if (g_debug_frame) LOG("===== debug frame %llu =====\n", (unsigned long long)total_frames);
     {
-        const char *capture = getenv("ENGAGE_TEST_CAPTURE");
-        if (capture) {
-            FILE *request = fopen(capture, "rb");
-            if (request) {
-                fclose(request);
-                remove(capture);
-                renderer_save_texture_tex(b, "build/test-capture.png");
-            }
-        }
-    }
-    {   // LARECOMP_SHOT_AT=<frame>,<frame>,... (ascending): the game image at those frames -> build/frames/frame_N.png
-        static const char *next;
-        static int init;
-        if (!init) { init = 1; next = getenv("LARECOMP_SHOT_AT"); if (next) mkdir("build/frames", 0755); }
-        while (next && *next) {
-            long at = strtol(next, (char **)&next, 10);
-            if ((long)total_frames < at) { while (next > getenv("LARECOMP_SHOT_AT") && next[-1] != ',') next--; break; }
-            if ((long)total_frames == at) {
-                char path[256];
-                snprintf(path, sizeof path, "build/frames/frame_%05llu.png", (unsigned long long)total_frames);
-                renderer_save_texture_tex(b, path);
-            }
-            if (*next == ',') next++;
-        }
-    }
-    static long shot_from = -1;
-    if (shot_from < 0) { const char *e = getenv("LARECOMP_SCREENSHOT_FROM"); shot_from = e ? atol(e) : 0; }
-    if (shot_every && total_frames % shot_every == 0 && (long)total_frames >= shot_from) {
-        char path[256];
-        if (shot_from) mkdir("build/frames", 0755);
-        snprintf(path, sizeof path, shot_from ? "build/frames/frame_%05llu.png" : "build/frame_%05llu.png",
-                 (unsigned long long)total_frames);
-        renderer_save_texture_tex(b, path);
-        // a series (SCREENSHOT_FROM) runs on until LARECOMP_WINDOW_SHOT exits
-        if (getenv("LARECOMP_EXIT_AFTER_SHOT") && !shot_from) { fflush(stderr); _exit(0); }
+        static uint64_t ft_prev_ns;
+        uint64_t ft_now = SDL_GetTicksNS();
+        uint64_t ft_dt = ft_prev_ns ? ft_now - ft_prev_ns : 0;
+        ft_prev_ns = ft_now;
+        vk_frametime_note_present(frame_idx + 1, ft_dt);
     }
     double now = SDL_GetTicks() / 1000.0;
     static double fps_iv = -1, prev_present, max_gap;
@@ -893,12 +852,130 @@ static void backend_present_locked(NvnTexture *t) {
     if (now - last_fps_time >= fps_iv) {
         extern const char *game_level_name(void);
         if (last_fps_time > 0)
-            LOG("[vk] t=%.1f frame %llu %.1f fps max %.0fms level %s (%s)\n", now, (unsigned long long)total_frames,
+            LOG("[vk] t=%.1f frame %llu %.1f fps max %.0fms level %s (%s)\n", now, (unsigned long long)(frame_idx + 1),
                 frames / (now - last_fps_time), max_gap * 1000.0, game_level_name(), renderer_stats());
         max_gap = 0;
         frames = 0;
         last_fps_time = now;
     }
+}
+
+void vk_present_worker_exec(NvnTexture *t, const int crop[4], uint32_t tex_w, uint32_t tex_h,
+                            uint64_t frame_idx, bool open_menu_test) {
+    present_worker_impl(t, crop, tex_w, tex_h, frame_idx, open_menu_test, NULL);
+    if (frame_at_worker_on()) atomic_store_explicit(&g_frame_counter, frame_idx + 1, memory_order_release);
+}
+
+void backend_present(NvnTexture *t) {  // guest thread (or main thread during represent)
+    extern void vk_async_drain(void);
+    uint64_t frame_idx = atomic_load_explicit(&total_frames, memory_order_relaxed);
+    uint64_t next_frame = frame_idx + 1;
+    static long menu_at = -1;
+    if (menu_at < 0) menu_at = getenv("LARECOMP_MENU_AT") ? atol(getenv("LARECOMP_MENU_AT")) : 0;
+    bool open_menu_test = menu_at && (long)next_frame == menu_at;
+    static long win_shot = -1;
+    if (win_shot < 0) win_shot = getenv("LARECOMP_WINDOW_SHOT") ? atol(getenv("LARECOMP_WINDOW_SHOT")) : 0;
+    bool shot = win_shot && (long)next_frame == win_shot;
+    static long shot_every = -1;
+    if (shot_every < 0) { const char *e = getenv("LARECOMP_SCREENSHOT_EVERY"); shot_every = e ? atol(e) : 0; }
+    static long shot_from = -1;
+    if (shot_from < 0) { const char *e = getenv("LARECOMP_SCREENSHOT_FROM"); shot_from = e ? atol(e) : 0; }
+    static long debug_at = -1;
+    if (debug_at < 0) { const char *e = getenv("LARECOMP_DEBUG_FRAME"); debug_at = e ? atol(e) : 0; }
+    static long debug_n = -1;
+    if (debug_n < 0) { const char *e = getenv("LARECOMP_DEBUG_FRAMES"); debug_n = e && atol(e) > 1 ? atol(e) : 1; }
+    extern bool g_debug_frame;
+    extern volatile int g_debug_frame_request;
+    const char *debug_request = getenv("ENGAGE_TEST_DEBUG_FRAME");
+    bool need_debug_file = false;
+    if (debug_request) {
+        FILE *request = fopen(debug_request, "rb");
+        if (request) { fclose(request); remove(debug_request); g_debug_frame_request = 1; need_debug_file = true; }
+    }
+    const char *capture = getenv("ENGAGE_TEST_CAPTURE");
+    bool need_capture = false;
+    if (capture) {
+        FILE *request = fopen(capture, "rb");
+        if (request) { fclose(request); remove(capture); need_capture = true; }
+    }
+    bool need_shot_every = shot_every && next_frame % (uint64_t)shot_every == 0 && (long)next_frame >= shot_from;
+    static const char *shot_at_next;
+    static int shot_at_init;
+    if (!shot_at_init) { shot_at_init = 1; shot_at_next = getenv("LARECOMP_SHOT_AT"); if (shot_at_next) mkdir("build/frames", 0755); }
+    bool need_shot_at = false;
+    while (shot_at_next && *shot_at_next) {
+        char *endp = NULL;
+        long at = strtol(shot_at_next, &endp, 10);
+        if ((long)next_frame < at) break;
+        if ((long)next_frame == at) need_shot_at = true;
+        shot_at_next = (*endp == ',') ? endp + 1 : endp;
+        if (!need_shot_at) continue;
+        break;
+    }
+    extern bool g_gpuprof_frame;
+    bool need_gpuprof = g_gpuprof_frame || (getenv("LARECOMP_GPUPROF_AT") != NULL);
+    bool need_debug = need_debug_file || g_debug_frame_request ||
+                      (debug_at && next_frame >= (uint64_t)debug_at && next_frame < (uint64_t)debug_at + (uint64_t)debug_n);
+
+    bool queued = false;
+    bool need_sync = shot || need_capture || need_shot_every || need_shot_at || need_debug || need_gpuprof || open_menu_test;
+    if (!need_sync) queued = vk_async_enqueue_present(t, t->window_crop, t->width, t->height, frame_idx, open_menu_test);
+    if (!queued) {
+        vk_async_drain();
+        vk_backend_lock();
+        present_worker_impl(t, t->window_crop, t->width, t->height, frame_idx, open_menu_test,
+                            shot ? "build/window.png" : NULL);
+        TexBackend *b = vk_tex(t, true);
+        if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) { vk_frametime_flush(); fflush(stderr); _exit(0); }
+        if (g_debug_frame_request) { g_debug_frame_request = 0; debug_at = (long)next_frame + 1; }
+        g_debug_frame = debug_at && next_frame >= (uint64_t)debug_at && next_frame < (uint64_t)debug_at + (uint64_t)debug_n;
+        {
+            extern void vk_gpuprof_report(void);
+            if (g_gpuprof_frame) { g_gpuprof_frame = false; vk_gpuprof_report(); }
+            const char *e = getenv("LARECOMP_GPUPROF_AT");
+            for (const char *p = e; p && *p;) {
+                long at = strtol(p, (char **)&p, 10);
+                if (at == (long)next_frame) { g_gpuprof_frame = true; break; }
+                if (*p == ',') p++; else break;
+            }
+        }
+        if (g_debug_frame) LOG("===== debug frame %llu =====\n", (unsigned long long)next_frame);
+        if (need_capture) renderer_save_texture_tex(b, "build/test-capture.png");
+        if (need_shot_at) {
+            char path[256];
+            snprintf(path, sizeof path, "build/frames/frame_%05llu.png", (unsigned long long)next_frame);
+            renderer_save_texture_tex(b, path);
+        }
+        if (need_shot_every) {
+            char path[256];
+            if (shot_from) mkdir("build/frames", 0755);
+            snprintf(path, sizeof path, shot_from ? "build/frames/frame_%05llu.png" : "build/frame_%05llu.png",
+                     (unsigned long long)next_frame);
+            renderer_save_texture_tex(b, path);
+            if (getenv("LARECOMP_EXIT_AFTER_SHOT") && !shot_from) { vk_frametime_flush(); fflush(stderr); _exit(0); }
+        }
+        vk_backend_unlock();
+    }
+
+    atomic_store_explicit(&total_frames, next_frame, memory_order_release);
+    if (!queued || !frame_at_worker_on()) atomic_store_explicit(&g_frame_counter, next_frame, memory_order_release);
+    extern void vk_pace_frame(void);
+    vk_pace_frame();
+    extern void input_frame(uint64_t frame);
+    input_frame(next_frame);
+    static long slow_ms = -1;
+    if (slow_ms < 0) slow_ms = getenv("LARECOMP_SLOW_FRAME_MS") ? atol(getenv("LARECOMP_SLOW_FRAME_MS")) : 0;
+    static long slow_until = -1;
+    if (slow_until < 0) slow_until = getenv("LARECOMP_SLOW_FRAME_UNTIL") ? atol(getenv("LARECOMP_SLOW_FRAME_UNTIL")) : 0;
+    if (slow_ms > 0 && next_frame > 2600 && (!slow_until || (long)next_frame < slow_until)) SDL_Delay((Uint32)slow_ms);
+    extern void fnprof_frame(uint64_t frame);
+    fnprof_frame(next_frame);
+    extern void cheatvm_frame(void);
+    cheatvm_frame();
+    extern void reboot_test_frame(uint64_t frame);
+    reboot_test_frame(next_frame);
+    extern void vk_level_change_check(void);
+    vk_level_change_check();
 }
 
 // ================================================================== UI thread
@@ -916,6 +993,7 @@ static void quick_exit_handler(void) {
         if (trace) LOG("[vk] exit: saving the pipeline cache\n");
         vk_pipeline_cache_save();
     }
+    vk_frametime_flush();
     if (trace) LOG("[vk] exit: terminating\n");
     fflush(stdout);
     fflush(stderr);
@@ -981,6 +1059,7 @@ void ui_window_init(void) {
     if (!SDL_Vulkan_CreateSurface(window, g_vk.inst, NULL, &g_vk.surface)) FATAL("SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
     pick_device();
     create_device();
+    update_window_pixel_size();
     create_swapchain();
     vk_exec_init();
     vk_shaders_init();
@@ -995,6 +1074,8 @@ void backend_init(void) {
 
 // ---- in-place reboot (runtime/main.c teardown; main thread, guest threads stopped)
 void backend_reset(void) {
+    extern void vk_async_drain(void);
+    vk_async_drain();
     if (!g_vk.dev) return;
     vkDeviceWaitIdle(g_vk.dev);
     extern void vk_textures_reset(void);
@@ -1017,6 +1098,10 @@ int ui_run(void) {
         if (rt_reboot_requested()) return rt_reboot_requested();  // (runtime/main.c tears the game down)
         SDL_Event e;
         while (SDL_WaitEventTimeout(&e, 16)) {
+            if (e.type == SDL_EVENT_WINDOW_RESIZED || e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+                e.type == SDL_EVENT_WINDOW_MINIMIZED || e.type == SDL_EVENT_WINDOW_RESTORED ||
+                e.type == SDL_EVENT_WINDOW_EXPOSED)
+                update_window_pixel_size();
             if (e.type == SDL_EVENT_QUIT) {
                 LOG("window closed\n");
                 // Serialize the exit handler's device wait with rendering and presentation.
@@ -1033,5 +1118,6 @@ int ui_run(void) {
         }
         { extern void input_mouse_sync(SDL_Window *w); input_mouse_sync(window); }
         menu_apply_window_requests(window);
+        update_window_pixel_size();
     }
 }

@@ -36,7 +36,7 @@ def main():
             raise ValueError(f"Unexpected instruction at {offset:#x}")
     module = Module("main", sys.argv[1], 0x7000000000, "c")
     table = (ROOT / "generated/main/main_table.c").read_text()
-    entries = sorted({int(a, 16) for a in re.findall(r"^void f_([0-9a-f]+)\(Cpu \*c\);$", table, re.M)})
+    entries = sorted({int(a, 16) for a in re.findall(r"^void f_([0-9a-f]+)\(CPU_REF\);$", table, re.M)})
     entry_set = set(entries)
     def timing_instruction(generator, address):
         instruction = generator.lift(address)
@@ -61,7 +61,7 @@ def main():
         text = path.read_text()
         updated = text
         for begin in remaining.copy():
-            pattern = re.compile(rf"^void(?: __attribute__\(\(optnone\)\))? f_{begin:x}\(Cpu \*c\) \{{\n.*?^\}}", re.M | re.S)
+            pattern = re.compile(rf"^void(?: __attribute__\(\(optnone\)\))? f_{begin:x}\(CPU_ARG\) \{{\n.*?^\}}", re.M | re.S)
             match = pattern.search(updated)
             if match is None:
                 continue
@@ -73,7 +73,7 @@ def main():
             if module._parts:
                 raise ValueError("Unexpected split timing function")
             route_missing_calls(code, module._refs - entry_set)
-            prototypes = "".join(f"void f_{a:x}(Cpu *c);\n" for a in sorted(module._refs & entry_set))
+            prototypes = "".join(f"void f_{a:x}(CPU_REF);\n" for a in sorted(module._refs & entry_set))
             replacement = prototypes + "\n".join(code)
             updated = updated[:match.start()] + replacement + updated[match.end():]
             remaining.remove(begin)

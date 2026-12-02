@@ -45,6 +45,47 @@ def sanitize(sym):
     return 'hle_' + re.sub(r'[^A-Za-z0-9_]', '_', sym)
 
 
+# Operations of generated code that touch only the Cpu: exact names. Anything else in a loop (a call, an atomic, inline
+# assembly, a helper given an address) keeps the loop's RT_LOOP.
+REGISTER_ONLY = frozenset('''if uint32_t uint64_t int32_t int64_t adds32 adds64 subs32 subs64 logic32 logic64
+    COND_EQ COND_NE COND_CS COND_CC COND_MI COND_PL COND_VS COND_VC COND_HI COND_LS COND_GE COND_LT COND_GT COND_LE
+    ROR32 ROR64 clz32 clz64 rbit32 rbit64 udiv32 udiv64 sdiv32 sdiv64 __builtin_bswap32 __builtin_bswap64
+    VREG VQ VW VS32 VS64 VSF32 VSF64 FP_SETS FP_SETD cmp_s cmp_d fp_op_s fp_op_d fp_fma_s fp_fma_d toint_s toint_d
+    SV_FOP_S SV_FOP_D __builtin_elementwise_max __builtin_elementwise_min'''.split())
+_LOOP_JUMP = re.compile(r'RT_LOOP\(\); goto (L_[0-9a-f]+);')
+_ACCESS = re.compile(r'\b(LD|ST)(8|16|32|64|128)\(')
+_LEAVE = re.compile(r'__attribute__\(\(musttail\)\) return \w+\(c\);')
+_CALLED = re.compile(r'\b([A-Za-z_]\w*)\s*\(')
+
+
+def relax_loops(out, start):
+    """In the function body out[start:] take RT_LOOP off the backward jumps whose instructions (from the label to the
+    jump) are only register operations and plain loads and stores, and make those accesses volatile instead.
+
+    Any cycle's instructions are covered by its backward jumps' spans, so each of them is either in a volatile span or
+    the cycle passes an RT_LOOP. RT_LOOP keeps the compiler from sinking the Cpu's stores out of the loop, volatile loads
+    do not."""
+    labels, plain = {}, {}
+    for i in range(start, len(out)):
+        line = out[i]
+        if line.startswith('L_') and line.endswith(':;'):
+            labels[line[:-2]] = i
+        plain[i] = '__asm__' not in line and 'switch' not in line and all(
+            name in REGISTER_ONLY or _ACCESS.match(name + '(') or name == 'RT_LOOP'
+            for name in _CALLED.findall(_LEAVE.sub('', line)))
+    volatile = set()
+    for i in range(start, len(out)):
+        jumps = _LOOP_JUMP.findall(out[i])
+        if len(jumps) != 1 or jumps[0] not in labels:
+            continue
+        span = range(labels[jumps[0]], i + 1)
+        if all(plain[k] for k in span):
+            out[i] = out[i].replace('RT_LOOP(); goto', 'goto')
+            volatile.update(span)
+    for i in volatile:
+        out[i] = _ACCESS.sub(r'\1V\2(', out[i])
+
+
 class Module:
     def __init__(self, name, path, base, simd='asm'):
         self.name = name
@@ -383,7 +424,7 @@ class Module:
     def emit_function(self, entry, end, labels, tables, hle, dispatch_targets=None):
         self._parts = []
         if entry in hle:
-            out = [f'void {fname(entry)}(Cpu *c) {{']
+            out = [f'void {fname(entry)}(CPU_ARG) {{']
             out.append(f'    {sanitize(hle[entry])}(c);')
             out.append('}')
             return out
@@ -429,14 +470,14 @@ class Module:
                 out.append('L_dispatch:')
                 dtargets = range(lo, hi, 4) if all_labels else sorted(t for t in resolved_targets if lo <= t < hi)
                 cases = ' '.join(f'case {hx(t)}: goto L_{t:x};' for t in dtargets)
-                out.append(f'    switch (c->pc) {{ {cases} default: break; }}')
+                out.append(f'    RT_LOOP(); switch (c->pc) {{ {cases} default: break; }}')
                 out.append(f'    __attribute__((musttail)) return {router}(c);')
             out.append('}')
 
         split_at = self.SPLIT_ALL_LABELS_AT if (all_labels and self.SPLIT_ALL_LABELS_AT) else self.SPLIT_AT
         split_part = self.SPLIT_ALL_LABELS_PART if (all_labels and self.SPLIT_ALL_LABELS_AT) else self.SPLIT_PART
         if end - entry < split_at:
-            out = [f'void{fn_attr(entry, end)} {fname(entry)}(Cpu *c) {{']
+            out = [f'void{fn_attr(entry, end)} {fname(entry)}(CPU_ARG) {{']
             out.append(f'    FN_ENTER({hx(entry)});')
 
             def jump(t):
@@ -446,7 +487,7 @@ class Module:
             self._refs = refs
             return out
 
-        out = [f'void {fname(entry)}(Cpu *c) {{']
+        out = [f'void {fname(entry)}(CPU_ARG) {{']
         bounds = list(range(entry, end, split_part)) + [end]
         if end - bounds[-2] < split_part // 4 and len(bounds) > 2:  # (no small last part)
             del bounds[-2]
@@ -454,13 +495,13 @@ class Module:
         pname = lambda k: f'{fname(entry)}_p{k}'
         rname = f'{fname(entry)}_r'
         part_of = lambda t: next(k for k in range(nparts) if bounds[k] <= t < bounds[k + 1])
-        decls = [f'void {pname(k)}(Cpu *c);' for k in range(nparts)] + [f'void {rname}(Cpu *c);']
+        decls = [f'void {pname(k)}(CPU_REF);' for k in range(nparts)] + [f'void {rname}(CPU_REF);']
         out = decls + out
         out.append(f'    FN_ENTER({hx(entry)});')
         out.append(f'    c->pc = {hx(entry)}; __attribute__((musttail)) return {pname(0)}(c);')
         out.append('}')
         # the router: a dispatch (jump table) to any instruction of the function, to its part
-        out.append(f'void {rname}(Cpu *c) {{')
+        out.append(f'void {rname}(CPU_ARG) {{')
         for k in range(nparts):
             out.append(f'    if (c->pc >= {hx(bounds[k])} && c->pc < {hx(bounds[k + 1])}) {{ __attribute__((musttail)) return {pname(k)}(c); }}')
         out.append('    __attribute__((musttail)) return rt_dispatch(c);')
@@ -479,7 +520,7 @@ class Module:
                 refs.clear()
                 return r
             plabels = {t for t in labels if lo <= t < hi} | {lo}
-            body = list(decls) + [f'void{fn_attr(lo, hi)} {pname(k)}(Cpu *c) {{']
+            body = list(decls) + [f'void{fn_attr(lo, hi)} {pname(k)}(CPU_ARG) {{']
             cases = ' '.join(f'case {hx(t)}: goto L_{t:x};' for t in sorted(plabels))
             body.append(f'    switch (c->pc) {{ {cases} default: break; }}')
             body.append('    __attribute__((musttail)) return rt_dispatch(c);')
@@ -493,7 +534,7 @@ class Module:
                     body.append('L_dispatch:')
                     dtargets = range(lo, hi, 4) if all_labels else sorted(t for t in resolved_targets if lo <= t < hi)
                     cases = ' '.join(f'case {hx(t)}: goto L_{t:x};' for t in dtargets)
-                    body.append(f'    switch (c->pc) {{ {cases} default: break; }}')
+                    body.append(f'    RT_LOOP(); switch (c->pc) {{ {cases} default: break; }}')
                     body.append(f'    __attribute__((musttail)) return {rname}(c);')
                 body.append('}')
             prefs.update(refs)
@@ -502,8 +543,12 @@ class Module:
         self._refs = set()
         return out
 
-    def emit_body(self, lo, hi, labels, tables, jump, refs, out):
+    def emit_body(self, lo, hi, labels, tables, jump_to, refs, out):
         batch = []
+        start = len(out)
+
+        def jump(t):  # (backward: guest memory is read again, runtime/cpu.h RT_LOOP; every loop has one, also tail calls)
+            return ('RT_LOOP(); ' if t <= a else '') + jump_to(t)
 
         def flush():
             if batch:
@@ -577,6 +622,7 @@ class Module:
                 out.append('    return;')
             last = k
         flush()
+        relax_loops(out, start)
         return last
 
 
@@ -859,8 +905,8 @@ def main():
             chunk_name = f'{args.name}_{nchunks:03d}.c'
             path = os.path.join(args.outdir, chunk_name)
             text = ['#include "cpu.h"\n' + ('#include "simd.h"\n' if m.lifter.sc else '')]
-            text += [f'void {fname(r)}(Cpu *c);\n' for r in sorted(refs)]
-            text += [f'void {sanitize(hle[a])}(Cpu *c);\n' for a in sorted(set(hle) & set(fns))]
+            text += [f'void {fname(r)}(CPU_REF);\n' for r in sorted(refs)]
+            text += [f'void {sanitize(hle[a])}(CPU_REF);\n' for a in sorted(set(hle) & set(fns))]
             text += ['\n'.join(body), '\n']
             write_if_changed(path, ''.join(text))
             if args.name == 'main':
@@ -892,7 +938,7 @@ def main():
     with io.StringIO() as f:
         f.write('#include "cpu.h"\n')
         for a in order:
-            f.write(f'void {fname(a)}(Cpu *c);\n')
+            f.write(f'void {fname(a)}(CPU_REF);\n')
         f.write(f'const uint64_t {args.name}_fn_addrs[] = {{\n')
         f.write(',\n'.join(hx(a) for a in order))
         f.write('};\n')
@@ -1010,8 +1056,8 @@ def update_main_chunks(nso_path, outdir, cheats_path, simd='c'):
                 refs |= r
                 fns.append(owner_a)
         text = ['#include "cpu.h"\n' + ('#include "simd.h"\n' if m.lifter.sc else '')]
-        text += [f'void {fname(r)}(Cpu *c);\n' for r in sorted(refs)]
-        text += [f'void {sanitize(hle[a])}(Cpu *c);\n' for a in sorted(set(hle) & set(fns))]
+        text += [f'void {fname(r)}(CPU_REF);\n' for r in sorted(refs)]
+        text += [f'void {sanitize(hle[a])}(CPU_REF);\n' for a in sorted(set(hle) & set(fns))]
         text += ['\n'.join(body), '\n']
         write_if_changed(os.path.join(outdir, c['file']), ''.join(text))
         written.append(c['file'])

@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
 #include <unistd.h>
@@ -40,7 +41,23 @@ typedef struct {
     int mode;
 } TlsCache;
 
-static _Thread_local TlsCache g_tls_cache;
+#define GMEM_TLS_MAX 32
+static _Thread_local TlsCache g_tls_cache[GMEM_TLS_MAX];
+static _Thread_local int g_tls_last;
+static _Thread_local uint32_t g_tls_rr;
+static _Atomic int g_tls_slots_cfg = -1;
+
+static inline int gmem_tls_slots(void) {
+    int s = atomic_load_explicit(&g_tls_slots_cfg, memory_order_relaxed);
+    if (__builtin_expect(s < 0, 0)) {
+        const char *e = getenv("ENGAGE_GMEM_TLS_SLOTS");
+        s = (e && e[0]) ? atoi(e) : 16;
+        if (s < 1) s = 1;
+        if (s > GMEM_TLS_MAX) s = GMEM_TLS_MAX;
+        atomic_store_explicit(&g_tls_slots_cfg, s, memory_order_relaxed);
+    }
+    return s;
+}
 
 const char *guest_mem_status_name(GuestMemStatus st) {
     switch (st) {
@@ -62,8 +79,22 @@ static void publish_internal(int new_mode, const GuestRegion *regions, int count
     uint64_t s = atomic_load_explicit(&g_seq, memory_order_relaxed);
     atomic_store_explicit(&g_seq, s + 1, memory_order_release);  // odd: writer in progress
     atomic_thread_fence(memory_order_seq_cst);
-    if (count > 0 && regions) memcpy(g_regions, regions, (size_t)count * sizeof(GuestRegion));
-    g_nregions = count;
+    if (count > 0 && regions) {
+        int out = 0;
+        for (int i = 0; i < count; i++) {
+            GuestRegion r = regions[i];
+            if (out > 0 && r.size > 0 &&
+                g_regions[out - 1].perm == r.perm &&
+                g_regions[out - 1].addr + g_regions[out - 1].size == r.addr) {
+                g_regions[out - 1].size += r.size;
+            } else {
+                g_regions[out++] = r;
+            }
+        }
+        g_nregions = out;
+    } else {
+        g_nregions = 0;
+    }
     g_win_lo = win_lo;
     g_win_hi = win_hi;
     atomic_store_explicit(&g_mode, new_mode, memory_order_release);
@@ -90,15 +121,30 @@ void guest_mem_test_clear(void) {
 // Binary search for the first region with r.addr + r.size > addr (sorted by addr).
 static GuestMemStatus validate_against_snapshot(uint64_t addr, size_t size, uint32_t req_perm, int mode) {
     uint64_t end = addr + (uint64_t)size;
+    int nslots = gmem_tls_slots();
     for (;;) {
         uint64_t s1 = atomic_load_explicit(&g_seq, memory_order_acquire);
         if (s1 & 1u) continue;  // writer active; retry
 
-        // Fast-path: TLS single-region cache hit
-        if (g_tls_cache.seq == s1 && g_tls_cache.mode == mode &&
-            addr >= g_tls_cache.lo && end <= g_tls_cache.hi &&
-            (g_tls_cache.perm & req_perm) == req_perm) {
-            return GMEM_OK;
+        // Fast-path: TLS associative region cache (MRU slot checked first)
+        int mru = g_tls_last;
+        if (mru >= 0 && mru < nslots) {
+            TlsCache *tc = &g_tls_cache[mru];
+            if (tc->seq == s1 && tc->mode == mode &&
+                addr >= tc->lo && end <= tc->hi &&
+                (tc->perm & req_perm) == req_perm) {
+                return GMEM_OK;
+            }
+        }
+        for (int i = 0; i < nslots; i++) {
+            if (i == mru) continue;
+            TlsCache *tc = &g_tls_cache[i];
+            if (tc->seq == s1 && tc->mode == mode &&
+                addr >= tc->lo && end <= tc->hi &&
+                (tc->perm & req_perm) == req_perm) {
+                g_tls_last = i;
+                return GMEM_OK;
+            }
         }
 
         uint64_t wlo = g_win_lo, whi = g_win_hi;
@@ -156,11 +202,21 @@ static GuestMemStatus validate_against_snapshot(uint64_t addr, size_t size, uint
         uint64_t s2 = atomic_load_explicit(&g_seq, memory_order_acquire);
         if (s1 == s2) {
             if (res == GMEM_OK && hit_hi > hit_lo) {
-                g_tls_cache.seq = s1;
-                g_tls_cache.mode = mode;
-                g_tls_cache.lo = hit_lo;
-                g_tls_cache.hi = hit_hi;
-                g_tls_cache.perm = hit_perm;
+                int slot = -1;
+                for (int i = 0; i < nslots; i++) {
+                    if (g_tls_cache[i].seq != s1 || g_tls_cache[i].mode != mode ||
+                        (g_tls_cache[i].lo == hit_lo && g_tls_cache[i].hi == hit_hi)) {
+                        slot = i;
+                        break;
+                    }
+                }
+                if (slot < 0) slot = (int)(g_tls_rr++ % (uint32_t)nslots);
+                g_tls_cache[slot].seq = s1;
+                g_tls_cache[slot].mode = mode;
+                g_tls_cache[slot].lo = hit_lo;
+                g_tls_cache[slot].hi = hit_hi;
+                g_tls_cache[slot].perm = hit_perm;
+                g_tls_last = slot;
             }
             return res;
         }

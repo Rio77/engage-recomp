@@ -686,3 +686,18 @@ def _prompt_pos(gen, a):
 
 PATCHES[PROMPT_POS_SITE] = _prompt_pos
 PATCHES = {}
+
+
+# Fire Emblem Engage 2.0.0: Somniel outfits everywhere (runtime/hle/outfits.c). AssetTable.Result.Setup's call to
+# ConditionFlags.Add(unit) also adds Somniel's "casual clothes" condition when the setting asks for it.
+OUTFIT_CONDITIONS_SITE = 0x7001bb2718
+
+
+def _outfit_conditions(gen, a):
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x97fff6ba, hex(w)  # bl 0x7001bb0200 (ConditionFlags::Add(unit))
+    return ('{ extern void rt_outfit_conditions(Cpu *); c->x[30] = 0x7001bb271cull; rt_outfit_conditions(c); }'
+            f'  /* {a:#x}: bl ConditionFlags::Add(unit) + Somniel outfits */')
+
+
+PATCHES[OUTFIT_CONDITIONS_SITE] = _outfit_conditions

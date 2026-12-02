@@ -4,6 +4,9 @@
 // These wrappers call the SDK's own implementation (loader_find_symbol), log heap creation (LARECOMP_LOG_HEAPS=1)
 // and every allocation that fails (once per caller), and can grow heaps (heap_scale) - a recomp has memory to spare.
 #include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
 #ifdef _WIN32
 #include <malloc.h>
 #endif
@@ -16,23 +19,30 @@
 uint64_t loader_find_symbol(const char *name);
 void guest_call(Cpu *c, uint64_t addr);
 
-static uint64_t orig(const char *name, uint64_t *cache) {
-    if (!*cache) *cache = loader_find_symbol(name);
-    if (!*cache) FATAL("heaps: no SDK implementation of %s\n", name);
-    return *cache;
+static uint64_t orig(const char *name, _Atomic uint64_t *cache) {
+    uint64_t a = atomic_load_explicit(cache, memory_order_acquire);
+    if (!a) {
+        a = loader_find_symbol(name);
+        if (!a) FATAL("heaps: no SDK implementation of %s\n", name);
+        atomic_store_explicit(cache, a, memory_order_release);
+    }
+    return a;
 }
 
 static void fail_once(const char *what, uint64_t lr, uint64_t size) {
     static uint64_t seen[64];
     static int n;
-    for (int i = 0; i < n; i++) if (seen[i] == lr) return;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&mu);
+    for (int i = 0; i < n; i++) if (seen[i] == lr) { pthread_mutex_unlock(&mu); return; }
     if (n < 64) seen[n++] = lr;
+    pthread_mutex_unlock(&mu);
     LOG("[heaps] %s FAILED (size %#llx) from lr %llx\n", what, (unsigned long long)size, (unsigned long long)lr);
 }
 
 #define CALL(sym)                                    \
     do {                                             \
-        static uint64_t a_;                          \
+        static _Atomic uint64_t a_;                  \
         uint64_t lr_ = c->x[30];                     \
         guest_call(c, orig(sym, &a_));               \
         c->x[30] = lr_;                              \
@@ -41,12 +51,33 @@ static void fail_once(const char *what, uint64_t lr, uint64_t size) {
 // Unit heaps are fixed pools (e.g. 256 x 0x50-byte objects per loaded area: bushsanity's extra actors ran out at
 // ~450 actors around Link). Every unit heap gets UNIT_SCALE times the units in a buffer of ours (the game's own
 // buffer stays unused); freed again in DestroyUnitHeap. LARECOMP_UNIT_HEAP_SCALE overrides (1 = the game's sizes).
-typedef struct { uint64_t head; void *mem; } UnitBuf;
+typedef struct { uint64_t head; void *mem; size_t size; } UnitBuf;
 static UnitBuf g_unit[256];
 static pthread_mutex_t g_unit_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uintptr_t g_unit_lo = UINTPTR_MAX, g_unit_hi = 0;
+
+bool heaps_contains_range(uint64_t addr, size_t size) {
+    if (!size) return true;
+    if (size > UINT64_MAX - addr) return false;
+    uintptr_t lo = atomic_load_explicit(&g_unit_lo, memory_order_acquire);
+    uintptr_t hi = atomic_load_explicit(&g_unit_hi, memory_order_acquire);
+    uint64_t end = addr + size;
+    if (addr < lo || end > hi) return false;
+    pthread_mutex_lock(&g_unit_lock);
+    bool found = false;
+    for (int i = 0; i < 256; i++) {
+        if (!g_unit[i].mem) continue;
+        uintptr_t u0 = (uintptr_t)g_unit[i].mem;
+        uintptr_t u1 = u0 + g_unit[i].size;
+        if (addr >= u0 && end <= u1) { found = true; break; }
+    }
+    pthread_mutex_unlock(&g_unit_lock);
+    return found;
+}
 
 // Reboot: our unit-heap buffers (host memory, not in the guest window) go with the game that made them.
 RT_ON_RESET(heaps_reset) {
+    pthread_mutex_lock(&g_unit_lock);
     for (int i = 0; i < 256; i++)
         if (g_unit[i].mem) {
 #ifdef _WIN32
@@ -55,7 +86,11 @@ RT_ON_RESET(heaps_reset) {
             free(g_unit[i].mem);
 #endif
             g_unit[i].mem = NULL;
+            g_unit[i].size = 0;
         }
+    atomic_store_explicit(&g_unit_lo, UINTPTR_MAX, memory_order_relaxed);
+    atomic_store_explicit(&g_unit_hi, 0, memory_order_relaxed);
+    pthread_mutex_unlock(&g_unit_lock);
 }
 
 static int unit_scale(void) {
@@ -89,7 +124,18 @@ HLE_FUNC("_ZN2nn4lmem14CreateUnitHeapEPvmmiiPNS0_6detail8HeapHeadE", heap_create
     if (mem) {
         pthread_mutex_lock(&g_unit_lock);
         for (int i = 0; i < 256; i++)
-            if (!g_unit[i].mem) { g_unit[i].head = c->x[0] ? c->x[0] : head; g_unit[i].mem = mem; break; }
+            if (!g_unit[i].mem) {
+                uintptr_t u0 = (uintptr_t)mem;
+                uintptr_t u1 = u0 + (size_t)size * (size_t)k;
+                g_unit[i].head = c->x[0] ? c->x[0] : head;
+                g_unit[i].mem = mem;
+                g_unit[i].size = (size_t)size * (size_t)k;
+                if (u0 < atomic_load_explicit(&g_unit_lo, memory_order_relaxed))
+                    atomic_store_explicit(&g_unit_lo, u0, memory_order_release);
+                if (u1 > atomic_load_explicit(&g_unit_hi, memory_order_relaxed))
+                    atomic_store_explicit(&g_unit_hi, u1, memory_order_release);
+                break;
+            }
         pthread_mutex_unlock(&g_unit_lock);
     }
     if (ENV("LARECOMP_LOG_HEAPS"))
@@ -110,6 +156,7 @@ HLE_FUNC("_ZN2nn4lmem15DestroyUnitHeapEPNS0_6detail8HeapHeadE", heap_destroy_uni
             free(g_unit[i].mem);
 #endif
             g_unit[i].mem = NULL;
+            g_unit[i].size = 0;
             break;
         }
     pthread_mutex_unlock(&g_unit_lock);

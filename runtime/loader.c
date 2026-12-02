@@ -128,10 +128,27 @@ const char *loader_symbol_at(uint64_t addr, uint64_t *offset) {
     return best;
 }
 
-static uint64_t resolve(Module *m, uint32_t symidx) {
+static bool hle_plt_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("ENGAGE_HLE_PLT");
+        on = (!e || atoi(e) != 0) ? 1 : 0;
+    }
+    return on != 0;
+}
+
+__attribute__((weak)) bool hle_libc_fast_owns(const char *name);
+
+static uint64_t resolve(Module *m, uint32_t symidx, bool is_plt) {
     Elf64Sym *s = sym(m, symidx);
     const char *name = symname(m, s);
     if (s->shndx) {
+        if (is_plt && hle_plt_on() && strcmp(m->name, "subsdk0") != 0 &&
+            (!hle_libc_fast_owns || hle_libc_fast_owns(name)) &&
+            (s->info & 0xf) == 2 && (s->info >> 4) != 0 && (s->other & 3) == 0) {
+            HostFn impl = hle_lookup_impl(name);
+            if (impl) return hle_register(name, impl);
+        }
         // Engage defines its own C++ allocation operators. SDK libc++ calls
         // them through default-visible weak PLT entries, which the main NSO
         // can override. Local and protected definitions keep their bindings.
@@ -177,7 +194,7 @@ static void relocate(Module *m) {
             case R_ABS64:
             case R_GLOB_DAT:
             case R_JUMP_SLOT: {
-                uint64_t s = resolve(m, si);
+                uint64_t s = resolve(m, si, pass == 1);
                 *where = s ? s + r[i].addend : 0;
                 if (s >= HLE_BASE && s < HLE_BASE + HLE_SIZE) unresolved++;
                 break;
