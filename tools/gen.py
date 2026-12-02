@@ -383,6 +383,15 @@ class Module:
                 else:
                     self.stats['br_dispatch'] += 1
             terminated = ins.kind in ('b', 'br', 'ret', 'trap')
+            if a - self.base in VARIANTS:  # (a patch may branch elsewhere: a code mod's new code, back to its caller)
+                for w in VARIANTS[a - self.base][1]:
+                    v = self.lifter.lift(w, a)
+                    t = getattr(v, 'target', None)
+                    if v.kind in ('b', 'bcond', 'bl') and isinstance(t, int) and self.in_text(t):
+                        if v.kind != 'bl' and entry <= t < end:
+                            labels.add(t)
+                        else:
+                            ext.add(t)
         if not terminated and end < self.hi:
             ext.add(end)
         return labels, ext, tables
@@ -641,6 +650,18 @@ if False:  # LA randomizer patches: off for FE3H
 VARIANTS = {a: ('rando_word', ws) for a, ws in RANDO_CODE.items()}
 
 
+def main_variants(m, cheats_path, mods_dir=None):
+    """{offset: [words]} for main: the cheats' code patches (tools/cheats.py) and the code mods' (tools/modpatch.py,
+    <data root>/mods), each instruction once with every word something may put there."""
+    import cheats
+    import modpatch
+    out = {off: list(ws) for off, ws in cheats.code_variants(cheats_path, lambda off: m.in_text(m.base + off)).items()}
+    for off, ws in modpatch.code_variants(mods_dir, m.nso).items():
+        cur = out.setdefault(off, [])
+        cur += [w for w in ws if w not in cur]
+    return out
+
+
 _FORK_SCAN_MOD = None
 _FORK_EMIT_STATE = None
 
@@ -703,13 +724,13 @@ def main():
     VARIANTS.update((a, ('rando_word', ws)) for a, ws in RANDO_CODE.items())
     m = Module(args.name, args.nso, args.base, args.simd)
     if args.name == 'main':
-        import cheats
         path = os.environ.get('LARECOMP_CHEATS', '../cheats.txt')  # (make gen runs in tools/: the project folder's)
-        cv = cheats.code_variants(path, lambda off: m.in_text(args.base + off))
+        mods = os.environ.get('LARECOMP_MODS') or None
+        cv = main_variants(m, path, mods)
         for off, ws in cv.items():
             VARIANTS[off] = ('cheat_word', ws)
         if cv:
-            print(f'[gen] {path}: {len(cv)} instruction(s) with cheat variants', file=sys.stderr)
+            print(f'[gen] {path}, mods {mods}: {len(cv)} instruction(s) with cheat / mod variants', file=sys.stderr)
         # what got compiled in, for the runtime (a cheat added since needs rebuild: the menu says so)
         os.makedirs(args.outdir, exist_ok=True)
         write_if_changed(os.path.join(args.outdir, 'cheat_variants.txt'),
@@ -965,8 +986,8 @@ def _read_variants_file(path):
     return variants
 
 
-def update_main_chunks(nso_path, outdir, cheats_path, simd='c'):
-    """Incrementally re-emit only the main_*.c chunks affected by changes in cheats.txt.
+def update_main_chunks(nso_path, outdir, cheats_path, simd='c', mods_dir=None):
+    """Incrementally re-emit only the main_*.c chunks affected by changes in cheats.txt and the code mods.
 
     Returns the list of regenerated chunk filenames (e.g. ['main_042.c']), or None if a
     full generation is required (missing/incompatible metadata). Keeps VARIANTS populated
@@ -988,10 +1009,9 @@ def update_main_chunks(nso_path, outdir, cheats_path, simd='c'):
     if m.nso.build_id != meta.get('build_id'):
         return None
 
-    import cheats
     VARIANTS.clear()
     VARIANTS.update((a, ('rando_word', ws)) for a, ws in RANDO_CODE.items())
-    new_cv = cheats.code_variants(cheats_path, lambda off: m.in_text(base + off))
+    new_cv = main_variants(m, cheats_path, mods_dir)
     for off, ws in new_cv.items():
         VARIANTS[off] = ('cheat_word', ws)
 
@@ -1016,6 +1036,14 @@ def update_main_chunks(nso_path, outdir, cheats_path, simd='c'):
         if addr >= entries[begin]:
             return None
         dirty_owners.add(begin)
+        # a branch out of its function to an instruction that doesn't begin one (a code mod's new code, or back
+        # into the middle of a function): the functions are split there, which only a full generation does
+        for w in new_cv.get(off, []):
+            v = m.lifter.lift(w, addr)
+            t = getattr(v, 'target', None)
+            if (v.kind in ('b', 'bcond', 'bl') and isinstance(t, int) and m.in_text(t) and t not in entries
+                    and (v.kind == 'bl' or not begin <= t < entries[begin])):
+                return None
 
     dirty_chunks = [c for c in meta['chunks'] if any(int(item[1], 16) in dirty_owners for item in c['items'])]
     emitted = {}

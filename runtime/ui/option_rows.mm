@@ -15,6 +15,7 @@
 static float g_scale = 1;
 static std::string g_desc_hover, g_desc_focus, g_desc_shown;  // this frame's hovered / selected row, and the last shown
 static std::string g_desc_first;  // the page's first row (shown until a row is selected or hovered)
+static std::string g_desc_page;   // opt_page_desc: shown whenever no row is selected or hovered
 
 static const ImU32 kGold = THEME_GOLD_U32;
 static bool g_next_disabled;
@@ -37,7 +38,10 @@ void opt_begin(const char *id, float scale) {
     ImGui::BeginChild("##rows", ImVec2(avail.x * 0.48f, avail.y), ImGuiChildFlags_None, ImGuiWindowFlags_NavFlattened);
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 4 * scale));  // (rows close)
     g_desc_first.clear();
+    g_desc_page.clear();
 }
+
+void opt_page_desc(const char *desc) { g_desc_page = desc ? desc : ""; }
 
 void opt_section(const char *title) {
     std::string t = title;
@@ -277,6 +281,7 @@ void opt_end(void) {
     // the description: the hovered row (mouse) wins, else the selected one (controller), else the last shown
     if (!g_desc_hover.empty()) g_desc_shown = g_desc_hover;
     else if (!g_desc_focus.empty()) g_desc_shown = g_desc_focus;
+    else if (!g_desc_page.empty()) g_desc_shown = g_desc_page;
     else if (g_desc_shown.empty()) g_desc_shown = g_desc_first;
     ImGui::SameLine(0, 0);
     ImVec2 p = ImGui::GetCursorScreenPos(), avail = ImGui::GetContentRegionAvail();

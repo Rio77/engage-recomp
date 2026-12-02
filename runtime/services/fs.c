@@ -19,6 +19,7 @@
 #include "../rando.h"
 #include "../ipc.h"
 #include "../romfs_build.h"
+#include "../hle/modpatch.h"
 #include "../paths.h"
 
 #define FS_PATH_NOT_FOUND MAKE_RESULT(2, 1)
@@ -189,6 +190,7 @@ typedef struct { uint64_t off, size; char *path; uint32_t meta; } RomFile;
 static RomFile *rom_files;
 static int rom_nfiles;
 static uint64_t rom_data_off;
+static bool rom_indexed;  // (per boot: the mods / seed may have changed; the base layout may be kept)
 
 // Reboot: the next seed builds its own index / overlay when the game opens the RomFS again.
 RT_ON_RESET(fs_reset) {
@@ -203,6 +205,7 @@ RT_ON_RESET(fs_reset) {
     ov_meta = NULL, ov_meta_off = ov_meta_size = ov_end = 0;
     npatches = 0;
     rom_files = NULL, rom_nfiles = 0, rom_data_off = 0;
+    rom_indexed = false;
     // Keep the immutable base RomFS layout cached across in-place reboots when the folder did not change.
     if (g_base_fd >= 0 || !g_romfs_dir || strcmp(g_base_dir, g_romfs_dir) != 0) base_close();
     g_save_dir = "save";
@@ -240,7 +243,7 @@ static uint32_t romfs_hash(uint32_t parent, const char *name, uint32_t len) {
     return hash;
 }
 
-static int path_cmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static int path_casecmp(const void *a, const void *b) { return strcasecmp(*(char *const *)a, *(char *const *)b); }
 
 typedef struct { char rel[1024]; char host[1200]; uint64_t size; } NewFile;
 
@@ -259,7 +262,7 @@ static void walk_new(const char *root, const char *rel, char **known, int nknown
         if (stat(h2, &sb)) continue;
         if (S_ISDIR(sb.st_mode)) { walk_new(root, r2, known, nknown, out, n, cap); continue; }
         const char *key = r2;
-        if (bsearch(&key, known, nknown, sizeof *known, path_cmp)) continue;  // replaces an existing file
+        if (bsearch(&key, known, nknown, sizeof *known, path_casecmp)) continue;  // replaces an existing file
         if (*n == *cap) { *cap = *cap ? *cap * 2 : 64; *out = realloc(*out, sizeof **out * *cap); }
         strlcpy((*out)[*n].rel, r2, sizeof (*out)[*n].rel);
         strlcpy((*out)[*n].host, h2, sizeof (*out)[*n].host);
@@ -291,15 +294,29 @@ static int64_t dir_lookup(const uint8_t *dm, uint64_t dsz, const char *path) {
 
 static void add_new_files(const uint64_t *h, const uint8_t *dmeta, uint64_t dsz, uint64_t fsz) {
     const char *seed = rando_seed_dir();
-    if (!seed) return;
-    char root[1100];
-    snprintf(root, sizeof root, "%s/romfs", seed);
-    char **known = malloc(sizeof *known * rom_nfiles);
+    char **known = malloc(sizeof *known * (rom_nfiles ? rom_nfiles : 1));
     for (int i = 0; i < rom_nfiles; i++) known[i] = rom_files[i].path;
-    qsort(known, rom_nfiles, sizeof *known, path_cmp);
+    qsort(known, rom_nfiles, sizeof *known, path_casecmp);
     NewFile *nf = NULL;
     int n = 0, cap = 0;
-    walk_new(root, "", known, rom_nfiles, &nf, &n, &cap);
+    if (seed) {
+        char root[1100];
+        snprintf(root, sizeof root, "%s/romfs", seed);
+        walk_new(root, "", known, rom_nfiles, &nf, &n, &cap);
+    }
+    // code mods' new game files (runtime/hle/modpatch.c: one per path already)
+    for (int i = 0, nm = modpatch_romfs_count(); i < nm; i++) {
+        const char *rel, *host;
+        struct stat sb;
+        if (!modpatch_romfs_entry(i, &rel, &host) || bsearch(&rel, known, rom_nfiles, sizeof *known, path_casecmp) ||
+            stat(host, &sb))
+            continue;
+        if (n == cap) { cap = cap ? cap * 2 : 64; nf = realloc(nf, sizeof *nf * cap); }
+        strlcpy(nf[n].rel, rel, sizeof nf[n].rel);
+        strlcpy(nf[n].host, host, sizeof nf[n].host);
+        nf[n].size = (uint64_t)sb.st_size;
+        n++;
+    }
     free(known);
     if (!n) return;
     rom_files = realloc(rom_files, sizeof(RomFile) * (rom_nfiles + n));
@@ -334,7 +351,7 @@ static void add_new_files(const uint64_t *h, const uint8_t *dmeta, uint64_t dsz,
         const char *name = slash ? slash + 1 : nf[i].rel;
         if (slash) *slash = 0; else dirp[0] = 0;
         int64_t dir = dir_lookup(dcopy, dsz, dirp);
-        if (dir < 0) { LOG("[fs] seed file %s: directory not in the game's RomFS, skipped\n", nf[i].rel); continue; }
+        if (dir < 0) { LOG("[fs] new file %s: its folder isn't in the game's RomFS, skipped\n", nf[i].rel); continue; }
         uint32_t nl = (uint32_t)strlen(name), d32 = (uint32_t)dir, entry = (uint32_t)o, child;
         memcpy(&child, dcopy + dir + 0xC, 4);  // dir's first file -> becomes our sibling
         uint64_t rel = data_at - rom_data_off, size = nf[i].size;
@@ -368,7 +385,8 @@ static void add_new_files(const uint64_t *h, const uint8_t *dmeta, uint64_t dsz,
     patches[npatches++] = (Patch){0, 0x50, head};
     patches[npatches++] = (Patch){h[3], dsz, dcopy};
     patches[npatches++] = (Patch){hoff, hsz, hcopy};
-    LOG("[fs] randomizer: %d new romfs files\n", added);
+    LOG("[fs] romfs: %d new files (mods / randomizer)\n", added);
+    free(nf);
 }
 
 static void rom_index(void) {
@@ -404,7 +422,9 @@ static void rom_index(void) {
     // (in a copy) to point them at data appended past the end of the image; reads there go to host files.
     for (int i = 0; i < rom_nfiles; i++) {
         char host[1200];
-        if (!rando_romfs_override(rom_files[i].path, host, sizeof host)) continue;
+        const char *mod = modpatch_romfs_file(rom_files[i].path);  // (a mod's file: runtime/hle/modpatch.c)
+        if (mod) strlcpy(host, mod, sizeof host);
+        else if (!rando_romfs_override(rom_files[i].path, host, sizeof host)) continue;
         struct stat sb;
         if (stat(host, &sb)) continue;
         if (!ov_meta) {
@@ -426,7 +446,7 @@ static void rom_index(void) {
         ov_n++;
         ov_end = (ov_end + size + 0xF) & ~0xFull;
     }
-    if (ov_n) LOG("[fs] randomizer: %d romfs files replaced\n", ov_n);
+    if (ov_n) LOG("[fs] romfs: %d files replaced (mods / randomizer)\n", ov_n);
     if (ov_meta) { patches[npatches++] = (Patch){ov_meta_off, ov_meta_size, ov_meta}; }
     add_new_files(h, dmeta, dsz, fsz);
     qsort(rom_files, rom_nfiles, sizeof *rom_files, rom_cmp);
@@ -452,7 +472,10 @@ static ssize_t romfs_read(uint8_t *dst, uint64_t size, uint64_t off) {
                 r = in < ov[i].size ? (ssize_t)(n < ov[i].size - in ? n : ov[i].size - in) : 0;
                 memcpy(dst + done, ov[i].mem + in, (size_t)r);
             } else {
-                if (ov[i].fd < 0) ov[i].fd = open(ov[i].path, O_RDONLY);
+                if (ov[i].fd < 0) {  // (first read of a replaced / added file: logged once)
+                    ov[i].fd = open(ov[i].path, O_RDONLY);
+                    LOG("[fs] romfs: reading %s\n", ov[i].path);
+                }
                 r = in < ov[i].size ? pread(ov[i].fd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, (off_t)in) : 0;
             }
             if (r < 0) r = 0;
@@ -522,8 +545,9 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
 }
 
 static Service *open_romfs_storage(void) {
-    if (!g_base_open) {
-        base_open();
+    if (!g_base_open) base_open();
+    if (!rom_indexed) {  // (again after an in-place reboot, which may keep the base layout open)
+        rom_indexed = true;
         rom_index();
     }
     Storage *st = calloc(1, sizeof *st);

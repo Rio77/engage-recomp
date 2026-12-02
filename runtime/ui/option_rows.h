@@ -10,6 +10,7 @@
 
 void opt_begin(const char *id, float scale);
 void opt_section(const char *title);
+void opt_page_desc(const char *desc);  // the description while no row is selected or hovered (else the page's first row's)
 bool opt_toggle(const char *label, bool *v, bool def, const char *desc);
 // wrap: past the last value back to the first (and the other way); false: stops at the ends
 bool opt_choice(const char *label, int *v, const char *const *names, int n, int def, const char *desc, bool wrap = true);

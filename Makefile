@@ -367,6 +367,11 @@ test-settings:
 	$(CC) -O2 -g -fno-strict-aliasing -Wall -Wextra -Iruntime -Iruntime/nvn $(OSFLAGS) tools/test_settings.c runtime/settings.c runtime/nvn/output_scale.c -lm -o $(B)/nvn-tests/test_settings
 	$(B)/nvn-tests/test_settings
 
+test-modpatch:
+	@mkdir -p $(B)/nvn-tests
+	$(CC) -O2 -g -fno-strict-aliasing -Wall -Wextra -Iruntime $(OSFLAGS) tools/test_modpatch.c runtime/hle/modpatch.c -o $(B)/nvn-tests/test_modpatch
+	$(B)/nvn-tests/test_modpatch
+
 test-libc-hle:
 	@mkdir -p $(B)/nvn-tests
 	$(CC) -O2 -g -fno-strict-aliasing -Wall -Wextra -Iruntime $(OSFLAGS) tools/test_libc_hle.c runtime/hle/libc_fast.c runtime/guest_mem.c -Wl,--gc-sections -pthread -o $(B)/nvn-tests/test_libc_hle

@@ -18,6 +18,7 @@
 #include "osk.h"
 #include "theme.h"
 #include "../hle/cheatvm.h"
+#include "../hle/modpatch.h"
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -569,41 +570,35 @@ static void tab_audio(void) {
     opt_end();
 }
 
-// Quit: exit to desktop or close and rebuild with cheats.txt. Each asks first (progress since the last save is lost);
+// Quit: exit to desktop or close and rebuild with cheats.txt and the mods (rebuild_rows). Each asks first (progress since the last save is lost);
 // B / Esc or Cancel backs out.
 extern "C" void rt_request_reboot(int kind);  // runtime/main.c (RT_REBOOT_REBUILD = 3)
+static void rebuild_rows(const char *id, bool in_game);
 static void tab_quit(float scale, bool in_game) {
-    static int ask;  // 0: the two choices; 1: desktop?; 2: close and rebuild?
+    static bool ask;  // quit to desktop?
     if (ask && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
-        ask = 0;
-    const char *lost = in_game ? "\n\nProgress since your last save is lost." : "";
-    char d1[240], d2[240];
-    snprintf(d1, sizeof d1, "Closes " RT_APP_NAME ".%s", lost);
-    snprintf(d2, sizeof d2, "Closes " RT_APP_NAME " and rebuilds the game code applying cheats from cheats.txt.%s", lost);
+        ask = false;
+    char d1[240];
+    snprintf(d1, sizeof d1, "Closes " RT_APP_NAME ".%s", in_game ? "\n\nProgress since your last save is lost." : "");
     opt_begin("##quit", scale);
     opt_section("Quit");
     if (!ask) {
-        if (opt_action("Quit to Desktop", "", d1)) ask = 1;
-        if (opt_action("Close and Rebuild", "", d2)) ask = 2;
+        if (opt_action("Quit to Desktop", "", d1)) ask = true;
     } else {
-        if (opt_action(ask == 1 ? "Yes, quit to Desktop" : "Yes, close and rebuild", "", ask == 1 ? d1 : d2)) {
+        if (opt_action("Yes, quit to Desktop", "", d1)) {
             settings_save();
-            if (ask == 1) {
-                SDL_Event q = {};
-                q.type = SDL_EVENT_QUIT;
-                SDL_PushEvent(&q);
-            } else {
-                rt_request_reboot(3);
-                set_open(false);
-            }
-            ask = 0;
+            SDL_Event q = {};
+            q.type = SDL_EVENT_QUIT;
+            SDL_PushEvent(&q);
+            ask = false;
         }
-        if (opt_action("Cancel", "", "Stays where you are.")) ask = 0;
+        if (opt_action("Cancel", "", "Stays where you are.")) ask = false;
     }
+    rebuild_rows("quit", in_game);
     opt_end();
 }
 
-// Game: what the game itself is told (its language). Cheats will live here too.
+// Game: what the game itself is told (its language), extras, Amiibo.
 static void tab_game(void) {
     opt_begin("##game", ImGui::GetFontSize() / 34);
     opt_section("System");
@@ -685,13 +680,66 @@ static void tab_game(void) {
         if (opt_dropdown("Amiibo", &sel, anames, 1 + ast.count, 0, adesc)) nfp_ui_select(sel);
     }
 
-    // cheats.txt (Atmosphere's format, in the project folder): runtime/hle/cheatvm.c
-    int nc = cheatvm_count();
+    opt_end();
+}
+
+// Close and Rebuild, asked first (Quit; and at the end of Cheats / Mods while something there needs it): the game
+// closes and the launcher rebuilds the game code with cheats.txt and the mods folder (incremental)
+// a button that asks first ("Yes, ..." / Cancel; B / Esc backs out too): true when confirmed
+static bool confirm_rows(const char *id, const char *label, const char *yes, const char *desc) {
+    static std::string asking;  // the page and button that asked
+    if (asking == id && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
+        asking.clear();
+    if (asking != id) {
+        if (opt_action(label, "", desc)) asking = id;
+        return false;
+    }
+    bool ok = opt_action(yes, "", desc);
+    if (ok || opt_action("Cancel", "", "Stays where you are.")) asking.clear();
+    return ok;
+}
+
+// Restart (Mods, after switching one): the game boots again in place (rt_request_reboot: the window and the menu
+// stay), and the mods are read again (runtime/hle/modpatch.c)
+static void restart_rows(const char *id, bool in_game) {
+    char d[260];
+    snprintf(d, sizeof d, "Restarts the game right here (a few seconds) so the mods you switched take effect.%s",
+             in_game ? "\n\nProgress since your last save is lost." : "");
+    if (confirm_rows(id, "Restart", "Yes, restart", d)) {
+        settings_save();
+        rt_request_reboot(RT_REBOOT_GAME);
+        set_open(false);
+    }
+}
+
+static void rebuild_rows(const char *id, bool in_game) {
+    char d[320];
+    snprintf(d, sizeof d, "Closes " RT_APP_NAME " and rebuilds the game code with the cheats in cheats.txt and the code "
+             "mods in the mods folder (only the code they change: usually a few minutes). Start the game again when it's done.%s",
+             in_game ? "\n\nProgress since your last save is lost." : "");
+    if (confirm_rows(id, "Close and Rebuild", "Yes, close and rebuild", d)) {
+        settings_save();
+        rt_request_reboot(RT_REBOOT_REBUILD);
+        set_open(false);
+    }
+}
+
+// Cheats: cheats.txt (Atmosphere's format, in the game folder): runtime/hle/cheatvm.c
+static void tab_cheats(bool in_game) {
+    opt_begin("##cheats", ImGui::GetFontSize() / 34);
+    char help[900];
+    snprintf(help, sizeof help,
+             "Cheats come from cheats.txt in the game folder:\n%s/cheats.txt\n\n"
+             "It uses Atmosphere's format: a [Name] line, then that cheat's codes (and # lines under the name: its "
+             "description here). An Atmosphere cheat file for Engage 2.0.0 (8C08B9719E085F91847B5E0F935D9488.txt) "
+             "works as it is: copy it there as cheats.txt, then restart the game.\n\n"
+             "Cheats that only write memory (money, items, stats) work right away. Cheats that patch the game's code "
+             "(multipliers such as Exp x2) need it rebuilt once: Close and Rebuild.",
+             rt_data_root());
+    opt_page_desc(help);
+    int nc = cheatvm_count(), need = 0;
     opt_section("Cheats");
-    if (nc == 0)
-        opt_action("No cheats", "", "Put Atmosphere-format cheats in cheats.txt inside the game folder (a [name] line, "
-                   "then its codes), then restart. Cheats that patch the game's code also need a rebuild "
-                   "(Quit > Close and Rebuild).");
+    if (nc == 0) opt_action("No cheats", "", help);
     for (int i = 0; i < nc; i++) {
         CheatInfo ci;
         if (!cheatvm_info(i, &ci) || ci.master) continue;
@@ -699,13 +747,130 @@ static void tab_game(void) {
         std::string d = ci.desc && *ci.desc ? ci.desc : "From cheats.txt (no description: add # lines under its name).";
         if (ci.excludes && *ci.excludes) d += std::string("\n\nOnly one at a time: switching this on turns off ") + ci.excludes + ".";
         if (ci.unsupported) d += "\n\nThis cheat uses an opcode the cheat engine doesn't support, so it can't run.";
-        else if (ci.needs_gen) d +=
-            "\n\nIt patches the game's code, and that patch isn't built in yet: use Quit > Close and Rebuild "
-            "(or `make gen-main && make` in a source checkout).";
+        else if (ci.needs_gen) d += "\n\nIt patches the game's code, and that patch isn't built in yet: use Close and "
+                                    "Rebuild below (only the code it touches is rebuilt).", need++;
         if (ci.unsupported || ci.needs_gen) opt_disable_next();
         if (opt_toggle(ci.name, &on, false, d.c_str())) { cheatvm_set(i, on); settings_save(); }
     }
+    if (need) {
+        opt_section("Rebuild");
+        rebuild_rows("cheats", in_game);
+    }
     opt_end();
+}
+
+// Mods: game files (romfs) and code patches (IPS / pchtxt) in <data root>/mods, docs/MODS.md: runtime/hle/modpatch.c
+static void tab_mods(bool in_game) {
+    opt_begin("##mods", ImGui::GetFontSize() / 34);
+    char help[1000];
+    const char *env = getenv("LARECOMP_MODS");
+    std::string dir = env && *env ? env : std::string(rt_data_root()) + "/mods";
+    snprintf(help, sizeof help,
+             "Mod support is experimental.\n\n"
+             "Mods go in the mods folder of the game folder, each in its own folder (unzipped):\n%s/<mod>/\n\n"
+             "Game files (romfs): the mod's romfs folder, or Cobalt's Data folder, inside it. Code patches for "
+             "Engage 2.0.0: Atmosphere exefs patches (8C08B9719E085F91847B5E0F935D9488.ips), Cobalt's .ips files and "
+             "IPSwitch .pchtxt. Cobalt's plugins (.nro) and its XML / text patches (patches folder) aren't supported "
+             "yet.\n\n"
+             "Switch a mod off or on here, then Restart: a mod is applied when the game starts (cheats switch live). "
+             "A mod that changes the game's code needs it rebuilt once: Close and Rebuild.",
+             dir.c_str());
+    opt_page_desc(help);
+    int nm = modpatch_count();
+    opt_section("Mods");
+    if (nm == 0) opt_action("No mods", "", help);
+    bool restart = false;  // (a mod switched since the game started)
+    for (int i = 0; i < nm; i++) {
+        ModPatchInfo mi;
+        if (!modpatch_info(i, &mi)) continue;
+        restart |= mi.pending && !(mi.on && mi.missing_words);  // (one that needs a rebuild: Close and Rebuild)
+        std::string d;
+        if (mi.pending)
+            d = mi.on ? (mi.missing_words ? "RESTART NEEDED: switched on, but its code isn't built in yet: use Close and "
+                                            "Rebuild below."
+                                          : "RESTART NEEDED: switched on, it applies once the game restarts (Restart below).")
+                      : "RESTART NEEDED: switched off, it stays applied until the game restarts (Restart below).";
+        else if (mi.status == MODPATCH_APPLIED) d = "Applied.";
+        else if (mi.status == MODPATCH_NEEDS_REBUILD)
+            d = "Not applied: it changes the game's code, and that isn't built in yet. Use Close and Rebuild below "
+                "(only the code it touches is rebuilt).";
+        else if (mi.status == MODPATCH_OFF) d = "Off.";
+        else d = mi.cobalt ? "Not applied: it needs Cobalt's plugins or patches, which aren't supported yet."
+                           : "Not applied: none of its patches are for this version of the game (2.0.0).";
+        char facts[400];
+        int k = 0;
+        facts[0] = 0;
+        if (mi.romfs_files) k += snprintf(facts + k, sizeof facts - k, "\n\n%d game file(s) replaced or added.", mi.romfs_files);
+        if (mi.files)
+            k += snprintf(facts + k, sizeof facts - k, "%s%d patch file(s): %d byte(s) of game code, %d of game data.",
+                          k ? "\n" : "\n\n", mi.files, mi.code_bytes, mi.data_bytes);
+        if (mi.ignored) k += snprintf(facts + k, sizeof facts - k, " Patches for other versions are skipped.");
+        if (mi.cobalt && mi.status != MODPATCH_NOTHING)
+            snprintf(facts + k, sizeof facts - k, "\n\nIt also has Cobalt plugins or patches, which aren't supported yet: "
+                     "those parts don't apply.");
+        d += facts;
+        bool on = mi.on;
+        if (on && mi.missing_words) {  // (neither on nor off: switched on, but it can't apply until a rebuild; A: off)
+            d += "\n\nPress A to switch it off instead.";
+            if (opt_action(mi.name, "Needs rebuild", d.c_str()) && !modpatch_set_on(i, false))
+                ImGui::OpenPopup("##modrename");
+        } else if (opt_toggle(mi.name, &on, true, d.c_str()) && !modpatch_set_on(i, on))
+            ImGui::OpenPopup("##modrename");
+        if (mi.pending) {  // (the row's own warning: a mod is read when the game boots, it can't switch live)
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 28 * ImGui::GetFontSize() / 34);
+            ImGui::TextColored(THEME_GOLD, mi.on && mi.missing_words ? "Needs Close and Rebuild" : "Needs a restart");
+        }
+    }
+    if (ImGui::BeginPopup("##modrename")) {
+        ImGui::TextUnformatted("Couldn't rename the mod's folder (is another folder already named so?).");
+        ImGui::EndPopup();
+    }
+    if (restart) {
+        opt_section("Restart");
+        restart_rows("mods-restart", in_game);
+    }
+    if (modpatch_needs_rebuild()) {
+        opt_section("Rebuild");
+        rebuild_rows("mods-rebuild", in_game);
+    }
+    opt_end();
+}
+
+// At start, for a few seconds: the code mods and cheats that need a rebuild to take effect, by name.
+extern "C" int g_nmodules;  // (runtime/loader.c: 0 until the game's modules - and the mods - are loaded)
+static double g_notice_t0 = -1;  // (reset by a reboot: menu_reset)
+static int g_notice_mods = -1;
+static std::string g_notice_text;
+
+static void rebuild_notice(ImGuiIO &io, float scale) {
+    (void)io;
+    if (g_nmodules <= 0) return;
+    if (g_notice_t0 < 0) g_notice_t0 = ImGui::GetTime();
+    if (ImGui::GetTime() - g_notice_t0 > 20) return;
+    if (g_notice_mods < 0) {
+        g_notice_mods = 0;
+        std::string mods, cheats;
+        for (int i = 0, n = modpatch_count(); i < n; i++) {
+            ModPatchInfo mi;
+            if (modpatch_info(i, &mi) && mi.status == MODPATCH_NEEDS_REBUILD) mods += std::string("\n  ") + mi.name;
+        }
+        for (int i = 0, n = cheatvm_count(); i < n; i++) {
+            CheatInfo ci;
+            if (cheatvm_info(i, &ci) && !ci.master && !ci.unsupported && ci.needs_gen) cheats += std::string("\n  ") + ci.name;
+        }
+        g_notice_text.clear();
+        if (!mods.empty()) g_notice_text += "Mods that need a rebuild:" + mods;
+        if (!cheats.empty()) g_notice_text += (g_notice_text.empty() ? "" : "\n") + std::string("Cheats that need a rebuild:") + cheats;
+        g_notice_mods = 1;
+    }
+    if (g_notice_text.empty()) return;
+    ImGui::SetNextWindowPos(ImVec2(12 * scale, 12 * scale));
+    ImGui::SetNextWindowBgAlpha(0.6f);
+    ImGui::Begin("##rebuild_notice", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                               ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
+    ImGui::SetWindowFontScale(0.7f);
+    ImGui::TextColored(THEME_GOLD, "%s", g_notice_text.c_str());
+    ImGui::End();
 }
 
 static void tab_about(void) {
@@ -750,6 +915,7 @@ extern "C" void inventory_overlay_draw(ImVec2 display, ImFont *font);
 // Reboot (runtime/main.c): the game is gone - menu and name dialog close; the ImGui context stays.
 RT_ON_RESET(menu_reset) {
     set_open(false);
+    g_notice_t0 = -1, g_notice_mods = -1;
     g_kbd = 0;
     osk_cancel();
     pthread_mutex_lock(&q_lock);
@@ -821,12 +987,13 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     int ntabs = 0;
     if (prelaunch) tabs[ntabs++] = {"Game Files", -1, true};
     static const char *names[] = {"Video", "Audio", "Save Editor", "Randomizer", "Warp", "Cheats", "Game",
-                                  "Cosmetics", "Controls", "Quit"};
-    // Controls, Video, Audio, Game, Quit (ids stay: test hooks). Link's Awakening's pages - Save Editor, Randomizer,
-    // Warp, its Cheats and Cosmetics - aren't shown: they read and patch that game's memory.
-    static const int order[] = {8, 0, 1, 6, 9};
+                                  "Cosmetics", "Controls", "Quit", "Mods"};
+    // Controls, Video, Audio, Game, Cheats, Mods, Quit (ids stay: test hooks). Link's Awakening's pages - Save
+    // Editor, Randomizer, Warp, Cosmetics - aren't shown: they read and patch that game's memory. (Cheats, id 5: now
+    // Engage's cheats.txt.)
+    static const int order[] = {8, 0, 1, 6, 5, 10, 9};
     for (int i : order)  // (Quit: in game only - the start screen has its own QUIT, and an eleventh tab cut names short)
-        if (i != 9 || !prelaunch) tabs[ntabs++] = {names[i], i, in_game || (i != 2 && i != 4 && i != 5)};
+        if (i != 9 || !prelaunch) tabs[ntabs++] = {names[i], i, in_game || (i != 2 && i != 4)};
     int cur = 0;  // g_tab / g_tab_request hold ids
     for (int i = 0; i < ntabs; i++) if (tabs[i].id == g_tab) cur = i;
     if (!tabs[cur].on) cur = 0;
@@ -916,7 +1083,8 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                     break;
                 case 3: rando_tab_draw(scale); break;
                 case 4: if (warp_tab_draw(scale)) set_open(false); break;
-                case 5: cheats_draw(scale); break;
+                case 5: tab_cheats(in_game); break;
+                case 10: tab_mods(in_game); break;
                 case 6: tab_game(); break;
                 case 7: tab_cosmetics(); break;
                 case 8: tab_about(); break;
@@ -1011,6 +1179,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         ImGui::End();
     }
 
+    rebuild_notice(io, scale);
     if (trk) tracker_overlay_draw(io.DisplaySize, g_font_big ? g_font_big : ImGui::GetFont());
     if (chaos) chaos_overlay_draw(io.DisplaySize, g_font_big ? g_font_big : ImGui::GetFont());
     if (inv) {

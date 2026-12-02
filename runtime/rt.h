@@ -38,6 +38,7 @@ typedef struct Module {
     uint64_t text_off, text_size, ro_off, ro_size, data_off, data_size;
     uint64_t dynamic, init, fini, init_array, init_array_sz, fini_array, fini_array_sz;
     uint64_t symtab, strtab, nsyms;
+    char build_id[65];  // the NSO's build id in hex (trailing zero bytes dropped)
 } Module;
 
 extern Module g_modules[4];

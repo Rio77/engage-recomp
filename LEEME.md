@@ -28,6 +28,15 @@ cambio final, volver a ejecutarlo recupera la instalación. Los intentos fallido
 quedan en `.installer-work`; con el juego y el instalador cerrados podés guardar
 el registro y retirar únicamente esos intentos. No borres `save` ni tu respaldo.
 
+Mods y cheats (experimental): poné cada mod, descomprimido, en su propia carpeta
+dentro de `~/Games/Engage-Recomp/mods/` (la carpeta `mods` de tu instalación):
+mods RomFS (su carpeta `romfs`, o la carpeta `Data` de Cobalt) y parches de código
+para la 2.0.0 (`.ips` de Atmosphere, `.pchtxt` de IPSwitch). Los cheats van en
+`~/Games/Engage-Recomp/cheats.txt` (formato Atmosphere). **F1 → Mods** y
+**F1 → Cheats** los muestran y los encienden o apagan. Los plugins de Cobalt
+(`.nro`) y sus parches XML / de texto aún no son compatibles. Detalles en
+`docs/MODS.md`.
+
 La versión 0.2.0 corrige una traducción de shaders Maxwell que podía oscurecer
 el pasto durante el impacto de un ataque. El juego prepara en segundo plano los
 shaders y pipelines conocidos. Los recursos nuevos todavía pueden producir

@@ -55,6 +55,16 @@ Known issues: intermittent monochrome opening movie; Additional Content can
 freeze while music continues; DLC is not comprehensively validated. Initial
 loads can be slow. See [VALIDATION.md](VALIDATION.md) for actual release checks.
 
+## Mods and cheats (experimental)
+
+Put each mod, unzipped, in its own folder in `~/Games/Engage-Recomp/mods/` (the
+`mods` folder of your installation): RomFS mods (their `romfs` folder, or
+Cobalt's `Data` folder) and code patches for 2.0.0 (Atmosphere `.ips`, IPSwitch
+`.pchtxt`). Cheats go in `~/Games/Engage-Recomp/cheats.txt` (Atmosphere format).
+**F1 → Mods** and **F1 → Cheats** list them and switch them on or off. Cobalt
+plugins (`.nro`) and its XML / text patches aren't supported yet. Mod support is
+experimental. See [docs/MODS.md](docs/MODS.md).
+
 ## Data, updates and recovery
 
 Saves and configuration live in the chosen installation root, separately from

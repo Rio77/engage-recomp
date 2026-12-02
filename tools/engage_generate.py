@@ -14,6 +14,7 @@ def main():
     parser.add_argument('--exefs', type=Path, required=True)
     parser.add_argument('--hle', type=Path, required=True)
     parser.add_argument('--cheats', type=Path, default=None)
+    parser.add_argument('--mods', type=Path, default=None)  # <data root>/mods: code mods (tools/modpatch.py)
     parser.add_argument('--update-cheats', action='store_true')
     args = parser.parse_args()
     workspace = args.workspace.resolve()
@@ -21,6 +22,11 @@ def main():
     hle = args.hle.resolve(strict=True)
     cheats_path = str(args.cheats.resolve()) if args.cheats else os.devnull
     os.environ['LARECOMP_CHEATS'] = cheats_path
+    mods_dir = str(args.mods.resolve()) if args.mods and args.mods.is_dir() else None
+    if mods_dir:
+        os.environ['LARECOMP_MODS'] = mods_dir
+    else:
+        os.environ.pop('LARECOMP_MODS', None)
     os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
     # Preflight every module before generating any output.
     from nso import Nso
@@ -33,7 +39,8 @@ def main():
     original = sys.argv
     try:
         if args.update_cheats:
-            dirty = gen.update_main_chunks(str(exefs / 'main'), str(workspace / 'generated/main'), cheats_path, simd='c')
+            dirty = gen.update_main_chunks(str(exefs / 'main'), str(workspace / 'generated/main'), cheats_path, simd='c',
+                                          mods_dir=mods_dir)
             if dirty is not None:
                 (workspace / 'dirty_chunks.txt').write_text('\n'.join(dirty) + ('\n' if dirty else ''))
                 if dirty:
@@ -65,12 +72,11 @@ def main():
             gen.main()
         # Re-populate gen.VARIANTS with main's cheats before running main post-passes
         # (sdk/subsdk0 gen.main() cleared gen.VARIANTS above).
-        import cheats
         from gen import Module as _Mod
         _m = _Mod('main', str(exefs / 'main'), 0x7000000000, 'c')
         gen.VARIANTS.clear()
         gen.VARIANTS.update((a, ('rando_word', ws)) for a, ws in gen.RANDO_CODE.items())
-        for off, ws in cheats.code_variants(cheats_path, lambda o: _m.in_text(0x7000000000 + o)).items():
+        for off, ws in gen.main_variants(_m, cheats_path, mods_dir).items():
             gen.VARIANTS[off] = ('cheat_word', ws)
         import patch_sdk_unwind
         sys.argv = ['patch-sdk', str(workspace / 'generated/sdk')]

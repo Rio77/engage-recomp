@@ -334,6 +334,15 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
         else unsetenv("LARECOMP_CHEATS");
 #endif
         LOG("[gamebuild] cheats: %s\n", has_cheats ? cheats : "(none)");
+        char mods[1100];  // and the code mods' (tools/modpatch.py): the mods folder beside it
+        snprintf(mods, sizeof mods, "%s" SEP "mods", rt_data_root());
+        bool has_mods = access(mods, R_OK) == 0;
+#ifdef _WIN32
+        _putenv_s("LARECOMP_MODS", has_mods ? mods : "");
+#else
+        if (has_mods) setenv("LARECOMP_MODS", mods, 1);
+        else unsetenv("LARECOMP_MODS");
+#endif
     }
     for (int i = 0; i < NGEN && ok; i++) {
         Gen *g = &gens[i];

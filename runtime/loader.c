@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "rt.h"
+#include "hle/modpatch.h"
 
 Module g_modules[4];
 int g_nmodules;
@@ -69,6 +70,10 @@ static void load_nso(Module *m, const char *path, uint64_t base) {
             memcpy(dst, raw + seg[i][0], seg[i][2]);
         }
     }
+    int idn = 32;
+    while (idn > 0 && raw[0x40 + idn - 1] == 0) idn--;
+    for (int i = 0; i < idn; i++) snprintf(m->build_id + 2 * i, 3, "%02x", raw[0x40 + i]);
+    m->build_id[2 * idn] = 0;
     free(raw);
     m->base = base;
     m->size = size;
@@ -216,5 +221,6 @@ void loader_load(const char *exefs) {
         snprintf(path, sizeof path, "%s/%s", exefs, m->name);
         load_nso(m, path, mods[i].base);
     }
+    modpatch_apply(&g_modules[0]);  // code mods (<data root>/mods), before relocation as Atmosphere patches
     for (int i = 0; i < g_nmodules; i++) relocate(&g_modules[i]);
 }

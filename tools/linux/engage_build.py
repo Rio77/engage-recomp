@@ -8,9 +8,15 @@ import shutil
 import subprocess
 import struct
 import re
+import sys
 import time
 
 GAMELIB_ID = 'engage-035-perf-v6'
+
+# cheats.py / modpatch.py: beside this file in the AppImage, in tools/ in a source checkout
+for _dir in (Path(__file__).resolve().parent, Path(__file__).resolve().parents[1]):
+    if (_dir / 'modpatch.py').is_file() and str(_dir) not in sys.path:
+        sys.path.append(str(_dir))
 
 
 def reusable_gamelib(path: Path, *, allow_symlink: bool = False) -> bool:
@@ -83,6 +89,59 @@ def save_incremental_cache(src_workspace: Path, cache_dir: Path):
         if p.is_file():
             shutil.copy2(p, cache_dir / so_name)
 
+def nso_layout(path: Path):
+    """(build id hex, .text (offset, size), image size) of an NSO from its header (no decompression)."""
+    raw = path.read_bytes()[:0x100]
+    if raw[:4] != b'NSO0': raise ValueError(f'{path} is not an NSO')
+    text = struct.unpack_from('<II', raw, 0x14)
+    data_off, data_size = struct.unpack_from('<II', raw, 0x34)
+    bss = struct.unpack_from('<I', raw, 0x3C)[0]
+    return raw[0x40:0x60].rstrip(b'\0').hex(), text, data_off + data_size + bss
+
+
+def compiled_variants(library: Path):
+    """{(offset, word)} the library was built with (its .so.cheats: cheats' and code mods' instruction variants)."""
+    out = set()
+    try:
+        for line in library.with_suffix('.so.cheats').read_text(encoding='ascii').splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                out.add((int(parts[0], 16), int(parts[1], 16)))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def missing_code_patches(library: Path, main: Path, cheats_path: Path | None, mods_dir: Path | None):
+    """The cheats and code mods whose instruction patches the library doesn't have compiled in ([] = none)."""
+    import cheats
+    import modpatch
+    build_id, text, size = nso_layout(main)
+    have = compiled_variants(library)
+    lo, hi = text[0], text[0] + text[1]
+    missing = []
+    if cheats_path and cheats_path.is_file():
+        for name, words in cheats.parse(str(cheats_path)):
+            needed = cheats.code_variants_of(words, lambda off: lo <= off < hi and off % 4 == 0)
+            if any((off, w) not in have for off, ws in needed.items() for w in ws):
+                missing.append('cheat ' + name)
+    if mods_dir and mods_dir.is_dir():
+        mods = modpatch.scan_mods(str(mods_dir), build_id)
+        final = modpatch.overlay(mods, range(size))
+        by_word = {}
+        for off, b in final.items():
+            if lo <= off < hi:
+                by_word.setdefault(off & ~3, {})[off & 3] = b
+        for mod in mods:
+            touched = {(off + i) & ~3 for off, d in mod.patches for i in range(len(d)) if lo <= off + i < hi}
+            for w in touched:
+                want = by_word[w]
+                if not any(o == w and all(((word >> (8 * i)) & 0xFF) == b for i, b in want.items()) for o, word in have):
+                    missing.append('mod ' + mod.name)
+                    break
+    return missing
+
+
 def verify_library(path):
     """Reject accidentally incomplete guest linkage without external binutils."""
     raw = path.read_bytes()
@@ -104,7 +163,7 @@ def verify_library(path):
 
 
 def build(bundle: Path, workspace: Path, exefs: Path, cheats_path: Path | None = None,
-          incremental: bool = False, existing_so: Path | None = None):
+          incremental: bool = False, existing_so: Path | None = None, mods_path: Path | None = None):
     bundle, workspace, exefs = bundle.resolve(), workspace.resolve(), exefs.resolve()
     workspace.mkdir(parents=True, exist_ok=True)
     source = workspace / 'source/runtime'
@@ -163,6 +222,8 @@ def build(bundle: Path, workspace: Path, exefs: Path, cheats_path: Path | None =
     gen_cmd = [str(bundle / 'engagegen/engagegen'), '--workspace', str(workspace),
                '--exefs', str(exefs), '--hle', str(source / 'hle_symbols.txt'),
                '--cheats', resolved_cheats]
+    if mods_path and mods_path.is_dir():  # (code mods: tools/modpatch.py)
+        gen_cmd += ['--mods', str(mods_path.resolve())]
 
     dirty_files: list[str] = []
     if can_incremental:

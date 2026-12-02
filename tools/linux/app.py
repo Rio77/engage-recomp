@@ -18,11 +18,11 @@ import textwrap
 import time
 import traceback
 import uuid
-from engage_build import GAMELIB_ID, build, reusable_gamelib, save_incremental_cache
+from engage_build import GAMELIB_ID, build, missing_code_patches, reusable_gamelib, save_incremental_cache
 from install_core import Installation, atomic_json, digest, sync_dir
 from processes import stop_session
 
-VERSION = '0.3.6'
+VERSION = '0.3.7'
 BUNDLE = Path(__file__).resolve().parents[2] / 'bin'
 ES = os.environ.get('LANG', '').startswith('es')
 SHADER_CACHE_RESERVE = 512 * 1024**2
@@ -526,11 +526,16 @@ def install(args):
         command = [sys.executable, str(Path(__file__).resolve()), '--worker', str(workspace),
                    '--exefs', str(exefs), '--romfs', str(romfs)]
         if dlc: command += ['--dlc', str(dlc)]
-        if (installation.root / 'cheats.txt').is_file():
-            command += ['--cheats', str(installation.root / 'cheats.txt')]
+        cheats_file, mods_dir = installation.root / 'cheats.txt', installation.root / 'mods'
+        if cheats_file.is_file():
+            command += ['--cheats', str(cheats_file)]
+        if mods_dir.is_dir():
+            command += ['--mods', str(mods_dir)]
+        # The same game library (GAMELIB_ID) is kept whatever the cheats and code mods: what they need beyond what
+        # it has compiled in is added afterwards by an incremental rebuild (only the code they touch).
         existing_lib = installation.root / 'extracted/engagegame.so'
-        if (not args.force and not (installation.root / 'cheats.txt').is_file()
-                and reusable_gamelib(existing_lib)):
+        reused = not args.force and reusable_gamelib(existing_lib)
+        if reused:
             command += ['--reuse-gamelib', str(existing_lib)]
         with log.open('w') as stream:
             process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
@@ -568,6 +573,17 @@ def install(args):
             save_incremental_cache(compile_dir, installation.root / 'cache/gamelib-build')
         launchers(installation.root, stored)
         installation.cleanup_workspace(token)
+        if reused:
+            extracted = installation.root / 'extracted'
+            try:
+                missing = missing_code_patches(extracted / 'engagegame.so', extracted / 'exefs/main',
+                                               cheats_file, mods_dir)
+            except (OSError, ValueError) as error:
+                missing = ['(' + str(error) + ')']
+            if missing:
+                with log.open('a') as stream:
+                    stream.write('Code patches not compiled in yet: ' + ', '.join(missing) + '\n')
+                rebuild_gamelib(installation, interactive=not args.noninteractive)
         shader_status = 'skipped'
         if not args.no_shaders:
             shader_status = prepare_shaders_step(
@@ -607,6 +623,7 @@ def _run_rebuild_worker(installation: Installation):
         cache_build,
         extracted / 'exefs',
         cheats_path=cheats_file if cheats_file.is_file() else None,
+        mods_path=installation.root / 'mods',
         incremental=True,
         existing_so=extracted / 'engagegame.so',
     )
@@ -672,7 +689,7 @@ def main():
     parser = argparse.ArgumentParser()
     for flag in ('install', 'play', 'settings', 'prepare-shaders', 'no-shaders', 'force', 'noninteractive', 'no-dlc', 'rebuild', 'rebuild-worker'):
         parser.add_argument('--' + flag, action='store_true')
-    for flag in ('root', 'exefs', 'romfs', 'dlc', 'worker', 'appimage', 'reuse-gamelib', 'cheats'):
+    for flag in ('root', 'exefs', 'romfs', 'dlc', 'worker', 'appimage', 'reuse-gamelib', 'cheats', 'mods'):
         parser.add_argument('--' + flag, type=Path)
     args = parser.parse_args()
     if args.dlc and args.no_dlc: parser.error('--dlc and --no-dlc are mutually exclusive')
@@ -690,10 +707,13 @@ def main():
             print('Reusing verified game library', flush=True)
             shutil.copy2(reuse, staged / 'engagegame.so')
             (staged / 'engagegame.so.id').write_text(GAMELIB_ID + '\n')
+            if reuse.with_suffix('.so.cheats').is_file():  # (the cheat / code mod patches it has compiled in)
+                shutil.copy2(reuse.with_suffix('.so.cheats'), staged / 'engagegame.so.cheats')
         else:
             print('Generating and compiling game library', flush=True)
             cheats_path = getattr(args, 'cheats', None)
-            output = build(BUNDLE, args.worker / 'compile', staged / 'exefs', cheats_path=cheats_path)
+            output = build(BUNDLE, args.worker / 'compile', staged / 'exefs', cheats_path=cheats_path,
+                           mods_path=getattr(args, 'mods', None))
             shutil.copy2(output, staged / output.name)
             shutil.copy2(output.with_suffix('.so.id'), staged / 'engagegame.so.id')
             if output.with_suffix('.so.cheats').is_file():

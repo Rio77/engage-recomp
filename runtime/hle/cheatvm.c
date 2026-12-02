@@ -24,7 +24,9 @@
 
 #define MAX_CHEATS 128
 #define MAX_WORDS 1024
-#define MAX_CODE 512
+#define MAX_CODE 8192   // instructions patched at once (cheats + code mods: runtime/hle/modpatch.c)
+#define CODE_HASH 16384 // (a power of two above MAX_CODE)
+#define MOD_OWNER (-2)  // the owner of the code mods' instructions (always on)
 #define CHEATS_FILE "cheats.txt"
 #define VARIANTS_FILE "generated/main/cheat_variants.txt"
 
@@ -45,12 +47,14 @@ static Cheat g_cheats[MAX_CHEATS];
 static int g_ncheats = -1;  // -1: not loaded
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// code words written by cheats: address -> word, and the cheat that wrote it
+// code words written by cheats and code mods: address -> word, and the cheat that wrote it (MOD_OWNER: a mod).
+// g_code_idx[hash(addr)] = index + 1 (open addressing): cheat_word() runs at every patched instruction.
 static struct { uint64_t addr; uint32_t word; int owner; } g_code[MAX_CODE];
 static int g_ncode;
-// instructions compiled with variants (addr, word)
-static struct { uint64_t addr; uint32_t word; } g_var[MAX_CODE];
-static int g_nvar;
+static int g_code_idx[CODE_HASH];
+// instructions compiled with variants (addr, word): the library's .so.cheats
+static struct { uint64_t addr; uint32_t word; } *g_var;
+static int g_nvar, g_var_loaded;
 
 // settings read before the cheats were loaded (larecomp settings file: cheat.<key> = 1)
 static char g_pending[MAX_CHEATS][96];
@@ -67,7 +71,34 @@ static bool in_main_text(uint64_t a) {
     return m && a >= m->base + m->text_off && a < m->base + m->text_off + m->text_size;
 }
 
+static void load_variants(void) {
+    if (g_var_loaded) return;
+    g_var_loaded = 1;
+    // the cheat / code mod patches the game code was built with: next to the library a start-screen build made
+    // (gamebuild.c) or the installer's, else the source checkout's generated/ (make gen-main)
+    extern const char *gamelib_path(void);
+    char vf[1200] = "";
+    if (gamelib_path()) snprintf(vf, sizeof vf, "%s.cheats", gamelib_path());
+    FILE *f = vf[0] ? fopen(vf, "r") : NULL;
+    if (!f) f = fopen(VARIANTS_FILE, "r");
+    if (!f) return;
+    unsigned long long off;
+    unsigned w;
+    int cap = 0;
+    while (fscanf(f, "%llx %x", &off, &w) == 2) {
+        if (g_nvar == cap) {
+            cap = cap ? cap * 2 : 256;
+            void *n = realloc(g_var, (size_t)cap * sizeof *g_var);
+            if (!n) break;
+            g_var = n;
+        }
+        g_var[g_nvar].addr = 0x7000000000ull + off, g_var[g_nvar++].word = w;
+    }
+    fclose(f);
+}
+
 static bool compiled(uint64_t addr, uint32_t word) {
+    load_variants();
     for (int i = 0; i < g_nvar; i++)
         if (g_var[i].addr == addr && g_var[i].word == word) return true;
     return false;
@@ -105,23 +136,10 @@ static int op_len(uint32_t w) {  // words in the opcode starting with w (0: unkn
 static void load(void) {
     if (g_ncheats >= 0) return;
     g_ncheats = 0;
-    // the cheat patches the game code was built with: next to the library a start-screen build made (gamebuild.c),
-    // else the source checkout's generated/ (make gen-main)
-    extern const char *gamelib_path(void);
-    char vf[1200] = "";
-    if (gamelib_path()) snprintf(vf, sizeof vf, "%s.cheats", gamelib_path());
-    FILE *f = vf[0] ? fopen(vf, "r") : NULL;
-    if (!f) f = fopen(VARIANTS_FILE, "r");
-    if (f) {
-        unsigned long long off;
-        unsigned w;
-        while (g_nvar < MAX_CODE && fscanf(f, "%llx %x", &off, &w) == 2)
-            g_var[g_nvar].addr = 0x7000000000ull + off, g_var[g_nvar++].word = w;
-        fclose(f);
-    }
+    load_variants();
     char cheats_path[1200];
     snprintf(cheats_path, sizeof cheats_path, "%s/%s", rt_data_root(), CHEATS_FILE);
-    f = fopen(cheats_path, "r");
+    FILE *f = fopen(cheats_path, "r");
     if (!f) f = fopen(CHEATS_FILE, "r");
     if (!f) { LOG("[cheats] no %s (tried %s): no cheats\n", CHEATS_FILE, cheats_path); return; }
     char line[1024];
@@ -191,27 +209,86 @@ static void load(void) {
 }
 
 // ------------------------------------------------------------------ the generated code's side
-uint32_t cheat_word(uint64_t addr) {
-    // (no lock: a stale read for one frame is harmless; entries are written whole)
-    for (int i = 0; i < g_ncode; i++)
-        if (g_code[i].addr == addr) return g_code[i].word;
-    return 0;
-}
+static unsigned code_hash(uint64_t addr) { return (unsigned)((addr >> 2) * 0x9E3779B1u) & (CODE_HASH - 1); }
 
-static void code_write(uint64_t addr, uint32_t word, int owner) {
-    for (int i = 0; i < g_ncode; i++)
-        if (g_code[i].addr == addr) { g_code[i].word = word, g_code[i].owner = owner; return; }
-    if (g_ncode < MAX_CODE) {
-        g_code[g_ncode].owner = owner;
-        g_code[g_ncode].word = word;
-        __atomic_store_n(&g_code[g_ncode].addr, addr, __ATOMIC_RELEASE);
-        __atomic_add_fetch(&g_ncode, 1, __ATOMIC_RELEASE);
+uint32_t cheat_word(uint64_t addr) {
+    // (no lock: a stale read for one frame is harmless; entries are written whole, then published in the index)
+    for (unsigned h = code_hash(addr);; h = (h + 1) & (CODE_HASH - 1)) {
+        int i = __atomic_load_n(&g_code_idx[h], __ATOMIC_ACQUIRE);
+        if (!i) return 0;
+        if (g_code[i - 1].addr == addr) return __atomic_load_n(&g_code[i - 1].word, __ATOMIC_RELAXED);
     }
 }
 
-static void code_release(int owner) {  // a cheat switched off: its instructions back to the originals
+static void code_write(uint64_t addr, uint32_t word, int owner) {
+    unsigned h = code_hash(addr);
+    for (;; h = (h + 1) & (CODE_HASH - 1)) {
+        int i = g_code_idx[h];
+        if (!i) break;
+        if (g_code[i - 1].addr == addr) {
+            g_code[i - 1].owner = owner;
+            __atomic_store_n(&g_code[i - 1].word, word, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    if (g_ncode < MAX_CODE) {
+        int i = g_ncode++;
+        g_code[i].owner = owner, g_code[i].word = word, g_code[i].addr = addr;
+        __atomic_store_n(&g_code_idx[h], i + 1, __ATOMIC_RELEASE);
+    }
+}
+
+// ------------------------------------------------------------------ code mods (runtime/hle/modpatch.c)
+bool cheatvm_compiled(uint64_t addr, uint32_t word) {
+    pthread_mutex_lock(&g_lock);
+    bool ok = compiled(addr, word);
+    pthread_mutex_unlock(&g_lock);
+    return ok;
+}
+
+static struct { uint64_t addr; uint32_t word; } *g_mod;  // the code mods' words (what a cheat switched off restores)
+static int g_nmod, g_mod_cap;
+
+static uint32_t mod_word_at(uint64_t addr) {
+    for (int i = 0; i < g_nmod; i++)
+        if (g_mod[i].addr == addr) return g_mod[i].word;
+    return 0;
+}
+
+void cheatvm_mod_word(uint64_t addr, uint32_t word) {
+    pthread_mutex_lock(&g_lock);
+    int i = 0;
+    while (i < g_nmod && g_mod[i].addr != addr) i++;
+    if (i == g_nmod && g_nmod == g_mod_cap) {
+        int cap = g_mod_cap ? g_mod_cap * 2 : 256;
+        void *n = realloc(g_mod, (size_t)cap * sizeof *g_mod);
+        if (n) g_mod = n, g_mod_cap = cap;
+    }
+    if (i < g_mod_cap) {
+        g_mod[i].addr = addr, g_mod[i].word = word;
+        if (i == g_nmod) g_nmod++;
+        code_write(addr, word, MOD_OWNER);
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+void cheatvm_mod_reset(void) {
+    pthread_mutex_lock(&g_lock);
     for (int i = 0; i < g_ncode; i++)
-        if (g_code[i].owner == owner) g_code[i].word = 0;
+        if (g_code[i].owner == MOD_OWNER) __atomic_store_n(&g_code[i].word, 0, __ATOMIC_RELEASE);
+    g_nmod = 0;
+    pthread_mutex_unlock(&g_lock);
+}
+
+static uint32_t mod_word_at(uint64_t addr);
+
+static void code_release(int owner) {  // a cheat switched off: its instructions back to the originals (or a mod's)
+    for (int i = 0; i < g_ncode; i++)
+        if (g_code[i].owner == owner) {
+            uint32_t m = mod_word_at(g_code[i].addr);
+            g_code[i].owner = m ? MOD_OWNER : owner;
+            __atomic_store_n(&g_code[i].word, m, __ATOMIC_RELEASE);
+        }
 }
 
 // ------------------------------------------------------------------ the VM

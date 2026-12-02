@@ -10,7 +10,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 BASE = ROOT / 'build/linux/x86_64'
 OUT = ROOT / 'build/dist'
-VERSION = 'Engage-Recomp-0.3.6'
+VERSION = 'Engage-Recomp-0.3.7'
 
 def sha(path):
     result = hashlib.sha256()
@@ -40,6 +40,7 @@ def main():
         shutil.copy2(ROOT / 'docs/icon/engage.png', kit / 'engage.png')
         (kit / 'docs').mkdir()
         shutil.copy2(ROOT / 'docs/KNOWN-PORTRAIT-ISSUE.md', kit / 'docs/KNOWN-PORTRAIT-ISSUE.md')
+        shutil.copy2(ROOT / 'docs/MODS.md', kit / 'docs/MODS.md')
         shutil.copytree(BASE / 'licenses', kit / 'licenses')
         for name in ('Install.sh', 'Install.desktop', image.name): (kit / name).chmod(0o755)
         checksums(kit)

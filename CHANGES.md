@@ -1,5 +1,45 @@
 # Engage Recomp
 
+## 0.3.7
+
+**English**
+
+- **Mods (experimental)**: put each mod, unzipped, in its own folder in
+  `~/Games/Engage-Recomp/mods/`.
+  - **RomFS mods** (their `romfs` folder, or Cobalt's `Data` folder) replace or
+    add game files. Nothing to rebuild.
+  - **Code patches** for 2.0.0 (Atmosphere `.ips`, Cobalt's root `.ips`,
+    IPSwitch `.pchtxt`): what each one needs is worked out from the patch
+    itself. Data changes apply at once; code changes are compiled in once, and
+    only the code they touch is rebuilt (seconds to minutes).
+  - Cobalt plugins (`.nro`) and its XML / text patches aren't supported yet.
+- **F1 → Mods and F1 → Cheats** tabs: switch mods on or off (**Restart**
+  applies it in a few seconds), and **Close and Rebuild** appears where a mod or
+  cheat needs it. At start, the game lists the mods and cheats that need a
+  rebuild.
+- **Updating with cheats no longer recompiles everything**: the compiled game
+  library is kept and only missing cheat / mod code is rebuilt.
+
+**Español**
+
+- **Mods (experimental)**: pon cada mod, descomprimido, en su propia carpeta
+  dentro de `~/Games/Engage-Recomp/mods/`.
+  - **Mods RomFS** (su carpeta `romfs`, o la carpeta `Data` de Cobalt):
+    reemplazan o añaden archivos del juego. No hace falta recompilar.
+  - **Parches de código** para la 2.0.0 (`.ips` de Atmosphere, `.ips` en la
+    raíz de un mod de Cobalt, `.pchtxt` de IPSwitch): lo que necesita cada uno se
+    deduce del propio parche. Los cambios de datos se aplican al momento; los de
+    código se compilan una vez, y solo se recompila el código que tocan (de
+    segundos a minutos).
+  - Los plugins de Cobalt (`.nro`) y sus parches XML / de texto aún no son
+    compatibles.
+- **Pestañas F1 → Mods y F1 → Cheats**: enciende o apaga mods (**Restart** lo
+  aplica en unos segundos), y **Close and Rebuild** aparece donde un mod o cheat
+  lo necesita. Al iniciar, el juego enumera los mods y cheats que necesitan
+  recompilar.
+- **Actualizar con cheats ya no recompila todo**: se conserva la librería del
+  juego compilada y solo se recompila el código de cheats / mods que falte.
+
 ## 0.3.6
 
 **English**

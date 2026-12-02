@@ -23,6 +23,10 @@ bool cheatvm_info(int i, CheatInfo *out);
 void cheatvm_set(int i, bool on);
 uint32_t cheat_word(uint64_t addr);  // the generated code's question: the active instruction there (0: the original)
 bool cheatvm_settings_load(const char *key, const char *val);  // cheat.<name> = 1
+// code mods (runtime/hle/modpatch.c): is that instruction compiled in; put it there for good (the mod is on)
+bool cheatvm_compiled(uint64_t addr, uint32_t word);
+void cheatvm_mod_word(uint64_t addr, uint32_t word);
+void cheatvm_mod_reset(void);  // forget the code mods' words (a boot loads them again: runtime/hle/modpatch.c)
 void cheatvm_settings_save(FILE *f);
 
 #ifdef __cplusplus
