@@ -11,6 +11,16 @@ R_AARCH64_ABS64, R_AARCH64_GLOB_DAT, R_AARCH64_JUMP_SLOT, R_AARCH64_RELATIVE = 2
 class Nso:
     def __init__(self, path):
         raw = open(path, 'rb').read()
+        if raw[0x10:0x14] == b'NRO0':  # NRO (Cobalt plugins): uncompressed image, MOD0 as in an NSO
+            size = struct.unpack_from('<I', raw, 0x18)[0]
+            segs = [struct.unpack_from('<II', raw, 0x20 + i * 8) for i in range(3)]
+            self.bss_size = struct.unpack_from('<I', raw, 0x38)[0]
+            self.build_id = raw[0x40:0x60].rstrip(b'\0').hex()
+            self.text, self.rodata, self.data = segs
+            self.size = (size + self.bss_size + 0xFFF) & ~0xFFF
+            self.image = bytearray(raw[:size]) + bytearray(self.size - size)
+            self._parse_mod0()
+            return
         assert raw[:4] == b'NSO0', path
         flags = struct.unpack_from('<I', raw, 0xC)[0]
         self.build_id = raw[0x40:0x60].rstrip(b'\0').hex()

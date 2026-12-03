@@ -19,6 +19,7 @@
 #include "../rando.h"
 #include "../ipc.h"
 #include "../romfs_build.h"
+#include "../hle/cobalt.h"
 #include "../hle/modpatch.h"
 #include "../paths.h"
 
@@ -648,6 +649,7 @@ static const char *in_path(IpcReq *req, int i) {
 }
 
 static void host_path(HostFs *fs, const char *p, char *out, size_t n) {
+    if (!fs->journaled && cobalt_is_loaded() && cobalt_sd_path(rt_data_root(), p, out, n)) return;
     snprintf(out, n, "%s%s%s", fs->root, p[0] == '/' ? "" : "/", p);
 }
 
@@ -719,6 +721,12 @@ static void directory(Service *s, IpcReq *req, IpcResp *resp) {
             bool isdir = !stat(full, &es) && S_ISDIR(es.st_mode);
 #else
             bool isdir = e->d_type == DT_DIR;
+            if (e->d_type == DT_UNKNOWN || e->d_type == DT_LNK) {
+                char full[2048];
+                struct stat es;
+                snprintf(full, sizeof full, "%s/%s", d->path, e->d_name);
+                isdir = !stat(full, &es) && S_ISDIR(es.st_mode);
+            }
 #endif
             if ((isdir && !(d->mode & 1)) || (!isdir && !(d->mode & 2))) continue;
             uint8_t *ent = out + n * 0x310;
@@ -843,6 +851,17 @@ static Service *open_host_fs(const char *sub) {
         if (*q == '/') { *q = 0; mkdir(cmd, 0755); *q = '/'; }
     mkdir(cmd, 0755);
     fs->journaled = strcmp(sub, "sdcard") != 0;
+    if (!fs->journaled && cobalt_is_loaded()) {
+        char cdir[1200];
+        snprintf(cdir, sizeof cdir, "%s/cobalt-sd", rt_data_root());
+        mkdir(cdir, 0755);
+        snprintf(cdir, sizeof cdir, "%s/cobalt-sd/engage", rt_data_root());
+        mkdir(cdir, 0755);
+        snprintf(cdir, sizeof cdir, "%s/cobalt-sd/engage/cobalt", rt_data_root());
+        mkdir(cdir, 0755);
+        snprintf(cdir, sizeof cdir, "%s/cobalt-sd/engage/config", rt_data_root());
+        mkdir(cdir, 0755);
+    }
     if (fs->journaled) {  // (a working copy left by a crash: never committed - dropped, as on the Switch)
         DIR *d = opendir(fs->root);
         struct dirent *e;

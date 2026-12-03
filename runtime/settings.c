@@ -193,6 +193,8 @@ void settings_load(void) {
     if (!tip_key) g_settings.menu_tip_seen = true;  // (a settings file from before the note: not a first launch)
     if (!aspect_key) g_settings.aspect_asked = true;  // (likewise: the aspect ratio was chosen already)
     fe3h_settings();
+    if (g_settings.res_mode == RES_DYNAMIC && g_settings.upscaler == UPSCALE_INTEGER)
+        g_settings.upscaler = UPSCALE_SHARP;
     if (g_settings.volume < 0) g_settings.volume = 0;
     if (g_settings.volume > 2) g_settings.volume = 2;
     LOG("[settings] loaded %s\n", SETTINGS_FILE);

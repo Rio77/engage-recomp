@@ -487,6 +487,8 @@ class Module:
         split_part = self.SPLIT_ALL_LABELS_PART if (all_labels and self.SPLIT_ALL_LABELS_AT) else self.SPLIT_PART
         if end - entry < split_at:
             out = [f'void{fn_attr(entry, end)} {fname(entry)}(CPU_ARG) {{']
+            if entry - self.base in HOOK_POINTS:
+                out.append(f'    {{ uint64_t _h = skyline_enter({hx(entry)}); if (__builtin_expect(_h != 0, 0)) {{ c->pc = _h; __attribute__((musttail)) return rt_dispatch(c); }} }}')
             out.append(f'    FN_ENTER({hx(entry)});')
 
             def jump(t):
@@ -506,6 +508,8 @@ class Module:
         part_of = lambda t: next(k for k in range(nparts) if bounds[k] <= t < bounds[k + 1])
         decls = [f'void {pname(k)}(CPU_REF);' for k in range(nparts)] + [f'void {rname}(CPU_REF);']
         out = decls + out
+        if entry - self.base in HOOK_POINTS:
+            out.append(f'    {{ uint64_t _h = skyline_enter({hx(entry)}); if (__builtin_expect(_h != 0, 0)) {{ c->pc = _h; __attribute__((musttail)) return rt_dispatch(c); }} }}')
         out.append(f'    FN_ENTER({hx(entry)});')
         out.append(f'    c->pc = {hx(entry)}; __attribute__((musttail)) return {pname(0)}(c);')
         out.append('}')
@@ -570,6 +574,9 @@ class Module:
             if a in labels:
                 flush()
                 out.append(f'L_{a:x}:;')
+            if a - self.base in INLINE_HOOKS:
+                flush()
+                out.append(f'    skyline_inline_enter(c, {hx(a)});')
             if a - self.base in VARIANTS:  # patch site (a randomizer seed or a cheat picks the instruction at run time)
                 flush()
                 fn, words = VARIANTS[a - self.base]
@@ -648,18 +655,78 @@ if False:  # LA randomizer patches: off for FE3H
 # (the runtime function that names the active word, 0 = original; [words]). Randomizer patches (rando_word) and the
 # code patches of the cheats in cheats.txt (main only: tools/cheats.py, cheat_word in runtime/hle/cheatvm.c).
 VARIANTS = {a: ('rando_word', ws) for a, ws in RANDO_CODE.items()}
+# Module offsets whose entry checks skyline_enter(pc) so direct calls can be hooked (Cobalt / plugins).
+HOOK_POINTS = set()
+# Module instruction offsets with an A64InlineHook callback invoked right before the instruction.
+INLINE_HOOKS = set()
 
 
-def main_variants(m, cheats_path, mods_dir=None):
-    """{offset: [words]} for main: the cheats' code patches (tools/cheats.py) and the code mods' (tools/modpatch.py,
-    <data root>/mods), each instruction once with every word something may put there."""
+def read_hook_points_file(path):
+    """Read hex module offsets (one per line, optional # comments) into a set of ints.
+
+    Lines prefixed with 'indirect ' record verified indirect-only hooks for the runtime
+    and are not compiled as direct-call entry checks.
+    """
+    out = set()
+    if not path or not os.path.exists(path):
+        return out
+    with open(path) as f:
+        for raw in f:
+            tok = raw.split('#', 1)[0].strip()
+            if not tok or tok.startswith('indirect '):
+                continue
+            out.add(int(tok, 16))
+    return out
+
+
+def format_hook_points_file(direct_hooks, indirect_hooks=()):
+    lines = [f'{off:x}\n' for off in sorted(direct_hooks)]
+    lines += [f'indirect {off:x}\n' for off in sorted(set(indirect_hooks) - set(direct_hooks))]
+    return ''.join(lines)
+
+
+def main_variants(m, cheats_path, mods_dir=None, cobalt_needs=None):
+    """{offset: [words]} for main: the cheats' code patches (tools/cheats.py), the code mods' (tools/modpatch.py,
+    <data root>/mods), and Cobalt/plugin sky_memcpy patches (cobalt-needs.txt)."""
     import cheats
     import modpatch
     out = {off: list(ws) for off, ws in cheats.code_variants(cheats_path, lambda off: m.in_text(m.base + off)).items()}
     for off, ws in modpatch.code_variants(mods_dir, m.nso).items():
         cur = out.setdefault(off, [])
         cur += [w for w in ws if w not in cur]
+    if cobalt_needs is None:
+        cobalt_needs = os.environ.get('LARECOMP_COBALT_NEEDS') or None
+    if cobalt_needs and os.path.exists(cobalt_needs):
+        import modlib_gen
+        _, _, cpatches = modlib_gen.parse_cobalt_needs(cobalt_needs)
+        for off, ws in cpatches.items():
+            if m.in_text(m.base + off):
+                cur = out.setdefault(off, [])
+                cur += [w for w in ws if w not in cur]
     return out
+
+
+def _cobalt_hook_sets(m, mods_dir=None, hooks_path=None, inline_hooks_path=None, cobalt_needs=None):
+    """Collect (direct_hooks, indirect_hooks, inline_hooks) for main."""
+    from pathlib import Path
+    import modlib_gen
+
+    direct = {off for off in read_hook_points_file(hooks_path) if m.in_text(m.base + off)}
+    inlines = {off for off in read_hook_points_file(inline_hooks_path) if m.in_text(m.base + off)}
+    indirect = set()
+
+    if cobalt_needs is None:
+        cobalt_needs = os.environ.get('LARECOMP_COBALT_NEEDS') or None
+    cobalt_present = bool(mods_dir and modlib_gen.find_cobalt_nso(Path(mods_dir)))
+    req_hooks, req_inlines, _ = modlib_gen.parse_cobalt_needs(cobalt_needs)
+    if cobalt_present or req_hooks:
+        d, ind = modlib_gen.partition_main_hooks(m.nso, req_hooks, cobalt_present)
+        direct |= d
+        indirect |= ind
+    for off in req_inlines:
+        if m.in_text(m.base + off):
+            inlines.add(off)
+    return direct, indirect - direct, inlines
 
 
 _FORK_SCAN_MOD = None
@@ -704,6 +771,32 @@ def write_if_changed(path, text):
         f.write(text)
 
 
+def parse_hle_file(path, syms, base):
+    """Parse an --hle file into {guest_addr: hle_name}.
+
+    Lines may name an exported symbol ('A64HookFunction') or an explicit module
+    offset and HLE name ('0x248040 exl_hook_func' or '0x248040=exl_hook_func').
+    """
+    hle = {}
+    if not path or not os.path.exists(path):
+        return hle
+    want = set()
+    with open(path) as f:
+        for raw in f:
+            line = raw.split('#', 1)[0].strip()
+            if not line:
+                continue
+            parts = line.replace('=', ' ').split()
+            if len(parts) == 2 and parts[0].lower().startswith('0x'):
+                hle[base + int(parts[0], 16)] = parts[1]
+            else:
+                want.add(line)
+    for name, info, shndx, value, size in syms:
+        if shndx and name in want:
+            hle[base + value] = name
+    return hle
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('name')
@@ -722,30 +815,40 @@ def main():
     t0 = time.time()
     VARIANTS.clear()
     VARIANTS.update((a, ('rando_word', ws)) for a, ws in RANDO_CODE.items())
+    HOOK_POINTS.clear()
+    INLINE_HOOKS.clear()
     m = Module(args.name, args.nso, args.base, args.simd)
     if args.name == 'main':
         path = os.environ.get('LARECOMP_CHEATS', '../cheats.txt')  # (make gen runs in tools/: the project folder's)
         mods = os.environ.get('LARECOMP_MODS') or None
-        cv = main_variants(m, path, mods)
+        cobalt_needs = os.environ.get('LARECOMP_COBALT_NEEDS') or None
+        cv = main_variants(m, path, mods, cobalt_needs=cobalt_needs)
         for off, ws in cv.items():
             VARIANTS[off] = ('cheat_word', ws)
         if cv:
             print(f'[gen] {path}, mods {mods}: {len(cv)} instruction(s) with cheat / mod variants', file=sys.stderr)
+        hooks_path = os.environ.get('LARECOMP_HOOKS') or None
+        inline_path = os.environ.get('LARECOMP_INLINE_HOOKS') or None
+        direct_hooks, indirect_hooks, inlines = _cobalt_hook_sets(
+            m, mods_dir=mods, hooks_path=hooks_path, inline_hooks_path=inline_path, cobalt_needs=cobalt_needs
+        )
+        HOOK_POINTS.update(direct_hooks)
+        INLINE_HOOKS.update(inlines)
         # what got compiled in, for the runtime (a cheat added since needs rebuild: the menu says so)
         os.makedirs(args.outdir, exist_ok=True)
         write_if_changed(os.path.join(args.outdir, 'cheat_variants.txt'),
                          ''.join(f'{off:x} {w:08x}\n' for off, ws in sorted(cv.items()) for w in ws))
+        write_if_changed(os.path.join(args.outdir, 'hook_points.txt'),
+                         format_hook_points_file(HOOK_POINTS, indirect_hooks))
+        write_if_changed(os.path.join(args.outdir, 'inline_hooks.txt'),
+                         ''.join(f'{off:x}\n' for off in sorted(INLINE_HOOKS)))
     starts = m.boundaries()
-    hle = {}
-    if args.hle and os.path.exists(args.hle):
-        want = {l.strip() for l in open(args.hle) if l.strip() and not l.startswith('#')}
-        for name, info, shndx, value, size in m.nso.syms:
-            if shndx and name in want:
-                hle[args.base + value] = name
+    hle = parse_hle_file(args.hle, m.nso.syms, args.base)
 
     # Partition text into functions; any branch/call target outside its function becomes a new
     # boundary (splitting the containing function) until a fixpoint is reached.
     start_set = set(starts)
+    start_set.update(a for a in hle if m.in_text(a))
     for i, w in enumerate(m.words):
         if (w & 0xFC000000) == 0x94000000:
             t = m.lo + i * 4 + sext26(w) * 4
@@ -786,6 +889,22 @@ def main():
         end = unwind_extents[begin]
         return pc < end and begin < target < end
 
+    def is_jump_table_adr(idx, rd):
+        """True if ADR rd, label at words[idx] feeds a nearby ADD+BR jump table (LLVM/rustc idiom)."""
+        if args.name in ('main', 'sdk', 'subsdk0'):
+            return False
+        regs = {rd}
+        hi = min(len(m.words), idx + 13)
+        for j in range(idx + 1, hi):
+            wj = m.words[j]
+            if (wj & 0xFFFFFC1F) == 0xD61F0000 and ((wj >> 5) & 31) in regs:  # BR Xn
+                return True
+            if (wj & 0x7F200000) == 0x0B000000:  # ADD (shifted/extended reg)
+                rn, rm, rdest = (wj >> 5) & 31, (wj >> 16) & 31, wj & 31
+                if rn in regs or rm in regs:
+                    regs.add(rdest)
+        return False
+
     adrp_regs = {}
     for i, w in enumerate(m.words):
         pc = m.lo + i * 4
@@ -793,7 +912,7 @@ def main():
             imm = ((w >> 5) & 0x7FFFF) << 2 | ((w >> 29) & 3)
             if imm & (1 << 20):
                 imm -= 1 << 21
-            if m.in_text(pc + imm) and not local_code_label(pc, pc + imm):
+            if m.in_text(pc + imm) and not local_code_label(pc, pc + imm) and not is_jump_table_adr(i, w & 31):
                 start_set.add(pc + imm)
         elif (w & 0x9F000000) == 0x90000000:  # ADRP
             imm = ((w >> 5) & 0x7FFFF) << 2 | ((w >> 29) & 3)
@@ -926,6 +1045,10 @@ def main():
             chunk_name = f'{args.name}_{nchunks:03d}.c'
             path = os.path.join(args.outdir, chunk_name)
             text = ['#include "cpu.h"\n' + ('#include "simd.h"\n' if m.lifter.sc else '')]
+            if any(a is not None and a - m.base in HOOK_POINTS for a in fns):
+                text.append('uint64_t skyline_enter(uint64_t pc);\n')
+            if any('skyline_inline_enter(' in b for b in body):
+                text.append('void skyline_inline_enter(CPU_REF, uint64_t pc);\n')
             text += [f'void {fname(r)}(CPU_REF);\n' for r in sorted(refs)]
             text += [f'void {sanitize(hle[a])}(CPU_REF);\n' for a in sorted(set(hle) & set(fns))]
             text += ['\n'.join(body), '\n']
@@ -986,12 +1109,13 @@ def _read_variants_file(path):
     return variants
 
 
-def update_main_chunks(nso_path, outdir, cheats_path, simd='c', mods_dir=None):
-    """Incrementally re-emit only the main_*.c chunks affected by changes in cheats.txt and the code mods.
+def update_main_chunks(nso_path, outdir, cheats_path, simd='c', mods_dir=None, hooks_path=None,
+                       inline_hooks_path=None, cobalt_needs=None):
+    """Incrementally re-emit only the main_*.c chunks affected by changes in cheats.txt, code mods, and hook points.
 
     Returns the list of regenerated chunk filenames (e.g. ['main_042.c']), or None if a
-    full generation is required (missing/incompatible metadata). Keeps VARIANTS populated
-    for subsequent main post-passes (reemit, exception landings, timing).
+    full generation is required (missing/incompatible metadata). Keeps VARIANTS, HOOK_POINTS,
+    and INLINE_HOOKS populated for subsequent main post-passes (reemit, exception landings, timing).
     """
     meta_path = os.path.join(outdir, 'main_chunks.json')
     if not os.path.isfile(meta_path):
@@ -999,6 +1123,8 @@ def update_main_chunks(nso_path, outdir, cheats_path, simd='c', mods_dir=None):
     old_cv = _read_variants_file(os.path.join(outdir, 'cheat_variants.txt'))
     if old_cv is None:
         return None
+    old_hooks = read_hook_points_file(os.path.join(outdir, 'hook_points.txt'))
+    old_inline = read_hook_points_file(os.path.join(outdir, 'inline_hooks.txt'))
     with open(meta_path) as f:
         meta = json.load(f)
     if meta.get('format') != 1 or meta.get('simd') != simd:
@@ -1011,14 +1137,32 @@ def update_main_chunks(nso_path, outdir, cheats_path, simd='c', mods_dir=None):
 
     VARIANTS.clear()
     VARIANTS.update((a, ('rando_word', ws)) for a, ws in RANDO_CODE.items())
-    new_cv = main_variants(m, cheats_path, mods_dir)
+    new_cv = main_variants(m, cheats_path, mods_dir, cobalt_needs=cobalt_needs)
     for off, ws in new_cv.items():
         VARIANTS[off] = ('cheat_word', ws)
 
+    HOOK_POINTS.clear()
+    INLINE_HOOKS.clear()
+    if hooks_path is None:
+        hooks_path = os.environ.get('LARECOMP_HOOKS') or None
+    if inline_hooks_path is None:
+        inline_hooks_path = os.environ.get('LARECOMP_INLINE_HOOKS') or None
+    new_hooks, new_indirect, new_inline = _cobalt_hook_sets(
+        m, mods_dir=mods_dir, hooks_path=hooks_path, inline_hooks_path=inline_hooks_path, cobalt_needs=cobalt_needs
+    )
+    HOOK_POINTS.update(new_hooks)
+    INLINE_HOOKS.update(new_inline)
+
     dirty_offs = [off for off in (set(old_cv) | set(new_cv)) if old_cv.get(off) != new_cv.get(off)]
+    dirty_hooks = sorted(old_hooks ^ new_hooks)
+    dirty_inline = sorted(old_inline ^ new_inline)
     variants_text = ''.join(f'{off:x} {w:08x}\n' for off, ws in sorted(new_cv.items()) for w in ws)
-    if not dirty_offs:
+    hooks_text = format_hook_points_file(new_hooks, new_indirect)
+    inline_text = ''.join(f'{off:x}\n' for off in sorted(new_inline))
+    if not dirty_offs and not dirty_hooks and not dirty_inline:
         write_if_changed(os.path.join(outdir, 'cheat_variants.txt'), variants_text)
+        write_if_changed(os.path.join(outdir, 'hook_points.txt'), hooks_text)
+        write_if_changed(os.path.join(outdir, 'inline_hooks.txt'), inline_text)
         return []
 
     entries = {int(k, 16): int(v, 16) for k, v in meta['entries'].items()}
@@ -1027,6 +1171,17 @@ def update_main_chunks(nso_path, outdir, cheats_path, simd='c', mods_dir=None):
     big_threshold = int(meta.get('big_threshold', 0x4000))
 
     dirty_owners = set()
+    for off in dirty_hooks:
+        addr = base + off
+        if addr not in entries:
+            return None
+        dirty_owners.add(addr)
+    for off in dirty_inline:
+        addr = base + off
+        idx = bisect.bisect_right(sorted_begins, addr) - 1
+        if idx < 0 or addr >= entries[sorted_begins[idx]]:
+            return None
+        dirty_owners.add(sorted_begins[idx])
     for off in dirty_offs:
         addr = base + off
         idx = bisect.bisect_right(sorted_begins, addr) - 1
@@ -1084,6 +1239,10 @@ def update_main_chunks(nso_path, outdir, cheats_path, simd='c', mods_dir=None):
                 refs |= r
                 fns.append(owner_a)
         text = ['#include "cpu.h"\n' + ('#include "simd.h"\n' if m.lifter.sc else '')]
+        if any(a is not None and a - m.base in HOOK_POINTS for a in fns):
+            text.append('uint64_t skyline_enter(uint64_t pc);\n')
+        if any('skyline_inline_enter(' in b for b in body):
+            text.append('void skyline_inline_enter(CPU_REF, uint64_t pc);\n')
         text += [f'void {fname(r)}(CPU_REF);\n' for r in sorted(refs)]
         text += [f'void {sanitize(hle[a])}(CPU_REF);\n' for a in sorted(set(hle) & set(fns))]
         text += ['\n'.join(body), '\n']
@@ -1091,7 +1250,9 @@ def update_main_chunks(nso_path, outdir, cheats_path, simd='c', mods_dir=None):
         written.append(c['file'])
 
     write_if_changed(os.path.join(outdir, 'cheat_variants.txt'), variants_text)
-    print(f'[gen] updated {len(written)} main chunk(s) for cheats: {", ".join(written)}', file=sys.stderr)
+    write_if_changed(os.path.join(outdir, 'hook_points.txt'), hooks_text)
+    write_if_changed(os.path.join(outdir, 'inline_hooks.txt'), inline_text)
+    print(f'[gen] updated {len(written)} main chunk(s) for cheats/hooks: {", ".join(written)}', file=sys.stderr)
     return written
 
 

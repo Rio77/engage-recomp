@@ -1,5 +1,23 @@
 # Engage Recomp
 
+## 0.3.8
+
+**English**
+
+- **Cobalt Mod Loader support (experimental)**: load Cobalt (`subsdk9`) and active `.nro` plugins compiled automatically into `engagemods.so`, supporting XML/MSBT `patches/`, `.zip` mods, and `Data/` bundles.
+- **Optional automatic Cobalt setup in the installer**: during installation or updates, you can optionally download and install the latest official release from `Raytwo/Cobalt` (extracting only the required `subsdk9` and `cache.lut` files into `mods/Cobalt/` and probing its hooks automatically).
+- **F1 → Cobalt & Cheats & Mods improvements**: dedicated ON/OFF switch for Cobalt Mod Loader (dimming dependent Cobalt mods when disabled), `Restart` moved to the top of the list, accurate status indicators, and hardened in-place restart stability when toggling Cobalt/mods.
+- **1080p minimum UI in Dynamic resolution**: 2D menus, HUD, and text stay at least `1080p` while 3D scales dynamically; fixed resolutions stay coupled so AMD FSR 1 works as expected.
+- **Video & Steam Deck fixes**: `Dynamic` and `Integer Scaling` are mutually exclusive to prevent resize artifacts, scalable color targets are zero-cleared on reallocation, `AMD FSR 1` renders in bright white when actively upscaling and greys out when inactive, and opening the `F1` menu no longer opens Steam Deck's virtual keyboard in Gaming Mode.
+
+**Español**
+
+- **Soporte de Cobalt Mod Loader (experimental)**: carga Cobalt (`subsdk9`) y plugins `.nro` activos compilados automáticamente en `engagemods.so`, compatible con parches XML/MSBT (`patches/`), mods `.zip` y carpetas `Data/`.
+- **Descarga e instalación opcional de Cobalt en el instalador**: al instalar o actualizar, podés descargar e instalar automáticamente la última versión oficial desde `Raytwo/Cobalt` (copiando únicamente los archivos necesarios `subsdk9` y `cache.lut` en `mods/Cobalt/` y compilando sus hooks).
+- **Mejoras en F1 → Cobalt y Cheats & Mods**: interruptor propio para Cobalt Mod Loader (muestra los mods de Cobalt en gris apagado al desactivarlo), botón `Restart` movido al inicio de la lista, indicadores de estado corregidos y mayor estabilidad al reiniciar en caliente con Cobalt/mods.
+- **UI mínima en 1080p con resolución Dynamic**: los menús, textos y HUD se mantienen como mínimo en `1080p` mientras el 3D escala dinámicamente; las resoluciones fijas se mantienen acopladas para usar AMD FSR 1 sin restricciones.
+- **Correcciones de video y Steam Deck**: exclusión mutua entre `Dynamic` e `Integer Scaling` para evitar glitches al cambiar resolución, limpieza de targets escalables de color al reasignar, `AMD FSR 1` en blanco brillante cuando reescala (y en gris cuando no está activo) y corrección para que el menú `F1` no abra el teclado virtual de Steam Deck en Modo Gaming.
+
 ## 0.3.7
 
 **English**

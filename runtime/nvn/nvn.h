@@ -108,6 +108,8 @@ struct NvnTexture {
     uint64_t pool_offset;
     void *backend;  // renderer-side texture
     _Atomic bool finalized;  // Phase 7: prevents renderer_upload_rgba from recreating TexBackend after finalize
+    bool is_window_tex;      // Window scanout texture (nvnWindowInitialize / NVN_TEXTURE_FLAGS_DISPLAY_BIT)
+    bool is_ui_depth;        // Depth/stencil target paired with a UI/window color target in this pass
     uint64_t debug_id;
     char label[64];
     int window_crop[4];  // NVN presentation rectangle in guest texels (zero size: full image)

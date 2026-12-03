@@ -13,7 +13,7 @@
 #include "hle.h"
 #include "hle/cheatvm.h"
 
-Module g_modules[4];
+Module g_modules[MAX_MODULES];
 int g_nmodules = 1;
 
 static char g_lib_path[512];

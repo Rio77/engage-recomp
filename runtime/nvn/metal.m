@@ -213,8 +213,18 @@ uint64_t renderer_present_count(void) { return total_frames; }
 // Output resolution: render targets the game sizes for the 1920x1080 screen are allocated at
 // (sx, sy) times their guest size. Shaders and the renderer keep working in guest ("logical") units.
 static float g_rs_x = 1, g_rs_y = 1;
+static float g_ui_rs_x = 1, g_ui_rs_y = 1;
 void renderer_get_scale(float *sx, float *sy) { *sx = g_rs_x; *sy = g_rs_y; }
 void renderer_set_scale(float sx, float sy) { g_rs_x = sx; g_rs_y = sy; }
+void renderer_get_ui_scale(float *sx, float *sy) { *sx = g_ui_rs_x; *sy = g_ui_rs_y; }
+void renderer_set_ui_scale(float sx, float sy) { g_ui_rs_x = sx; g_ui_rs_y = sy; }
+bool renderer_texture_uses_ui_scale(const NvnTexture *t) {
+    return t && (t->is_window_tex || (t->flags & 1u) != 0 || t->is_ui_depth);
+}
+void renderer_target_scale(const NvnTexture *t, float *sx, float *sy) {
+    if (renderer_texture_uses_ui_scale(t)) { *sx = g_ui_rs_x; *sy = g_ui_rs_y; }
+    else { *sx = g_rs_x; *sy = g_rs_y; }
+}
 
 static bool tex_scalable(const NvnTexture *t) {
     if (getenv("LARECOMP_NO_SCALE")) return false;
@@ -317,9 +327,13 @@ void renderer_texture_gone(void *nvn_tex, void *mtl_tex);  // renderer.m
 static TexBackend *tex_backend(NvnTexture *t) {
     if (t->backend) {
         TexBackend *b = (TexBackend *)t->backend;
-        if (b->scalable && (b->sx != g_rs_x || b->sy != g_rs_y)) {  // output resolution changed: reallocate
-            release_backend_texture(t, b);
-            create_backend_texture(t, b);
+        if (b->scalable) {
+            float want_sx, want_sy;
+            renderer_target_scale(t, &want_sx, &want_sy);
+            if (b->sx != want_sx || b->sy != want_sy) {  // output resolution or UI classification changed: reallocate
+                release_backend_texture(t, b);
+                create_backend_texture(t, b);
+            }
         }
         return b;
     }
@@ -345,8 +359,10 @@ static void create_backend_texture(NvnTexture *t, TexBackend *b) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor new];
     d.textureType = mtl_tex_type(t->target, t->samples);
     d.pixelFormat = mf.pf;
-    b->sx = b->scalable ? g_rs_x : 1;
-    b->sy = b->scalable ? g_rs_y : 1;
+    float want_sx = 1, want_sy = 1;
+    if (b->scalable) renderer_target_scale(t, &want_sx, &want_sy);
+    b->sx = want_sx;
+    b->sy = want_sy;
     uint32_t tw = t->width ? t->width : 1, th = t->height ? t->height : 1;
     if (b->scalable) {
         tw = (uint32_t)lroundf(tw * b->sx); th = (uint32_t)lroundf(th * b->sy);
@@ -1004,6 +1020,7 @@ void backend_present(NvnTexture *t) {
             psx = sx, psy = sy, pdw = dw, pdh = dh;
         }
         renderer_set_scale((float)sx, (float)sy);
+        renderer_set_ui_scale((float)os.ui_sx, (float)os.ui_sy);
         if (b && b->tex) {
             id<MTLTexture> src = raw_view(b->tex);
             // SMAA (Video tab "Anti-aliasing"): first, at the game image's size (MetalFX then upscales its result)

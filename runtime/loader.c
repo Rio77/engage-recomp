@@ -3,9 +3,10 @@
 #include <string.h>
 
 #include "rt.h"
+#include "hle/cobalt.h"
 #include "hle/modpatch.h"
 
-Module g_modules[4];
+Module g_modules[MAX_MODULES];
 int g_nmodules;
 
 enum { DT_NULL = 0, DT_PLTRELSZ = 2, DT_HASH = 4, DT_STRTAB = 5, DT_SYMTAB = 6, DT_RELA = 7, DT_RELASZ = 8,
@@ -50,6 +51,26 @@ static uint8_t *read_file(const char *path, size_t *len) {
     return p;
 }
 
+static void parse_mod0(Module *m) {
+    uint64_t base = m->base;
+    uint32_t mod0 = *(uint32_t *)(base + 4);
+    uint64_t mod = base + mod0;
+    m->dynamic = mod + *(int32_t *)(mod + 4);
+    for (uint64_t *d = (uint64_t *)m->dynamic; d[0] != DT_NULL; d += 2) {
+        switch (d[0]) {
+        case DT_SYMTAB: m->symtab = base + d[1]; break;
+        case DT_STRTAB: m->strtab = base + d[1]; break;
+        case DT_HASH: m->nsyms = *(uint32_t *)(base + d[1] + 4); break;
+        case 12: m->init = base + d[1]; break;  // DT_INIT
+        case 13: m->fini = base + d[1]; break;  // DT_FINI
+        case DT_INIT_ARRAY: m->init_array = base + d[1]; break;
+        case DT_INIT_ARRAYSZ: m->init_array_sz = d[1]; break;
+        case DT_FINI_ARRAY: m->fini_array = base + d[1]; break;
+        case DT_FINI_ARRAYSZ: m->fini_array_sz = d[1]; break;
+        }
+    }
+}
+
 static void load_nso(Module *m, const char *path, uint64_t base) {
     size_t len;
     uint8_t *raw = read_file(path, &len);
@@ -80,36 +101,26 @@ static void load_nso(Module *m, const char *path, uint64_t base) {
     m->text_off = seg[0][1]; m->text_size = seg[0][2];
     m->ro_off = seg[1][1];   m->ro_size = seg[1][2];
     m->data_off = seg[2][1]; m->data_size = seg[2][2] + bss;
-
-    uint32_t mod0 = *(uint32_t *)(base + 4);
-    uint64_t mod = base + mod0;
-    m->dynamic = mod + *(int32_t *)(mod + 4);
-    for (uint64_t *d = (uint64_t *)m->dynamic; d[0] != DT_NULL; d += 2) {
-        switch (d[0]) {
-        case DT_SYMTAB: m->symtab = base + d[1]; break;
-        case DT_STRTAB: m->strtab = base + d[1]; break;
-        case DT_HASH: m->nsyms = *(uint32_t *)(base + d[1] + 4); break;
-        case 12: m->init = base + d[1]; break;  // DT_INIT
-        case 13: m->fini = base + d[1]; break;  // DT_FINI
-        case DT_INIT_ARRAY: m->init_array = base + d[1]; break;
-        case DT_INIT_ARRAYSZ: m->init_array_sz = d[1]; break;
-        case DT_FINI_ARRAY: m->fini_array = base + d[1]; break;
-        case DT_FINI_ARRAYSZ: m->fini_array_sz = d[1]; break;
-        }
-    }
+    parse_mod0(m);
     LOG("loaded %-5s at %llx size %llx syms %llu\n", m->name, base, size, m->nsyms);
 }
 
 static Elf64Sym *sym(Module *m, uint64_t i) { return (Elf64Sym *)m->symtab + i; }
 static const char *symname(Module *m, Elf64Sym *s) { return (const char *)(m->strtab + s->name); }
 
+uint64_t loader_module_symbol(const Module *m, const char *name) {
+    if (!m || !name) return 0;
+    for (uint64_t i = 1; i < m->nsyms; i++) {
+        Elf64Sym *s = (Elf64Sym *)m->symtab + i;
+        if (s->shndx && !strcmp((const char *)(m->strtab + s->name), name)) return m->base + s->value;
+    }
+    return 0;
+}
+
 uint64_t loader_find_symbol(const char *name) {
     for (int mi = 0; mi < g_nmodules; mi++) {
-        Module *m = &g_modules[mi];
-        for (uint64_t i = 1; i < m->nsyms; i++) {
-            Elf64Sym *s = sym(m, i);
-            if (s->shndx && !strcmp(symname(m, s), name)) return m->base + s->value;
-        }
+        uint64_t a = loader_module_symbol(&g_modules[mi], name);
+        if (a) return a;
     }
     return 0;
 }
@@ -171,6 +182,14 @@ static uint64_t resolve(Module *m, uint32_t symidx, bool is_plt) {
         }
         return m->base + s->value;
     }
+    if (m->base >= COBALT_BASE) {  // SDK functions the host serves Cobalt and its plugins alone (runtime/hle/cobalt.c)
+        HostFn own = cobalt_import(name);
+        if (own) {
+            char tagged[300];
+            snprintf(tagged, sizeof tagged, "cobalt:%s", name);
+            return hle_register(tagged, own);
+        }
+    }
     HostFn impl = hle_lookup_impl(name);
     if (impl) return hle_register(name, impl);  // host implementation wins over the guest SDK's
     uint64_t a = loader_find_symbol(name);
@@ -211,6 +230,46 @@ static void relocate(Module *m) {
     LOG("relocated %-5s (%d imports bound to host stubs)\n", m->name, unresolved);
 }
 
+Module *loader_add_module(const char *name, const char *path, uint64_t base) {
+    if (g_nmodules == MAX_MODULES) FATAL("too many modules: %s\n", path);
+    Module *m = &g_modules[g_nmodules++];
+    memset(m, 0, sizeof *m);
+    m->name = name;
+    load_nso(m, path, base);
+    return m;
+}
+
+Module *loader_add_nro(const char *name, const void *image, uint64_t size, uint64_t bss_size, uint64_t base) {
+    for (int i = 0; i < g_nmodules; i++)
+        if (g_modules[i].base == base) return &g_modules[i];
+    if (g_nmodules == MAX_MODULES) FATAL("too many modules: %s\n", name);
+    const uint8_t *raw = (const uint8_t *)image;
+    if (memcmp(raw + 0x10, "NRO0", 4)) FATAL("not an NRO: %s\n", name);
+    uint32_t seg[3][2];
+    for (int i = 0; i < 3; i++) memcpy(seg[i], raw + 0x20 + i * 8, 8);
+    uint64_t total = (size + bss_size + 0x3FFFull) & ~0x3FFFull;
+    plat_commit(base, total);
+    memcpy((void *)(uintptr_t)base, raw, (size_t)size);
+    if (total > size) memset((uint8_t *)(uintptr_t)base + size, 0, (size_t)(total - size));
+    Module *m = &g_modules[g_nmodules++];
+    memset(m, 0, sizeof *m);
+    m->name = name;
+    m->base = base;
+    m->size = total;
+    m->text_off = seg[0][0]; m->text_size = seg[0][1];
+    m->ro_off = seg[1][0];   m->ro_size = seg[1][1];
+    m->data_off = seg[2][0]; m->data_size = seg[2][1] + bss_size;
+    int idn = 32;
+    while (idn > 0 && raw[0x40 + idn - 1] == 0) idn--;
+    for (int i = 0; i < idn; i++) snprintf(m->build_id + 2 * i, 3, "%02x", raw[0x40 + i]);
+    m->build_id[2 * idn] = 0;
+    parse_mod0(m);
+    LOG("loaded NRO %-16s at %llx size %llx syms %llu\n", m->name, base, total, m->nsyms);
+    relocate(m);
+    dispatch_init();  // register this plugin's recompiled function table from engagemods.so
+    return m;
+}
+
 void loader_load(const char *exefs) {
     char path[1024];
     static const struct { const char *name; uint64_t base; } mods[] = {
@@ -221,6 +280,7 @@ void loader_load(const char *exefs) {
         snprintf(path, sizeof path, "%s/%s", exefs, m->name);
         load_nso(m, path, mods[i].base);
     }
+    cobalt_load();  // Cobalt's module, if the player installed it (runtime/hle/cobalt.c)
     modpatch_apply(&g_modules[0]);  // code mods (<data root>/mods), before relocation as Atmosphere patches
     for (int i = 0; i < g_nmodules; i++) relocate(&g_modules[i]);
 }

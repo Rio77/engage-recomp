@@ -33,9 +33,12 @@
 #include <sys/stat.h>
 
 #include "../rt.h"
+#include "../modlib.h"
 #include "../paths.h"
 #include "cheatvm.h"
+#include "cobalt.h"
 #include "modpatch.h"
+#include "skyline.h"
 
 #define NSO_HEADER 0x100
 #define MAX_MODS 128
@@ -237,10 +240,53 @@ static bool child_dir(const char *dir, const char *name, char *out, size_t cap) 
     return found;
 }
 
+static bool is_reg_file(const char *p) {
+    struct stat st;
+    return stat(p, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static bool read_header_build_id(const char *path, bool is_nro, char out[65]) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    uint8_t h[0x60];
+    bool ok = fread(h, 1, sizeof h, f) == sizeof h &&
+              (is_nro ? !memcmp(h + 0x10, "NRO0", 4) : !memcmp(h, "NSO0", 4));
+    fclose(f);
+    if (!ok) return false;
+    int n = 32;
+    while (n > 0 && h[0x40 + n - 1] == 0) n--;
+    for (int i = 0; i < n; i++) snprintf(out + 2 * i, 3, "%02x", h[0x40 + i]);
+    out[2 * n] = 0;
+    return n > 0;
+}
+
+static void check_nro_plugin(const char *path, int mod) {
+    g_mods[mod].info.cobalt++;
+    g_mods[mod].info.cobalt_plugins++;
+    char bid[65];
+    if (read_header_build_id(path, true, bid)) {
+        if (!modlib_load() || !modlib_module_by_build_id(bid)) g_mods[mod].info.missing_plugins++;
+    }
+}
+
 // a mod's game files: <dir>/romfs, <dir>/contents/<title id>/romfs, <dir>/atmosphere/contents/<title id>/romfs, or
-// Cobalt's <dir>/Data (its root is the RomFS root); else the same one folder down. Cobalt-only parts are counted.
+// Cobalt's <dir>/Data (its root is the RomFS root); else the same one folder down. Cobalt parts are counted.
 static void find_romfs(const char *dir, int mod, int depth) {
     char p[1400], q[1400];
+    if (depth == 0) {
+        snprintf(p, sizeof p, "%s/%s", dir, COBALT_TITLE_EXEFS);
+        if (is_reg_file(p)) {
+            g_mods[mod].info.is_cobalt = true;
+            g_mods[mod].info.cobalt++;
+            char bid[65];
+            const ModLibModule *mm = modlib_load() ? modlib_module("subsdk9") : NULL;
+            if (!read_header_build_id(p, false, bid) || !mm || strcmp(mm->build_id, bid) || mm->base != COBALT_BASE)
+                g_mods[mod].info.missing_plugins++;
+            else if (!skyline_hook_covered(MAIN_BASE + 0x40bc00ull))
+                g_mods[mod].info.missing_plugins++;
+            return;
+        }
+    }
     if (child_dir(dir, "romfs", p, sizeof p)) { rom_walk(p, "", mod, 0); return; }
     if ((child_dir(dir, "atmosphere", q, sizeof q) && child_dir(q, "contents", p, sizeof p)) ||
         child_dir(dir, "contents", p, sizeof p)) {
@@ -248,28 +294,43 @@ static void find_romfs(const char *dir, int mod, int depth) {
         return;
     }
     if (child_dir(dir, "Data", p, sizeof p)) {
-        char sa[1400];
+        char sa[1400], cat[1500], pd[1400];
         if (child_dir(p, "StreamingAssets", sa, sizeof sa)) {
-            snprintf(q, sizeof q, "%s", p);
-            const char *name = strrchr(q, '/') + 1;  // (keep the folder's own case: "Data")
-            char rel[64];
-            snprintf(rel, sizeof rel, "%s", name);
-            rom_walk(p, rel, mod, 0);
+            snprintf(cat, sizeof cat, "%s/aa/Switch/catalog.json", sa);
+            bool has_cobalt_parts = cobalt_is_loaded() || is_reg_file(cat) || child_dir(dir, "patches", pd, sizeof pd);
+            if (has_cobalt_parts) {
+                // Cobalt serves <mod>/Data/StreamingAssets (including Addressables catalog.json bundles):
+                // never overlay into native RomFS when Cobalt is active or when the mod carries Cobalt catalogs/patches.
+                g_mods[mod].info.cobalt++;
+                g_mods[mod].info.cobalt_patches++;
+            } else {
+                snprintf(q, sizeof q, "%s", p);
+                const char *name = strrchr(q, '/') + 1;  // (keep the folder's own case: "Data")
+                char rel[64];
+                snprintf(rel, sizeof rel, "%s", name);
+                rom_walk(p, rel, mod, 0);
+            }
         }
     }
-    if (child_dir(dir, "patches", p, sizeof p)) g_mods[mod].info.cobalt++;
+    if (child_dir(dir, "patches", p, sizeof p)) {
+        g_mods[mod].info.cobalt++;
+        g_mods[mod].info.cobalt_patches++;
+    }
     DIR *d = opendir(dir);
     if (!d) return;
     for (struct dirent *e; (e = readdir(d));) {
         if (e->d_name[0] == '.' || !strcmp(e->d_name, "__MACOSX")) continue;
         size_t n = strlen(e->d_name);
         snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
-        if (n > 4 && !strcasecmp(e->d_name + n - 4, ".nro")) g_mods[mod].info.cobalt++;
+        if (n > 4 && !strcasecmp(e->d_name + n - 4, ".nro")) check_nro_plugin(p, mod);
         else if (!strcasecmp(e->d_name, "plugins") && is_dir(p)) {
             DIR *pd = opendir(p);
             for (struct dirent *f; pd && (f = readdir(pd));) {
                 size_t k = strlen(f->d_name);
-                if (k > 4 && !strcasecmp(f->d_name + k - 4, ".nro")) g_mods[mod].info.cobalt++;
+                if (k > 4 && !strcasecmp(f->d_name + k - 4, ".nro")) {
+                    snprintf(q, sizeof q, "%s/%s", p, f->d_name);
+                    check_nro_plugin(q, mod);
+                }
             }
             if (pd) closedir(pd);
         } else if (depth == 0 && g_mods[mod].info.romfs_files == 0 && is_dir(p) && strcasecmp(e->d_name, "exefs") &&
@@ -443,9 +504,11 @@ void modpatch_apply(Module *main) {
     for (struct dirent *e; (e = readdir(d)) && n < MAX_MODS;) {
         char p[1400];
         snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        size_t nl = strlen(e->d_name);
+        bool is_zip = nl > 4 && !strcasecmp(e->d_name + nl - 4, ".zip") && is_reg_file(p);
         // (__MACOSX: the Finder's resource forks in zips made on a Mac, not a mod)
         if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..") && *shown(e->d_name) && strcmp(shown(e->d_name), "__MACOSX") &&
-            is_dir(p))
+            (is_dir(p) || is_zip))
             names[n++] = strdup(e->d_name);
     }
     closedir(d);
@@ -459,14 +522,26 @@ void modpatch_apply(Module *main) {
         m->info.on = names[i][0] != '.';
         char p[1400];
         snprintf(p, sizeof p, "%s/%s", dir, names[i]);
-        walk(p, true, main->build_id, m);
-        find_romfs(p, g_nmods, 0);
+        size_t nl = strlen(names[i]);
+        if (nl > 4 && !strcasecmp(names[i] + nl - 4, ".zip") && is_reg_file(p)) {
+            m->info.is_zip = true;
+            m->info.cobalt++;
+            m->info.cobalt_patches++;
+        } else {
+            walk(p, true, main->build_id, m);
+            find_romfs(p, g_nmods, 0);
+        }
         free(names[i]);
         if (m->info.files || m->info.ignored || m->info.romfs_files || m->info.cobalt) g_nmods++;
         else {  // (not a mod: drop the RomFS files it may have listed)
             while (g_nrom > 0 && g_rom[g_nrom - 1].mod == g_nmods) g_nrom--, free(g_rom[g_nrom].path), free(g_rom[g_nrom].host);
         }
     }
+
+    bool cobalt_active = cobalt_is_loaded();
+    bool cobalt_installed_on = false;
+    for (int i = 0; i < g_nmods; i++)
+        if (g_mods[i].info.is_cobalt && g_mods[i].info.on) cobalt_installed_on = true;
 
     // which mods have all their code compiled in (each word as all the mods switched on leave it together, a switched-off
     // one's as it leaves them alone: tools/modpatch.py)
@@ -492,8 +567,19 @@ void modpatch_apply(Module *main) {
             if (want != orig && !cheatvm_compiled(main->base + (uint64_t)key, want)) m->info.missing_words++;
         }
         free(mine.t);
-        m->info.status = !m->nrecs && !m->info.romfs_files ? MODPATCH_NOTHING : !m->info.on ? MODPATCH_OFF
-                       : m->info.missing_words ? MODPATCH_NEEDS_REBUILD : MODPATCH_APPLIED;
+        bool cobalt_usable = m->info.cobalt && (cobalt_active || cobalt_installed_on);
+        if (m->info.is_cobalt) {
+            m->info.status = !m->info.on ? MODPATCH_OFF
+                           : (m->info.missing_plugins || !cobalt_active) ? MODPATCH_NEEDS_REBUILD : MODPATCH_APPLIED;
+        } else if (!m->nrecs && !m->info.romfs_files && !cobalt_usable) {
+            m->info.status = !m->info.on ? MODPATCH_OFF : MODPATCH_NOTHING;
+        } else if (!m->info.on) {
+            m->info.status = MODPATCH_OFF;
+        } else if (m->info.missing_words || (cobalt_usable && (m->info.missing_plugins || !cobalt_active))) {
+            m->info.status = MODPATCH_NEEDS_REBUILD;
+        } else {
+            m->info.status = MODPATCH_APPLIED;
+        }
     }
 
     // the applied ones: their code words (from what they leave together), then their bytes into memory
@@ -521,14 +607,21 @@ void modpatch_apply(Module *main) {
                     int64_t a = m->recs[r].off + k;
                     if (a >= 0 && a < size) *(uint8_t *)(uintptr_t)(main->base + (uint64_t)a) = m->recs[r].data[k];
                 }
+        char cnote[96] = "";
+        if (m->info.is_cobalt)
+            snprintf(cnote, sizeof cnote, " (Cobalt loader%s)",
+                     cobalt_active ? ": active" : (!m->info.on ? ": off" : ": needs rebuild"));
+        else if (m->info.cobalt)
+            snprintf(cnote, sizeof cnote, " (+ %d Cobalt plugin(s), %d patch(es))",
+                     m->info.cobalt_plugins, m->info.cobalt_patches);
         LOG("[mods] %s: %d patch file(s)%s, code %d bytes, data %d bytes, %d game file(s)%s: %s\n", m->name,
             m->info.files, m->info.ignored ? " (+ some for other modules / versions, ignored)" : "", m->info.code_bytes,
-            m->info.data_bytes, m->info.romfs_files, m->info.cobalt ? " (+ Cobalt-only parts: not supported)" : "",
+            m->info.data_bytes, m->info.romfs_files, cnote,
             m->info.status == MODPATCH_APPLIED ? "applied"
             : m->info.status == MODPATCH_OFF ? (m->info.missing_words ? "off (its code isn't compiled in)" : "off")
-            : m->info.status == MODPATCH_NOTHING ? (m->info.cobalt ? "nothing it can do without Cobalt"
+            : m->info.status == MODPATCH_NOTHING ? (m->info.cobalt ? "inactive (Cobalt is off or not installed)"
                                                                    : "nothing for this game version")
-                                                 : "NOT applied: its code isn't compiled in (F1 > Quit > Close and Rebuild)");
+                                                 : "NOT applied: needs rebuild (F1 > Quit > Close and Rebuild)");
     }
     for (int i = 0; i < nwords; i++) cheatvm_mod_word(words[i].addr, words[i].word);
     // the RomFS table: the applied mods' files, one per path, the last mod's
@@ -600,7 +693,19 @@ bool modpatch_set_on(int i, bool on) {
 }
 
 int modpatch_needs_rebuild(void) {
+    bool cobalt_on = cobalt_is_loaded();
+    for (int i = 0; i < g_nmods; i++)
+        if (g_mods[i].info.is_cobalt && g_mods[i].info.on) cobalt_on = true;
     int n = 0;
-    for (int i = 0; i < g_nmods; i++) n += g_mods[i].info.on && g_mods[i].info.missing_words > 0;
+    for (int i = 0; i < g_nmods; i++) {
+        const ModPatchInfo *mi = &g_mods[i].info;
+        if (!mi->on) continue;
+        bool cobalt_pending = mi->is_cobalt && cobalt_is_loaded() &&
+                              (skyline_missing_hooks() > 0 || skyline_missing_inline_hooks() > 0 ||
+                               skyline_missing_words() > 0);
+        bool mod_cobalt_rb = cobalt_on && mi->missing_plugins > 0;
+        if (mi->missing_words > 0 || mod_cobalt_rb || mi->status == MODPATCH_NEEDS_REBUILD || cobalt_pending)
+            n++;
+    }
     return n;
 }

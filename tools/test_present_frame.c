@@ -33,6 +33,8 @@ void input_frame(uint64_t f) { (void)f; }
 void vk_pace_frame(void) {}
 void vk_level_change_check(void) {}
 void reboot_test_frame(uint64_t f) { (void)f; }
+int menu_take_pending_reboot(void) { return 0; }
+void rt_request_reboot(int k) { (void)k; }
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); return 1; } } while (0)
 int main(void) {

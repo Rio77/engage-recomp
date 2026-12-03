@@ -8,6 +8,8 @@
 #include <sys/mman.h>
 #endif
 
+#include "hle/cobalt.h"
+#include "hle/skyline.h"
 #include "hle.h"
 #include "kernel.h"
 #include "guest_mem.h"
@@ -389,6 +391,17 @@ static uint32_t physical_memory(uint64_t addr, uint64_t size, bool map, uint64_t
 static void query_memory(uint64_t addr, uint64_t out) {
     uint64_t prev_end = 0;
     uint64_t info[5] = {0};  // addr, size, type|attr<<32, perm|ipc<<32, device|pad<<32
+    // Past the 39-bit address space, as Horizon: one inaccessible region up to the top, so a walk of the map
+    // (next = addr + size: exlaunch's, in Cobalt) wraps to 0 and ends. ENGAGE_QUERY_TOP=0: the last free one, as before.
+    static int top = -1;
+    if (top < 0) { const char *e = getenv("ENGAGE_QUERY_TOP"); top = !e || strcmp(e, "0") != 0; }
+    if (top && addr >= (1ull << 39)) {
+        info[0] = 1ull << 39;
+        info[1] = 0 - (1ull << 39);
+        info[2] = 0x10;  // Inaccessible
+        memcpy((void *)out, info, 0x28);
+        return;
+    }
     for (int i = 0; i < nregions; i++) {
         Region *r = &regions[i];
         if (addr >= r->addr && addr < r->addr + r->size) {
@@ -895,6 +908,32 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         pthread_mutex_unlock(&region_lock);
         x[0] = R_OK;
         break;
+    case 0x74:  // MapProcessMemory(dst, process, src, size): our own (exlaunch's writable view of code), a copy
+        memcpy((void *)x[0], (void *)x[2], x[3]);
+        pthread_mutex_lock(&region_lock);
+        region_add(x[0], x[3], 0xB, 3);
+        pthread_mutex_unlock(&region_lock);
+        LOG("[kernel] MapProcessMemory %llx <- %llx size %llx\n", x[0], x[2], x[3]);
+        x[0] = R_OK;
+        break;
+    case 0x75:  // UnmapProcessMemory(dst, process, src, size): what changed in the view is written back, in words: the
+                // main module's code through Skyline's patching (runtime/hle/skyline.c: compiled-in variants)
+        for (uint64_t off = 0; off < x[3]; off += 4) {
+            const uint8_t *v = (const uint8_t *)(uintptr_t)(x[0] + off);
+            uint8_t *d = (uint8_t *)(uintptr_t)(x[2] + off);
+            uint64_t n = x[3] - off < 4 ? x[3] - off : 4;
+            if (memcmp(v, d, n)) {
+                const Module *m = g_nmodules ? &g_modules[0] : NULL;
+                uint64_t a = x[2] + off;
+                if (m && a >= m->base + m->text_off && a < m->base + m->text_off + m->text_size) skyline_patch(a, v, n);
+                else memcpy(d, v, n);
+            }
+        }
+        pthread_mutex_lock(&region_lock);
+        region_remove(x[0]);
+        pthread_mutex_unlock(&region_lock);
+        x[0] = R_OK;
+        break;
     case 0x06:  // QueryMemory(out_info, _, addr)
         pthread_mutex_lock(&region_lock);
         query_memory(x[2], x[0]);
@@ -1090,6 +1129,13 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         case 17: v = 0; break;
         case 18: v = 0x0100A6301214E000ull; break;
         case 20: v = 0; break;
+        case 65001:  // Mesosphere (Atmosphere's kernel): the current process (exlaunch: Cobalt). ENGAGE_MESOSPHERE_INFO=0: unknown
+            if (getenv("ENGAGE_MESOSPHERE_INFO") && !strcmp(getenv("ENGAGE_MESOSPHERE_INFO"), "0")) {
+                r = R_INVALID_ENUM;
+                break;
+            }
+            v = PSEUDO_PROCESS;
+            break;
         default: r = R_INVALID_ENUM; LOG("[kernel] GetInfo unknown id %u/%llu\n", id0, x[3]);
         }
         x[0] = r;
@@ -1293,6 +1339,14 @@ void kernel_init(void) {
         region_add(m->base + m->text_off, m->ro_off - m->text_off, 3, 5);
         region_add(m->base + m->ro_off, m->data_off - m->ro_off, 3, 1);
         region_add(m->base + m->data_off, m->size - m->data_off, 4, 3);
+    }
+    // With Cobalt (runtime/hle/cobalt.c): an rtld before the game's modules, as on a Switch (exlaunch numbers the
+    // modules from it: 1 is the game's). Host memory below the guest window: not committed here.
+    uint64_t rtld = cobalt_fake_rtld();
+    if (rtld) {
+        region_insert(rtld, COBALT_RTLD_TEXT, 3, 5);
+        region_insert(rtld + COBALT_RTLD_TEXT, COBALT_RTLD_RO, 3, 1);
+        region_insert(rtld + COBALT_RTLD_TEXT + COBALT_RTLD_RO, COBALT_RTLD_DATA, 4, 3);
     }
 }
 

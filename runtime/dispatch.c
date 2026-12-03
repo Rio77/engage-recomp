@@ -7,6 +7,8 @@
 
 #include "gamelib.h"
 #include "hle.h"
+#include "hle/skyline.h"
+#include "modlib.h"
 
 #define DISPATCH_PAGE_SHIFT 14u
 #define DISPATCH_PAGE_SIZE  (1u << DISPATCH_PAGE_SHIFT)
@@ -19,7 +21,7 @@ typedef struct {
     uint32_t **pages;
     uint64_t npages;
 } FnTable;
-#define NTABLES 3
+#define NTABLES (3 + MAX_MODULES)  // the game's modules, then the mods' (runtime/modlib.c)
 static FnTable tables[NTABLES];
 
 // HLE stubs live at fake addresses HLE_BASE + 16*i
@@ -62,20 +64,44 @@ HostFn hle_lookup_impl(const char *name) {
 static void hle_unimplemented(Cpu *c);
 
 uint64_t hle_register(const char *name, HostFn fn) {
+    static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;  // (Cobalt's hooks register trampolines as the game runs)
+    pthread_mutex_lock(&m);
     for (int i = 0; i < hle_count; i++)
-        if (!strcmp(hle_slots[i].name, name)) return HLE_BASE + 16ull * i;
+        if (!strcmp(hle_slots[i].name, name)) { pthread_mutex_unlock(&m); return HLE_BASE + 16ull * i; }
     if (hle_count == MAX_HLE) FATAL("too many HLE stubs\n");
-    hle_slots[hle_count].name = strdup(name);
-    hle_slots[hle_count].fn = fn;
-    return HLE_BASE + 16ull * hle_count++;
+    int i = hle_count;
+    hle_slots[i].name = strdup(name);
+    hle_slots[i].fn = fn;
+    __atomic_store_n(&hle_count, i + 1, __ATOMIC_RELEASE);  // (the slot before the count: dispatch_slow reads it)
+    pthread_mutex_unlock(&m);
+    return HLE_BASE + 16ull * i;
 }
 
 void hle_override(uint64_t addr, HostFn fn, const char *name) {
+    for (int i = 0; i < override_count; i++) {
+        if (overrides[i].addr == addr) {
+            overrides[i].fn = fn;
+            overrides[i].name = name;
+            dispatch_forget(addr);
+            return;
+        }
+    }
     if (override_count == MAX_OVERRIDE) FATAL("too many overrides\n");
     overrides[override_count].addr = addr;
     overrides[override_count].fn = fn;
     overrides[override_count].name = name;
     override_count++;
+    dispatch_forget(addr);
+}
+
+void hle_override_remove(uint64_t addr) {
+    for (int i = 0; i < override_count; i++) {
+        if (overrides[i].addr == addr) {
+            overrides[i] = overrides[--override_count];
+            dispatch_forget(addr);
+            return;
+        }
+    }
 }
 
 static __thread uint64_t unimpl_pc;
@@ -142,9 +168,24 @@ static void build_table_index(FnTable *ft) {
 
 static unsigned g_dcache_mask = (1u << 13) - 1u;  // default 8192 slots = 128 KB (ENGAGE_DCACHE_BITS)
 
+// The mods' modules loaded this boot (runtime/modlib.c): a table each, kept for the next boots (the library stays).
+static void add_mod_tables(void) {
+    for (int i = 3; i < g_nmodules; i++) {
+        const ModLibModule *mm = modlib_module(g_modules[i].name);
+        if (!mm || !*mm->count) continue;
+        int t = 3;
+        while (t < NTABLES && tables[t].count && tables[t].addrs != mm->addrs) t++;
+        if (t == NTABLES || tables[t].count) continue;  // (no room, or already there)
+        uint64_t n = *mm->count;
+        tables[t] = (FnTable){mm->addrs, mm->fns, n, mm->addrs[0], mm->addrs[n - 1], NULL, 0};
+        build_table_index(&tables[t]);
+        LOG("[dispatch] %s: %llu functions\n", mm->name, (unsigned long long)n);
+    }
+}
+
 void dispatch_init(void) {  // (after gamelib_load)
     static bool built;
-    if (built) return;
+    if (built) { add_mod_tables(); return; }
     const char *bits_env = getenv("ENGAGE_DCACHE_BITS");
     if (bits_env && bits_env[0]) {
         int b = atoi(bits_env);
@@ -160,6 +201,7 @@ void dispatch_init(void) {  // (after gamelib_load)
     if (n0) tables[2] = (FnTable){g->sub0_addrs, g->sub0_fns, n0, g->sub0_addrs[0], g->sub0_addrs[n0 - 1], NULL, 0};
     for (int t = 0; t < NTABLES; t++) build_table_index(&tables[t]);
     built = true;
+    add_mod_tables();
 }
 
 GuestFn dispatch_lookup(uint64_t addr) {
@@ -188,7 +230,8 @@ GuestFn dispatch_lookup(uint64_t addr) {
 
 // Direct-mapped thread-local cache in front of the O(1) module index
 #define DCACHE_MAX 32768
-static __thread struct { uint64_t addr; GuestFn fn; } dcache[DCACHE_MAX];
+typedef struct { uint64_t addr; GuestFn fn; } DcacheEntry;
+static __thread DcacheEntry dcache[DCACHE_MAX];
 
 static inline unsigned dcache_slot(uint64_t pc) {
     return (unsigned)((pc >> 2) ^ (pc >> 17)) & g_dcache_mask;
@@ -203,9 +246,75 @@ static inline bool hle_dcache_on(void) {
     return on != 0;
 }
 
+// Every thread's cache, so a hook (runtime/hle/skyline.c) can make them all forget the address it redirects.
+#define MAX_DCACHES 1024
+static DcacheEntry *dcaches[MAX_DCACHES];
+static int ndcaches;
+static bool dcaches_overflow;
+static pthread_mutex_t dcaches_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_key_t dcache_key;
+static pthread_once_t dcache_key_once = PTHREAD_ONCE_INIT;
+static __thread bool dcache_known;
+
+static void dcache_gone(void *p) {  // (a thread ends)
+    pthread_mutex_lock(&dcaches_lock);
+    for (int i = 0; i < ndcaches; i++)
+        if (dcaches[i] == p) { dcaches[i] = dcaches[--ndcaches]; break; }
+    pthread_mutex_unlock(&dcaches_lock);
+}
+static void dcache_key_make(void) { pthread_key_create(&dcache_key, dcache_gone); }
+
+static void dcache_register(void) {
+    dcache_known = true;
+    pthread_once(&dcache_key_once, dcache_key_make);
+    pthread_setspecific(dcache_key, dcache);
+    pthread_mutex_lock(&dcaches_lock);
+    if (ndcaches < MAX_DCACHES) dcaches[ndcaches++] = dcache;
+    else dcaches_overflow = true;
+    pthread_mutex_unlock(&dcaches_lock);
+}
+
+void dispatch_forget(uint64_t pc) {
+    unsigned h = dcache_slot(pc);
+    pthread_mutex_lock(&dcaches_lock);
+    for (int i = 0; i < ndcaches; i++)
+        if (__atomic_load_n(&dcaches[i][h].addr, __ATOMIC_RELAXED) == pc)
+            __atomic_store_n(&dcaches[i][h].addr, 0, __ATOMIC_RELAXED);
+    if (dcaches_overflow) LOG("[dispatch] too many threads: %llx may still run unhooked\n", (unsigned long long)pc);
+    pthread_mutex_unlock(&dcaches_lock);
+}
+
+HostFn dispatch_original(uint64_t addr) {
+    if (addr >= HLE_BASE && addr < HLE_BASE + HLE_SIZE) {
+        int i = (int)((addr - HLE_BASE) / 16);
+        return i < hle_count ? hle_slots[i].fn : NULL;
+    }
+    for (int i = 0; i < override_count; i++)
+        if (overrides[i].addr == addr) return overrides[i].fn;
+    return dispatch_lookup(addr);
+}
+
+// A hooked address (runtime/hle/skyline.c): its replacement runs, with the caller's return address.
+static void hook_enter(Cpu *c) {
+    uint64_t r = skyline_redirect(c->pc);
+    if (!r) {  // (unhooked since: the reset of an in-place reboot)
+        HostFn f = dispatch_original(c->pc);
+        if (!f) FATAL("no function at %llx\n", (unsigned long long)c->pc);
+        __attribute__((musttail)) return f(c);
+    }
+    c->pc = r;
+    __attribute__((musttail)) return rt_dispatch(c);
+}
+
 __attribute__((noinline)) static GuestFn dispatch_slow(Cpu *c) {
     uint64_t pc = c->pc;
     unsigned h = dcache_slot(pc);
+    if (__builtin_expect(!dcache_known, 0)) dcache_register();
+    if (__builtin_expect(skyline_hook_count() != 0, 0) && skyline_hooked(pc)) {
+        dcache[h].addr = pc;
+        dcache[h].fn = hook_enter;
+        return hook_enter;
+    }
     if (pc >= HLE_BASE && pc < HLE_BASE + HLE_SIZE) {
         rt_unwind_point();
         int i = (int)((pc - HLE_BASE) / 16);
@@ -278,7 +387,8 @@ const char *rt_host_fn_name(uint64_t pc, uint64_t *offset) {
     static uint64_t n;
     static __thread char name[32];
     if (!byhost) {
-        uint64_t total = tables[0].count + tables[1].count + tables[2].count, k = 0;
+        uint64_t total = 0, k = 0;
+        for (int t = 0; t < NTABLES; t++) total += tables[t].count;
         uint64_t (*v)[2] = malloc(total * sizeof *v);
         if (!v) return NULL;
         for (int t = 0; t < NTABLES; t++)

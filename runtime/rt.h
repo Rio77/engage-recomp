@@ -41,11 +41,16 @@ typedef struct Module {
     char build_id[65];  // the NSO's build id in hex (trailing zero bytes dropped)
 } Module;
 
-extern Module g_modules[4];
+#define MAX_MODULES 32  // the game's three, Cobalt's (runtime/hle/cobalt.c), and .nro plugins (engage_ro.c)
+extern Module g_modules[MAX_MODULES];
 extern int g_nmodules;
 void loader_load(const char *exefs_dir);  // (again after a reboot: modules are reloaded into wiped memory)
+Module *loader_add_module(const char *name, const char *path, uint64_t base);  // one more NSO (before relocation)
+Module *loader_add_nro(const char *name, const void *image, uint64_t size, uint64_t bss_size, uint64_t base);
 uint64_t loader_find_symbol(const char *name);
+uint64_t loader_module_symbol(const Module *m, const char *name);
 const char *loader_symbol_at(uint64_t addr, uint64_t *offset);
+void module_init(Cpu *c, Module *m);
 
 // ---- dispatch.c
 typedef void (*HostFn)(Cpu *c);
@@ -54,6 +59,9 @@ GuestFn dispatch_lookup(uint64_t addr);
 uint64_t hle_register(const char *name, HostFn fn);  // returns fake guest address
 HostFn hle_lookup_impl(const char *name);
 void hle_override(uint64_t guest_addr, HostFn fn, const char *name);
+void hle_override_remove(uint64_t guest_addr);
+void dispatch_forget(uint64_t pc);        // drop pc from every thread's cache (a hook changed what it runs)
+HostFn dispatch_original(uint64_t addr);  // what addr runs, hooks aside (an HLE function or the recompiled one)
 void rt_fatal_trace(void) __attribute__((noreturn));
 void crash_handler_install(void);  // per thread (alternate signal stack)
 

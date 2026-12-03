@@ -30,7 +30,7 @@ static void run_array(Cpu *c, uint64_t arr, uint64_t size) {
 // nnMain: SDK constructors run early, the game's run once nninitStartup has set up its heap.
 // rtld runs a module's DT_INIT, which registers it (and its TLS template) with musl via
 // __nnmusl_init_dso and then runs its init_array; fall back to the array if there is no DT_INIT.
-static void module_init(Cpu *c, Module *m) {
+void module_init(Cpu *c, Module *m) {
     LOG("init %s (DT_INIT %llx, %llu init_array entries)\n", m->name, m->init, m->init_array_sz / 8);
     if (m->init) guest_call(c, m->init);
     else run_array(c, m->init_array, m->init_array_sz);
@@ -40,14 +40,17 @@ static void rtld_init_sdk(Cpu *c) {
     module_init(c, &g_modules[1]);
 }
 
+// As rtld, in the reverse of the load order (main, subsdk0, subsdk9 = Cobalt's: runtime/hle/cobalt.c, sdk).
 static void rtld_init_main(Cpu *c) {
+    for (int i = g_nmodules - 1; i >= 3; i--) module_init(c, &g_modules[i]);
     module_init(c, &g_modules[2]);
     module_init(c, &g_modules[0]);
 }
 
 static void rtld_fini_main(Cpu *c) {
-    const int order[] = {0, 2};
-    for (unsigned i = 0; i < sizeof order / sizeof *order; i++) {
+    int order[MAX_MODULES] = {0, 2}, n = 2;
+    for (int i = 3; i < g_nmodules; i++) order[n++] = i;
+    for (int i = 0; i < n; i++) {
         const Module *m = &g_modules[order[i]];
         if (m->fini) {
             guest_call(c, m->fini);
@@ -134,8 +137,8 @@ static void reboot_idle(void) {  // (main thread, while guest threads stop) keep
 static void teardown(void) {
     uint64_t t0 = plat_now_ns();
     kernel_stop_threads(reboot_idle);
+    backend_reset();        // drain async Vulkan worker & wait GPU idle before touching swapchain or menu/RT_ON_RESET
     backend_clear_window();
-    backend_reset();
     const ResetFn *start = __start_resets, *stop = __stop_resets;
     __asm__("" : "+r"(start), "+r"(stop));  // separate objects: keep the compiler from reasoning about them
     int n = 0;
@@ -261,6 +264,16 @@ int main(int argc, char **argv) {
         }
 #endif
         boot(root);
+        if (getenv("ENGAGE_COBALT_PROBE") && strcmp(getenv("ENGAGE_COBALT_PROBE"), "0") != 0) {
+            // Headless probe waits up to 20s for Cobalt to finish loading plugins and _exit(0).
+            uint64_t deadline = plat_now_ns() + 20000000000ull;
+            while (plat_now_ns() < deadline) plat_sleep_until_ns(plat_now_ns() + 50000000ull);
+            extern void skyline_flush_needs(void);
+            skyline_flush_needs();
+            LOG("[cobalt] probe timed out waiting for plugin load\n");
+            fflush(stderr);
+            _exit(2);
+        }
         if (getenv("ENGAGE_TRACE_HEADLESS")) {
             for (;;) plat_sleep_until_ns(plat_now_ns() + 1000000000ull);
         }

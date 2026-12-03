@@ -8,12 +8,35 @@
 #include <unistd.h>
 
 #include "rt.h"
+#include "modlib.h"
+#include "hle/cobalt.h"
 #include "hle/modpatch.h"
+#include "hle/skyline.h"
 
 // ---- the runtime around it
 const char *rt_data_root(void) { return "/nonexistent"; }
 static struct { uint64_t addr; uint32_t word; } compiled_in[8], put[16];
 static int ncompiled, nput;
+static bool fake_cobalt_loaded;
+static int fake_missing_hooks, fake_missing_inline, fake_missing_sky_words;
+static char fake_modlib_bid[65];
+static ModLibModule fake_modlib_mod;
+static ModLibModule fake_modlib_cobalt;
+
+bool cobalt_is_loaded(void) { return fake_cobalt_loaded; }
+bool modlib_load(void) { return fake_cobalt_loaded || fake_modlib_bid[0] != 0; }
+const ModLibModule *modlib_module(const char *name) {
+    if (fake_cobalt_loaded && name && !strcmp(name, "subsdk9")) return &fake_modlib_cobalt;
+    return NULL;
+}
+const ModLibModule *modlib_module_by_build_id(const char *build_id) {
+    if (fake_modlib_bid[0] && build_id && !strcasecmp(fake_modlib_bid, build_id)) return &fake_modlib_mod;
+    return NULL;
+}
+bool skyline_hook_covered(uint64_t addr) { (void)addr; return fake_cobalt_loaded; }
+int skyline_missing_hooks(void) { return fake_missing_hooks; }
+int skyline_missing_inline_hooks(void) { return fake_missing_inline; }
+int skyline_missing_words(void) { return fake_missing_sky_words; }
 bool cheatvm_compiled(uint64_t addr, uint32_t word) {
     for (int i = 0; i < ncompiled; i++)
         if (compiled_in[i].addr == addr && compiled_in[i].word == word) return true;
@@ -186,6 +209,87 @@ int main(void) {
     assert(h && strstr(h, "/R2 cobalt/Data/StreamingAssets/a.bundle"));
     assert((h = modpatch_romfs_file("Data/StreamingAssets/b.bundle")) && strstr(h, "/R1/"));
     assert(modpatch_romfs_file("Data/c.bundle") && modpatch_romfs_file("Data/d.bundle") && !modpatch_romfs_file("Data/e"));
+    // Cobalt loader + .zip + .nro plugin + RomFS coexistence (Cobalt serves Data/, native serves romfs/)
+    uint8_t nso[0x80], nro[0x80];
+    memset(nso, 0, sizeof nso);
+    memcpy(nso, "NSO0", 4);
+    for (int i = 0; i < 20; i++) nso[0x40 + i] = (uint8_t)(0xa0 + i);
+    static char nso_bid[65];
+    for (int i = 0; i < 20; i++) snprintf(nso_bid + i * 2, 3, "%02x", nso[0x40 + i]);
+    fake_modlib_cobalt.name = "subsdk9";
+    fake_modlib_cobalt.build_id = nso_bid;
+    fake_modlib_cobalt.base = COBALT_BASE;
+
+    memset(nro, 0, sizeof nro);
+    memcpy(nro + 0x10, "NRO0", 4);
+    for (int i = 0; i < 32; i++) nro[0x40 + i] = (uint8_t)(0x10 + i);  // deterministic 64-hex build_id
+    char nro_bid[65];
+    for (int i = 0; i < 32; i++) snprintf(nro_bid + i * 2, 3, "%02x", nro[0x40 + i]);
+
+    write_file("Cobalt/atmosphere/contents/0100A6301214E000/exefs/subsdk9", nso, sizeof nso);
+    write_file("ZArchive.zip", "PK\x03\x04dummy", 9);
+    write_file("R6 plugin/plugins/libthing.nro", nro, sizeof nro);
+
+    // Cobalt present in mods/ but not compiled/loaded yet -> Cobalt, zip, plugin all need rebuild
+    fake_cobalt_loaded = false;
+    fake_modlib_bid[0] = 0;
+    modpatch_apply(&m);
+    assert(find("Cobalt", &r) && r.is_cobalt && r.status == MODPATCH_NEEDS_REBUILD);
+    assert(find("ZArchive.zip", &r) && r.is_zip && r.status == MODPATCH_NEEDS_REBUILD);
+    assert(find("R6 plugin", &r) && r.cobalt_plugins == 1 && r.missing_plugins == 1 && r.status == MODPATCH_NEEDS_REBUILD);
+    assert(modpatch_needs_rebuild() >= 3);
+
+    // Cobalt loaded, plugin still missing -> Cobalt + zip applied, plugin needs rebuild, Data/ left to Cobalt
+    fake_cobalt_loaded = true;
+    modpatch_apply(&m);
+    assert(find("Cobalt", &r) && r.is_cobalt && r.status == MODPATCH_APPLIED);
+    assert(find("ZArchive.zip", &r) && r.is_zip && r.status == MODPATCH_APPLIED);
+    assert(find("R6 plugin", &r) && r.cobalt_plugins == 1 && r.missing_plugins == 1 && r.status == MODPATCH_NEEDS_REBUILD);
+    // RomFS coexistence: R1/romfs/... is still served natively, R2 cobalt/Data/... is left to Cobalt
+    assert(modpatch_romfs_file("Data/StreamingAssets/b.bundle") != NULL);
+    assert(strstr(modpatch_romfs_file("Data/StreamingAssets/a.bundle"), "/R1/") != NULL);
+    assert(modpatch_needs_rebuild() == 1);  // only R6 plugin
+
+    // Plugin compiled into modlib -> all applied, 0 rebuilds needed unless skyline reports missing hooks
+    snprintf(fake_modlib_bid, sizeof fake_modlib_bid, "%s", nro_bid);
+    modpatch_apply(&m);
+    assert(find("R6 plugin", &r) && r.cobalt_plugins == 1 && r.missing_plugins == 0 && r.status == MODPATCH_APPLIED);
+    assert(modpatch_needs_rebuild() == 0);
+
+    // Missing skyline hook flags rebuild via Cobalt entry
+    fake_missing_hooks = 2;
+    assert(modpatch_needs_rebuild() == 1);
+    fake_missing_hooks = 0;
+
+    // Toggling a .zip mod renames the archive to .ZArchive.zip and back
+    for (int i = 0; i < modpatch_count(); i++) {
+        ModPatchInfo x;
+        if (modpatch_info(i, &x) && !strcmp(x.name, "ZArchive.zip")) {
+            assert(modpatch_set_on(i, false));
+            char zp[400];
+            snprintf(zp, sizeof zp, "%s/.ZArchive.zip", dir);
+            assert(!stat(zp, &st));
+            assert(modpatch_set_on(i, true));
+            snprintf(zp, sizeof zp, "%s/ZArchive.zip", dir);
+            assert(!stat(zp, &st));
+        }
+    }
+
+    // Regression: Cobalt mod with Data/StreamingAssets/aa/Switch/catalog.json + patches/ when Cobalt is OFF
+    // must NOT overlay catalog.json into native RomFS and must NOT report NEEDS_REBUILD.
+    write_file("Gardevoir/Data/StreamingAssets/aa/Switch/catalog.json", "{}", 2);
+    write_file("Gardevoir/patches/xml/God.xml", "<Book/>", 7);
+    for (int i = 0; i < modpatch_count(); i++) {
+        ModPatchInfo x;
+        if (modpatch_info(i, &x) && x.is_cobalt) assert(modpatch_set_on(i, false));
+    }
+    fake_cobalt_loaded = false;
+    modpatch_apply(&m);
+    assert(find("Cobalt", &r) && r.is_cobalt && !r.on && r.status == MODPATCH_OFF);
+    assert(find("Gardevoir", &r) && r.cobalt > 0 && r.romfs_files == 0 && r.status == MODPATCH_NOTHING);
+    assert(modpatch_romfs_file("Data/StreamingAssets/aa/Switch/catalog.json") == NULL);
+    assert(modpatch_needs_rebuild() == 0);
+
     snprintf(cmd0, sizeof cmd0, "rm -rf '%s'", dir2);
     if (system(cmd0)) {}
 

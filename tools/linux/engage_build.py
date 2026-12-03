@@ -79,12 +79,15 @@ def save_incremental_cache(src_workspace: Path, cache_dir: Path):
     dst_main = cache_dir / 'generated/main'
     if src_main.is_dir():
         dst_main.mkdir(parents=True, exist_ok=True)
-        for keep in ('main_chunks.json', 'main_table.c', 'cheat_variants.txt'):
+        for keep in ('main_chunks.json', 'main_table.c', 'cheat_variants.txt', 'hook_points.txt', 'inline_hooks.txt'):
             if (src_main / keep).is_file():
                 shutil.copy2(src_main / keep, dst_main / keep)
+    if (src_workspace / 'generated/modlib').is_dir():
+        shutil.copytree(src_workspace / 'generated/modlib', cache_dir / 'generated/modlib')
     if (src_workspace / 'zig-cache').is_dir():
         shutil.copytree(src_workspace / 'zig-cache', cache_dir / 'zig-cache')
-    for so_name in ('engagegame.so.id', 'engagegame.so.cheats'):
+    for so_name in ('engagegame.so.id', 'engagegame.so.cheats', 'engagegame.so.hooks', 'engagegame.so.inline_hooks',
+                    'engagemods.so.id', 'engagemods.so.manifest'):
         p = src_workspace / so_name
         if p.is_file():
             shutil.copy2(p, cache_dir / so_name)
@@ -112,8 +115,60 @@ def compiled_variants(library: Path):
     return out
 
 
-def missing_code_patches(library: Path, main: Path, cheats_path: Path | None, mods_dir: Path | None):
-    """The cheats and code mods whose instruction patches the library doesn't have compiled in ([] = none)."""
+def compiled_hooks(library: Path):
+    """Set of main offsets covered by .so.hooks (both direct-compiled and verified indirect)."""
+    out = set()
+    try:
+        for line in library.with_suffix('.so.hooks').read_text(encoding='ascii').splitlines():
+            tok = line.split('#', 1)[0].strip()
+            if not tok:
+                continue
+            if tok.startswith('indirect '):
+                tok = tok[9:].strip()
+            out.add(int(tok, 16))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def compiled_inline_hooks(library: Path):
+    """Set of main instruction offsets compiled in .so.inline_hooks."""
+    out = set()
+    try:
+        for line in library.with_suffix('.so.inline_hooks').read_text(encoding='ascii').splitlines():
+            tok = line.split('#', 1)[0].strip()
+            if tok:
+                out.add(int(tok, 16))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def has_cobalt_mod(mods_dir: Path | None) -> bool:
+    """Return True if mods_dir contains an active (non-dot) Cobalt subsdk9."""
+    if not mods_dir or not mods_dir.is_dir():
+        return False
+    try:
+        import modlib_gen
+        return modlib_gen.find_cobalt_nso(mods_dir) is not None
+    except Exception:
+        return False
+
+
+def compiled_modlib_ids(mods_lib: Path, *, allow_symlink: bool = False) -> set[str]:
+    """Set of build_ids compiled into engagemods.so when it matches GAMELIB_ID."""
+    if not reusable_gamelib(mods_lib, allow_symlink=allow_symlink):
+        return set()
+    try:
+        data = json.loads(mods_lib.with_suffix('.so.manifest').read_text(encoding='utf-8'))
+        return {m['build_id'] for m in data.get('modules', []) if m.get('build_id')}
+    except (OSError, ValueError, KeyError):
+        return set()
+
+
+def missing_code_patches(library: Path, main: Path, cheats_path: Path | None, mods_dir: Path | None,
+                         cobalt_needs: Path | None = None):
+    """The cheats, code mods, Cobalt/plugins, and hooks the libraries don't have compiled in ([] = none)."""
     import cheats
     import modpatch
     build_id, text, size = nso_layout(main)
@@ -139,6 +194,58 @@ def missing_code_patches(library: Path, main: Path, cheats_path: Path | None, mo
                 if not any(o == w and all(((word >> (8 * i)) & 0xFF) == b for i, b in want.items()) for o, word in have):
                     missing.append('mod ' + mod.name)
                     break
+        # Check Cobalt (subsdk9) and active .nro plugins against engagemods.so
+        try:
+            import modlib_gen
+            mods_lib = library.parent / 'engagemods.so'
+            have_ids = compiled_modlib_ids(mods_lib, allow_symlink=library.is_symlink())
+            cobalt_nso = modlib_gen.find_cobalt_nso(mods_dir)
+            if cobalt_nso is not None:
+                cbid = modlib_gen._nso_build_id_bytes(cobalt_nso.read_bytes()[:0x60])
+                if cbid and cbid not in have_ids:
+                    missing.append('Cobalt')
+                if modlib_gen.IL2CPP_INIT_OFFSET not in compiled_hooks(library):
+                    missing.append('Cobalt il2cpp_init hook')
+            # Discover active .nro build IDs (folders and .zip archives) without writing temp files
+            import zipfile
+            for entry in sorted(mods_dir.iterdir(), key=lambda p: p.name.lower()):
+                if entry.name.startswith('.') or entry.name == '__MACOSX':
+                    continue
+                if entry.is_dir():
+                    for cand in list(entry.glob('*.nro')) + list((entry / 'plugins').glob('*.nro') if (entry / 'plugins').is_dir() else []):
+                        bid = modlib_gen._nro_build_id_bytes(cand.read_bytes()[:0x60])
+                        if bid and bid not in have_ids:
+                            missing.append('plugin ' + cand.name)
+                elif entry.is_file() and entry.suffix.lower() == '.zip':
+                    try:
+                        with zipfile.ZipFile(entry, 'r') as zf:
+                            for info in sorted(zf.infolist(), key=lambda i: i.filename.lower()):
+                                if info.is_dir() or not info.filename.lower().endswith('.nro'):
+                                    continue
+                                if info.filename.startswith('__MACOSX/') or '/.' in info.filename:
+                                    continue
+                                with zf.open(info, 'r') as zstream:
+                                    bid = modlib_gen._nro_build_id_bytes(zstream.read(0x60))
+                                if bid and bid not in have_ids:
+                                    missing.append('plugin ' + Path(info.filename).name)
+                    except (OSError, zipfile.BadZipFile):
+                        pass
+        except Exception:
+            pass
+    if cobalt_needs and cobalt_needs.is_file():
+        try:
+            import modlib_gen
+            req_hooks, req_inlines, req_patches = modlib_gen.parse_cobalt_needs(cobalt_needs)
+            have_hooks = compiled_hooks(library)
+            have_inlines = compiled_inline_hooks(library)
+            if any(lo <= off < hi and off not in have_hooks for off in req_hooks):
+                missing.append('Cobalt hooks')
+            if any(lo <= off < hi and off not in have_inlines for off in req_inlines):
+                missing.append('Cobalt inline hooks')
+            if any(lo <= off < hi and (off, w) not in have for off, ws in req_patches.items() for w in ws):
+                missing.append('Cobalt code patches')
+        except Exception:
+            pass
     return missing
 
 
@@ -162,8 +269,128 @@ def verify_library(path):
     if missing: raise ValueError('Unresolved guest functions: ' + ', '.join(missing[:30]))
 
 
+def _compiler_cmd(bundle: Path, source: Path) -> list[str]:
+    return [
+        str(bundle / 'zig/zig'), 'cc', '-target', 'x86_64-linux-gnu',
+        '-O1', '-g0', '-fno-strict-aliasing', '-Wno-return-type', '-Wno-unused-label',
+        '-fvisibility=hidden', '-mcpu=x86_64_v3', '-fPIC', '-momit-leaf-frame-pointer',
+        # (the Cpu has more uses than the default 100 in most functions: without this __restrict does nothing there)
+        '-mllvm', '-capture-tracking-max-uses-to-explore=2000', '-I' + str(source),
+    ]
+
+
+def _pick_workers() -> int:
+    cpus = os.cpu_count() or 4
+    avail_mib = 8192
+    try:
+        with open('/proc/meminfo', 'r', encoding='ascii', errors='ignore') as mf:
+            for line in mf:
+                if line.startswith('MemAvailable:'):
+                    avail_mib = max(2048, int(line.split()[1]) // 1024)
+                    break
+    except OSError:
+        pass
+    # Each zig cc worker uses ~200-350 MB RSS; allow all logical threads when RAM permits.
+    return max(1, min(16, cpus, max(4, avail_mib // 450)))
+
+
+def _engagegen_cmd(bundle: Path) -> list[str]:
+    override = os.environ.get('ENGAGE_GEN_CMD')
+    if override:
+        return override.split()
+    return [str(bundle / 'engagegen/engagegen')]
+
+
+def build_modlib(bundle: Path, workspace: Path, mods_path: Path | None) -> Path | None:
+    """Build engagemods.so (Cobalt subsdk9 + active .nro plugins) with the same uniform flags as engagegame.so.
+
+    Returns the built engagemods.so path, or None if no Cobalt/plugin modules are enabled.
+    """
+    bundle, workspace = bundle.resolve(), workspace.resolve()
+    workspace.mkdir(parents=True, exist_ok=True)
+    source = workspace / 'source/runtime'
+    source.mkdir(parents=True, exist_ok=True)
+    headers = bundle / 'gamelib-src'
+    for file in headers.iterdir():
+        if file.is_file():
+            _copy_if_different(file, source / file.name)
+    environment = dict(
+        os.environ,
+        ZIG_GLOBAL_CACHE_DIR=str(workspace / 'zig-cache/global'),
+        ZIG_LOCAL_CACHE_DIR=str(workspace / 'zig-cache/local'),
+    )
+    cmd = _engagegen_cmd(bundle) + ['--workspace', str(workspace), '--modlib-only']
+    if mods_path and mods_path.is_dir():
+        cmd += ['--mods', str(mods_path.resolve())]
+    t_start = time.monotonic()
+    subprocess.run(cmd, env=environment, check=True)
+    manifest_path = workspace / 'generated/modlib/modlib_manifest.json'
+    if not manifest_path.is_file():
+        return None
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    modules = manifest.get('modules', [])
+    output = workspace / 'engagemods.so'
+    if not modules:
+        for p in (output, output.with_suffix('.so.id'), output.with_suffix('.so.manifest')):
+            p.unlink(missing_ok=True)
+        return None
+
+    compiler = _compiler_cmd(bundle, source)
+    objects: list[Path] = []
+    jobs: list[tuple[Path, Path, list[str]]] = []
+    mod_root = workspace / 'generated/modlib'
+    for m in modules:
+        c_name = m['c_name']
+        c_dir = mod_root / c_name
+        o_dir = workspace / 'objects/modlib' / f"{c_name}_{m['build_id'][:16]}_{m['base']:x}"
+        o_dir.mkdir(parents=True, exist_ok=True)
+        for cfile in sorted(c_dir.glob('*.c')):
+            ofile = o_dir / cfile.with_suffix('.o').name
+            objects.append(ofile)
+            if not (ofile.is_file() and ofile.stat().st_size > 0 and ofile.stat().st_mtime >= cfile.stat().st_mtime):
+                jobs.append((cfile, ofile, []))
+
+    entry_c = mod_root / 'modlib_entry.c'
+    entry_o = workspace / 'objects/modlib/modlib_entry.o'
+    entry_o.parent.mkdir(parents=True, exist_ok=True)
+    objects.append(entry_o)
+    jobs.append((entry_c, entry_o, [f'-DGAMELIB_ID="{GAMELIB_ID}"']))
+
+    jobs.sort(key=lambda triple: triple[0].stat().st_size, reverse=True)
+    workers = min(len(jobs), _pick_workers()) if jobs else 1
+    if jobs:
+        print(f'Compiling {len(jobs)} modlib units (-O1) with {workers} workers', flush=True)
+        def compile_one(triple):
+            cfile, ofile, extra = triple
+            tmp = ofile.with_suffix('.o.tmp')
+            subprocess.run(compiler + extra + ['-c', str(cfile), '-o', str(tmp)], env=environment, check=True)
+            tmp.replace(ofile)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(compile_one, triple) for triple in jobs]
+            try:
+                for future in as_completed(futures):
+                    future.result()
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                raise
+
+    temporary = output.with_suffix('.so.tmp')
+    response = workspace / 'modlib_objects.rsp'
+    response.write_text('\n'.join('"' + str(p).replace('\\', '\\\\').replace('"', '\\"') + '"' for p in objects))
+    subprocess.run(compiler + ['-shared', '@' + str(response), '-o', str(temporary)], env=environment, check=True)
+    verify_library(temporary)
+    temporary.replace(output)
+    output.with_suffix('.so.id').write_text(GAMELIB_ID + '\n')
+    _copy_if_different(manifest_path, output.with_suffix('.so.manifest'))
+    t_end = time.monotonic()
+    print(f'Built engagemods.so ({len(modules)} module(s)) in {t_end - t_start:.1f}s', flush=True)
+    return output
+
+
 def build(bundle: Path, workspace: Path, exefs: Path, cheats_path: Path | None = None,
-          incremental: bool = False, existing_so: Path | None = None, mods_path: Path | None = None):
+          incremental: bool = False, existing_so: Path | None = None, mods_path: Path | None = None,
+          cobalt_needs: Path | None = None):
     bundle, workspace, exefs = bundle.resolve(), workspace.resolve(), exefs.resolve()
     workspace.mkdir(parents=True, exist_ok=True)
     source = workspace / 'source/runtime'
@@ -177,11 +404,7 @@ def build(bundle: Path, workspace: Path, exefs: Path, cheats_path: Path | None =
         ZIG_GLOBAL_CACHE_DIR=str(workspace / 'zig-cache/global'),
         ZIG_LOCAL_CACHE_DIR=str(workspace / 'zig-cache/local'))
     resume = os.environ.get('ENGAGE_GAMELIB_RESUME', '0').strip() not in ('', '0', 'false', 'no')
-    compiler = [str(bundle / 'zig/zig'), 'cc', '-target', 'x86_64-linux-gnu',
-        '-O1', '-g0', '-fno-strict-aliasing', '-Wno-return-type', '-Wno-unused-label',
-        '-fvisibility=hidden', '-mcpu=x86_64_v3', '-fPIC', '-momit-leaf-frame-pointer',
-        # (the Cpu has more uses than the default 100 in most functions: without this __restrict does nothing there)
-        '-mllvm', '-capture-tracking-max-uses-to-explore=2000', '-I' + str(source)]
+    compiler = _compiler_cmd(bundle, source)
     t_start = time.monotonic()
     probe = workspace / 'compiler-probe.c'
     probe_obj = workspace / 'compiler-probe.o'
@@ -219,11 +442,13 @@ def build(bundle: Path, workspace: Path, exefs: Path, cheats_path: Path | None =
         except (OSError, ValueError, KeyError):
             can_incremental = False
 
-    gen_cmd = [str(bundle / 'engagegen/engagegen'), '--workspace', str(workspace),
+    gen_cmd = _engagegen_cmd(bundle) + ['--workspace', str(workspace),
                '--exefs', str(exefs), '--hle', str(source / 'hle_symbols.txt'),
                '--cheats', resolved_cheats]
     if mods_path and mods_path.is_dir():  # (code mods: tools/modpatch.py)
         gen_cmd += ['--mods', str(mods_path.resolve())]
+    if cobalt_needs and cobalt_needs.is_file():
+        gen_cmd += ['--cobalt-needs', str(cobalt_needs.resolve())]
 
     dirty_files: list[str] = []
     if can_incremental:
@@ -325,6 +550,13 @@ def build(bundle: Path, workspace: Path, exefs: Path, cheats_path: Path | None =
         _copy_if_different(variants_txt, cheats_out)
     elif not cheats_out.is_file() or cheats_out.read_text() != '':
         cheats_out.write_text('')
+    for src_name, dst_suf in (('hook_points.txt', '.so.hooks'), ('inline_hooks.txt', '.so.inline_hooks')):
+        src_p = workspace / 'generated/main' / src_name
+        dst_p = output.with_suffix(dst_suf)
+        if src_p.is_file():
+            _copy_if_different(src_p, dst_p)
+        elif not dst_p.is_file() or dst_p.read_text() != '':
+            dst_p.write_text('')
     meta_path.write_text(json.dumps({
         'format': 1,
         'gamelib_id': GAMELIB_ID,

@@ -629,6 +629,17 @@ static bool present_async_on(void) {
     return on != 0;
 }
 
+static bool skip_unwind_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("ENGAGE_VK_SKIP_UNWIND"); on = (e && atoi(e) == 0) ? 0 : 1; }
+    return on != 0;
+}
+
+static inline bool vk_unwinding(void) {
+    extern volatile int g_rt_unwind __attribute__((weak));
+    return &g_rt_unwind && g_rt_unwind != 0;
+}
+
 static void *vk_work_loop(void *arg) {
     (void)arg;
     vk_in_worker = true;
@@ -646,27 +657,36 @@ static void *vk_work_loop(void *arg) {
         pthread_cond_signal(&vk_work_not_full);
         pthread_mutex_unlock(&vk_work_mu);
 
+        bool unwinding = skip_unwind_on() && vk_unwinding();
         if (item.kind == VK_WORK_EXEC) {
-            backend_execute_acquired(item.commands, item.handle);
+            if (!unwinding) backend_execute_acquired(item.commands, item.handle);
         } else if (item.kind == VK_WORK_SUBMIT) {
-            renderer_submit_now();
+            if (!unwinding) renderer_submit_now();
         } else if (item.kind == VK_WORK_FENCE) {
-            vk_backend_lock();
-            uint64_t fseq = renderer_fence_seq();
-            vk_backend_unlock();
+            uint64_t fseq = 0;
+            if (!unwinding) {
+                vk_backend_lock();
+                fseq = renderer_fence_seq();
+                vk_backend_unlock();
+            }
             nvn_sync_set_seq_token(item.handle, item.token, item.epoch, fseq);
             pthread_mutex_lock(&vk_work_mu);
             pthread_cond_broadcast(&vk_work_fence_cv);
             pthread_mutex_unlock(&vk_work_mu);
         } else if (item.kind == VK_WORK_PRESENT) {
-            vk_backend_lock();
-            vk_present_worker_exec(item.pres_tex, item.pres_crop, item.pres_w, item.pres_h,
-                                   item.token, item.pres_menu_test);
-            vk_backend_unlock();
+            if (!unwinding) {
+                vk_backend_lock();
+                vk_present_worker_exec(item.pres_tex, item.pres_crop, item.pres_w, item.pres_h,
+                                       item.token, item.pres_menu_test);
+                vk_backend_unlock();
+            }
             pthread_mutex_lock(&vk_work_mu);
             vk_present_done++;
             pthread_cond_broadcast(&vk_work_present_cv);
             pthread_mutex_unlock(&vk_work_mu);
+            extern int menu_take_pending_reboot(void) __attribute__((weak));
+            int rk = menu_take_pending_reboot ? menu_take_pending_reboot() : 0;
+            if (rk) rt_request_reboot(rk);
         }
     }
     return NULL;
@@ -753,10 +773,32 @@ int vk_async_wait_signaled(_Atomic int *flag, uint64_t timeout_ns, uint64_t *rem
     end.tv_nsec = (long)((ts0.tv_nsec + cap) % 1000000000ull);
     pthread_mutex_lock(&vk_work_mu);
     int sig = atomic_load_explicit(flag, memory_order_acquire);
-    while (!sig) {
-        int rc = pthread_cond_timedwait(&vk_work_fence_cv, &vk_work_mu, &end);
+    while (!sig && !vk_unwinding()) {
+        struct timespec slice = end;
+        if (cap > 50000000ull) {
+            struct timespec cur;
+#ifdef __linux__
+            clock_gettime(CLOCK_MONOTONIC, &cur);
+#else
+            clock_gettime(CLOCK_REALTIME, &cur);
+#endif
+            slice.tv_sec = cur.tv_sec + (time_t)((cur.tv_nsec + 50000000ull) / 1000000000ull);
+            slice.tv_nsec = (long)((cur.tv_nsec + 50000000ull) % 1000000000ull);
+            if (slice.tv_sec > end.tv_sec || (slice.tv_sec == end.tv_sec && slice.tv_nsec > end.tv_nsec))
+                slice = end;
+        }
+        int rc = pthread_cond_timedwait(&vk_work_fence_cv, &vk_work_mu, &slice);
         sig = atomic_load_explicit(flag, memory_order_acquire);
-        if (sig || rc == ETIMEDOUT) break;
+        if (sig || vk_unwinding()) break;
+        if (rc == ETIMEDOUT) {
+            struct timespec cur;
+#ifdef __linux__
+            clock_gettime(CLOCK_MONOTONIC, &cur);
+#else
+            clock_gettime(CLOCK_REALTIME, &cur);
+#endif
+            if (cur.tv_sec > end.tv_sec || (cur.tv_sec == end.tv_sec && cur.tv_nsec >= end.tv_nsec)) break;
+        }
     }
     pthread_mutex_unlock(&vk_work_mu);
     if (rem_ns) {
@@ -832,7 +874,7 @@ void renderer_wait_seq(uint64_t seq) {
 // than converting every poll into a full GPU stall. Resolve CPU-visible timing
 // counters only after the actual fence has completed.
 int renderer_wait_seq_timeout(uint64_t seq, uint64_t timeout_ns) {
-    if (!seq) return 0; // texture acquisition signals immediately; frontend checks unfenced syncs
+    if (!seq || vk_unwinding()) return 0; // texture acquisition signals immediately; reboot unwinds promptly
     uint64_t done = vk_completed_seq();
     if (done >= seq) { cq_resolve_done(done); return 0; }
     pthread_mutex_lock(&seq_lock);
@@ -1739,6 +1781,8 @@ void vk_exec_init(void) {
 }
 
 void renderer_get_scale(float *sx, float *sy);
+void renderer_target_scale(const NvnTexture *t, float *sx, float *sy);
+bool renderer_texture_uses_ui_scale(const NvnTexture *t);
 void renderer_texture_scale(NvnTexture *t, float *sx, float *sy);
 bool renderer_texture_presented(NvnTexture *t);
 bool renderer_texture_first_write(NvnTexture *t);
@@ -1839,11 +1883,14 @@ static void vk_end_pass_at(int line) {
 
 static uint32_t level_extent(uint32_t v, uint32_t lv) { v >>= lv; return v ? v : 1; }
 
+static void sync_rt_ui_depth(const RtState *rt);
+
 static void begin_pass_mode(VkImageView depth_eq_view) {
     if (in_pass && !st.rt_dirty && depth_eq_view == pass_depth_eq_view) return;
     vk_end_pass();
     if (dl_on == 2) renderer_flush();  // (LARECOMP_VK_DEVLOST_TRACE=2: each pass its own submission)
     st.rt_dirty = false;
+    sync_rt_ui_depth(&st.rt);
     VkCommandBuffer cb = vk_cmd();
     vk_pass_barrier(cb);  // targeted graphics barrier between passes; full barrier after compute/transfer/start
     {
@@ -3588,6 +3635,16 @@ void vk_alias_texture_destroyed(NvnTexture *t) {
 }
 void vk_alias_reset(void) { naliases = 0; }  // (reboot: every texture goes)
 
+// Synchronize companion depth/stencil UI-scale flag when paired with a same-dimension color target.
+static void sync_rt_ui_depth(const RtState *rt) {
+    if (!rt || rt->ncolor <= 0 || !rt->color[0] || !rt->depth || !renderer_format_is_depth(rt->depth->format)) return;
+    if (rt->depth->width != rt->color[0]->width || rt->depth->height != rt->color[0]->height) return;
+    bool want_ui = renderer_texture_uses_ui_scale(rt->color[0]);
+    if (rt->depth->is_ui_depth == want_ui) return;
+    if (naliases) alias_before_write(rt->depth, 0, "ui-scale");
+    rt->depth->is_ui_depth = want_ui;
+}
+
 // (renderer_stats, once per stats interval) copies made aliases / renamed / partly or fully copied later
 void vk_alias_stats(void) {
     static int n;
@@ -4566,10 +4623,53 @@ static void copy_order_wait(uint64_t dst, uint64_t size) {
 
 static int g_cs_n;  // (compute program table below)
 
+static bool reset_cb_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("ENGAGE_VK_RESET_CB"); on = (e && atoi(e) == 0) ? 0 : 1; }
+    return on != 0;
+}
+
 // In-place reboot (device.c backend_reset; GPU idle): drop what is keyed by guest addresses - programs by code
 // address (the old Prog / Pipe objects are leaked, so pipeline keys holding their pointers can't collide), compute
 // programs, shared copies - and the heap/alias imports: their pages are replaced (re-imported on first use).
 void vk_exec_reset(void) {
+    // Discard any unsubmitted / half-recorded command buffers BEFORE destroying buffers/textures they reference.
+    // Otherwise backend_clear_window() submits Boot-1 draws referencing freed alias pools -> AMDGPU GE1 page fault.
+    if (reset_cb_on()) {
+        for (int i = 0; i < SUBS; i++) {
+            if (subs[i].main) vkResetCommandBuffer(subs[i].main, 0);
+            if (subs[i].upload) vkResetCommandBuffer(subs[i].upload, 0);
+            subs[i].main_begun = false;
+            subs[i].upload_begun = false;
+            subs[i].ts = false;
+            for (int j = 0; j < subs[i].npools; j++)
+                vkResetDescriptorPool(g_vk.dev, subs[i].pools[j], 0);
+            subs[i].cur_pool = 0;
+            subs[i].seq = 0;
+        }
+        in_pass = false;
+        pass_depth_eq_view = VK_NULL_HANDLE;
+        g_need_full_barrier = true;
+        ss_forget();
+        pthread_mutex_lock(&cq_lock);
+        for (int i = 0; i < SUBS; i++) { cq[i].n = 0; cq[i].seq = 0; }
+        pthread_mutex_unlock(&cq_lock);
+        nfeedback = 0;
+        memset(feedback_tex, 0, sizeof feedback_tex);
+        memset(feedback_view, 0, sizeof feedback_view);
+        memset(snap_tex, 0, sizeof snap_tex);
+        memset(snap_ok, 0, sizeof snap_ok);
+        for (int i = 0; i < nsnaps; i++) {
+            if (snaps[i].copy.image) {
+                vk_views_forget(&snaps[i].copy);
+                vk_defer_image(snaps[i].copy.image, snaps[i].copy.mem);
+            }
+        }
+        memset(snaps, 0, sizeof snaps);
+        nsnaps = 0;
+        extern uint32_t vk_view_gen;
+        vk_view_gen++;
+    }
     memset(prog_tab, 0, sizeof prog_tab);
     memset(pipe_tab, 0, sizeof pipe_tab);
     for (int i = 0; i < nwarm_pipes; i++) warm_insert(warm_pipes[i]);  // (by content: still valid)
@@ -4693,8 +4793,6 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                       ((uint64_t)(uintptr_t)st.spool * 0xC2B2AE3D27D4EB4Full) ^
                       ((uint64_t)st_->type * 0x165667B19E3779F9ull);
         uint32_t mset = (uint32_t)(mh ^ (mh >> 32)) & (TEX_FAST_SETS - 1);
-        float rsx, rsy;
-        renderer_get_scale(&rsx, &rsy);
         for (int w_i = 0; w_i < TEX_FAST_WAYS; w_i++) {
             TexFastMemo *m = &fast_memo[mset][w_i];
             if (m->tpool == st.tpool && m->spool == st.spool && m->tpool_gen == tp_gen && m->spool_gen == sp_gen &&
@@ -4703,6 +4801,8 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
                 !__atomic_load_n(&m->backing->cpu_dirty, __ATOMIC_RELAXED)) {
                 uint32_t swiz;
                 memcpy(&swiz, m->resolved->swizzle, sizeof swiz);
+                float rsx = 1, rsy = 1;
+                if (m->backing->scalable) renderer_target_scale(m->resolved, &rsx, &rsy);
                 if (m->swizzle == swiz && (!m->backing->scalable || (m->sx == rsx && m->sy == rsy))) {
                     if (m->frame != frame) {
                         vk_tex(m->resolved, false);
@@ -4770,7 +4870,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
         }
         if (slot_w < 0) slot_w = fast_rr[mset]++ & (TEX_FAST_WAYS - 1);
         float rsx, rsy;
-        renderer_get_scale(&rsx, &rsy);
+        renderer_target_scale(resolved, &rsx, &rsy);
         fast_memo[mset][slot_w] = (TexFastMemo){
             .tpool = st.tpool, .spool = st.spool, .tpool_gen = tp_gen, .spool_gen = sp_gen,
             .tic = tic, .tsc = tsc, .vgen = vk_view_gen, .swizzle = swizzle,
@@ -7373,6 +7473,7 @@ static void exec_list(uint64_t handle, int depth) {
             if (always < 0) always = getenv("LARECOMP_VK_PASS_RESTART") != NULL;
             if (always || memcmp(&st.rt, &next_rt, sizeof next_rt)) {
                 flush_pending_clears();
+                sync_rt_ui_depth(&next_rt);
                 st.rt = next_rt;
                 st.rt_dirty = true;
                 st.dirty |= ST_PROG | ST_PIPE;
@@ -7464,6 +7565,7 @@ static void exec_list(uint64_t handle, int depth) {
                 LOG("[ct] clear-depth %p d%d s%d sc %d %d %d %d\n", (void *)st.rt.depth, r->x[0] != 0, r->x[2] != 0, st.scissor[0][0],
                     st.scissor[0][1], st.scissor[0][2], st.scissor[0][3]);
             if (st.rt.depth) {
+                sync_rt_ui_depth(&st.rt);
                 NvnTexture *d = st.rt.depth;
                 bool whole = st.scissor[0][0] <= 0 && st.scissor[0][1] <= 0 && (int64_t)st.scissor[0][0] + st.scissor[0][2] >= (int64_t)d->width &&
                              (int64_t)st.scissor[0][1] + st.scissor[0][3] >= (int64_t)d->height &&

@@ -604,7 +604,9 @@ NVN(nvnSyncFinalize) {
 }
 NVN(nvnSyncSetDebugLabel) { (void)c; }
 void renderer_flush(void);
+extern volatile int g_rt_unwind __attribute__((weak));
 NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
+    if (&g_rt_unwind && g_rt_unwind) { RET(0); return; }
     NvnSync *sync = nvn_sync_host(A(0));
 #ifndef __APPLE__
     static int timed = -1;
@@ -2084,6 +2086,10 @@ NVN(nvnWindowInitialize) {
     memcpy(w->textures, (void *)(uintptr_t)G(uint64_t, A(1), 0x18), w->num * 8);
     w->interval = (int)G(uint32_t, A(1), 0x20);
     w->active = G(uint32_t, A(1), 0x24) ? (int)G(uint32_t, A(1), 0x24) : w->num;
+    for (int i = 0; i < w->num; i++) {
+        NvnTexLookup lk = nvn_texture_lookup(w->textures[i]);
+        if ((lk.state == TEX_ST_LIVE_ORIG || lk.state == TEX_ST_LIVE_COPY) && lk.tex) lk.tex->is_window_tex = true;
+    }
     SET_HOST(A(0), w);
     LOG("[nvn] window with %d textures\n", w->num);
     RET(1);
@@ -2146,6 +2152,7 @@ NVN(nvnQueuePresentTexture) {
         return;
     }
     NvnTexture *t = lk.tex;
+    t->is_window_tex = true;
     memcpy(t->window_crop, w->crop, sizeof t->window_crop);
     extern void engage_present_pace(void);
     extern void engage_timing_apply(Cpu *);

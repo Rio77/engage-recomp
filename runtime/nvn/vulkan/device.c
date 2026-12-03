@@ -756,6 +756,7 @@ extern void vk_present_blit(VkCommandBuffer cb, TexBackend *b, VkImageView src, 
                             float pv[8], bool downsampled);
 void renderer_submit(void);
 void renderer_set_scale(float sx, float sy);
+void renderer_set_ui_scale(float sx, float sy);
 uint64_t renderer_present_count(void);
 void renderer_save_texture_tex(TexBackend *b, const char *path);
 
@@ -836,6 +837,7 @@ static void present_worker_impl(NvnTexture *t, const int wc[4], uint32_t tex_w, 
         }
         widescreen_set_factor((float)shape);
         renderer_set_scale((float)sx, (float)sy);
+        renderer_set_ui_scale((float)os.ui_sx, (float)os.ui_sy);
         VkCommandBuffer cb = vk_cmd();
         float pv[8] = {renderer_origin_lower_left() ? 1.0f : 0.0f, 0, 0, 0, crop[0], crop[1], crop[2], crop[3]};
         memcpy(g_shot_crop, crop, sizeof crop);
@@ -971,6 +973,10 @@ void backend_present(NvnTexture *t) {  // guest thread (or main thread during re
             if (getenv("LARECOMP_EXIT_AFTER_SHOT") && !shot_from) { vk_frametime_flush(); fflush(stderr); _exit(0); }
         }
         vk_backend_unlock();
+        {
+            int rk = menu_take_pending_reboot();
+            if (rk) rt_request_reboot(rk);
+        }
     }
 
     atomic_store_explicit(&total_frames, next_frame, memory_order_release);
@@ -1085,26 +1091,51 @@ SDL_Window *ui_window(void) { return window; }
 
 void backend_init(void) {
     while (!atomic_load(&ui_ready)) SDL_Delay(1);
+    if (g_vk.sc_extent.width && g_vk.sc_extent.height) {
+        extern bool widescreen_allowed(void);
+        OutScale init_os;
+        output_scale(g_vk.sc_extent.width, g_vk.sc_extent.height, widescreen_allowed(), 0, -1, &init_os);
+        renderer_set_scale((float)init_os.sx, (float)init_os.sy);
+        renderer_set_ui_scale((float)init_os.ui_sx, (float)init_os.ui_sy);
+    }
     LOG("[vk] %s, swapchain %ux%u\n", g_vk.props.deviceName, g_vk.sc_extent.width, g_vk.sc_extent.height);
 }
 
 // ---- in-place reboot (runtime/main.c teardown; main thread, guest threads stopped)
 void backend_reset(void) {
+    uint64_t t0 = SDL_GetTicksNS();
     extern void vk_async_drain(void);
     vk_async_drain();
+    uint64_t t1 = SDL_GetTicksNS();
     if (!g_vk.dev) return;
+    vk_backend_lock();
     vkDeviceWaitIdle(g_vk.dev);
+    uint64_t t2 = SDL_GetTicksNS();
+    cur_frame.ok = false;
     extern void vk_textures_reset(void);
     extern void vk_exec_reset(void);
-    vk_textures_reset();
+    // Reset recording command buffers, alias pools, and snapshot views BEFORE destroying textures and
+    // collecting all deferred Vulkan images/views, so no zombie Boot-1 draw can ever be submitted.
     vk_exec_reset();
+    uint64_t t3 = SDL_GetTicksNS();
+    vk_textures_reset();
+    uint64_t t4 = SDL_GetTicksNS();
     g_last_presented = NULL;
+    vk_backend_unlock();
+    LOG("[reboot] backend_reset: %llums (drain %llums, idle %llums, exec %llums, tex %llums)\n",
+        (unsigned long long)((t4 - t0) / 1000000), (unsigned long long)((t1 - t0) / 1000000),
+        (unsigned long long)((t2 - t1) / 1000000), (unsigned long long)((t3 - t2) / 1000000),
+        (unsigned long long)((t4 - t3) / 1000000));
 }
 void backend_guest_memory_reset(void) { vk_guest_heap_prepare(); }
 void backend_guest_memory_release(void) { vk_guest_heap_release(); }
 void backend_clear_window(void) {
+    extern void vk_async_drain(void);
+    vk_async_drain();
+    vk_backend_lock();
     static const float black[4] = {0, 0, 0, 1};
     if (g_vk.dev && vk_frame_begin(black)) vk_frame_end(NULL);
+    vk_backend_unlock();
 }
 
 int ui_run(void) {

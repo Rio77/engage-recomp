@@ -198,6 +198,64 @@ class ComputedBranchTests(unittest.TestCase):
             self.module.emit_function(self.entry, self.module.hi, {self.entry},
                                       {br: [self.module.hi]}, {})
 
+    def test_parse_hle_file_supports_symbols_and_offsets(self):
+        import os, tempfile
+        from gen import parse_hle_file
+        with tempfile.NamedTemporaryFile('w', delete=False) as tf:
+            tf.write('# comment\nA64HookFunction\n0x248040 exl_hook_func # inline\n0x248080=sky_memcpy\n')
+            path = tf.name
+        try:
+            syms = [('A64HookFunction', 0, 1, 0x181da0, 0x24), ('undef', 0, 0, 0, 0)]
+            base = 0x7018000000
+            hle = parse_hle_file(path, syms, base)
+            self.assertEqual(hle, {
+                base + 0x181da0: 'A64HookFunction',
+                base + 0x248040: 'exl_hook_func',
+                base + 0x248080: 'sky_memcpy',
+            })
+        finally:
+            os.unlink(path)
+
+    def test_hook_point_emits_skyline_enter_at_function_entry(self):
+        import gen
+        self.load_words(0xD65F03C0)  # ret
+        gen.HOOK_POINTS.add(self.entry - self.module.base)
+        try:
+            body = '\n'.join(self.module.emit_function(self.entry, self.module.hi, {self.entry}, {}, {}))
+            self.assertIn(f'skyline_enter(0x{self.entry:x}ull)', body)
+            self.assertIn('__attribute__((musttail)) return rt_dispatch(c);', body)
+            self.assertLess(body.index('skyline_enter'), body.index('FN_ENTER'))
+        finally:
+            gen.HOOK_POINTS.discard(self.entry - self.module.base)
+
+    def test_inline_hook_emits_skyline_inline_enter_before_instruction(self):
+        import gen
+        self.load_words(0xD503201F, 0xD65F03C0)  # nop; ret
+        site = self.entry + 4
+        gen.INLINE_HOOKS.add(site - self.module.base)
+        try:
+            body = '\n'.join(self.module.emit_function(self.entry, self.module.hi, {self.entry}, {}, {}))
+            self.assertIn(f'skyline_inline_enter(c, 0x{site:x}ull);', body)
+            self.assertLess(body.index('skyline_inline_enter'), body.index('return;'))
+        finally:
+            gen.INLINE_HOOKS.discard(site - self.module.base)
+
+    def test_hook_points_file_roundtrip_separates_direct_and_indirect(self):
+        import os, tempfile
+        from gen import format_hook_points_file, read_hook_points_file
+        text = format_hook_points_file({0x40bc00, 0x1000}, {0x2000, 0x40bc00})
+        self.assertIn('1000\n', text)
+        self.assertIn('40bc00\n', text)
+        self.assertIn('indirect 2000\n', text)
+        self.assertNotIn('indirect 40bc00\n', text)
+        with tempfile.NamedTemporaryFile('w', delete=False) as tf:
+            tf.write(text)
+            path = tf.name
+        try:
+            self.assertEqual(read_hook_points_file(path), {0x1000, 0x40bc00})
+        finally:
+            os.unlink(path)
+
 
 if __name__ == '__main__':
     unittest.main()

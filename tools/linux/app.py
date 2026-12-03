@@ -14,19 +14,39 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
-from engage_build import GAMELIB_ID, build, missing_code_patches, reusable_gamelib, save_incremental_cache
+import zipfile
+from engage_build import (GAMELIB_ID, build, build_modlib, compiled_hooks, has_cobalt_mod,
+                          missing_code_patches, reusable_gamelib, save_incremental_cache)
 from install_core import Installation, atomic_json, digest, sync_dir
 from processes import stop_session
 
-VERSION = '0.3.7'
+VERSION = '0.3.8'
 BUNDLE = Path(__file__).resolve().parents[2] / 'bin'
 ES = os.environ.get('LANG', '').startswith('es')
 SHADER_CACHE_RESERVE = 512 * 1024**2
 MAX_SHADER_CRASH_RETRIES = 3
+COBALT_RELEASE_API = 'https://api.github.com/repos/Raytwo/Cobalt/releases/latest'
+COBALT_ALLOWED_HOSTS = frozenset({
+    'api.github.com',
+    'github.com',
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
+})
+# Only the files Engage Recomp actually uses from Raytwo/Cobalt's release.zip
+# (atmosphere/.../main.npdm is Switch Atmosphere metadata unused by the native port).
+COBALT_REQUIRED_FILES = (
+    'atmosphere/contents/0100A6301214E000/exefs/subsdk9',
+    'engage/cobalt/cache.lut',
+)
+COBALT_MAX_ZIP_BYTES = 64 * 1024 * 1024
 
 
 def tr(es, en): return es if ES else en
@@ -51,6 +71,190 @@ def choose_dlc(default):
     if result.returncode == 1: return None
     if result.returncode != 0: raise KeyboardInterrupt
     return choose(tr('Carpeta de DLC: ID/romfs', 'DLC folder: ID/romfs'), default)
+
+
+def _find_existing_cobalt_dir(mods_dir: Path) -> Path | None:
+    """Return an existing Cobalt folder under mods_dir (active or dot-disabled), or None."""
+    if not mods_dir.is_dir():
+        return None
+    subsdk_rel = Path(COBALT_REQUIRED_FILES[0])
+    for entry in sorted(mods_dir.iterdir(), key=lambda p: p.name.lower()):
+        if entry.name in ('.', '..') or entry.name.startswith('.Cobalt.installing'):
+            continue
+        if entry.is_dir() and (entry / subsdk_rel).is_file():
+            return entry
+    return None
+
+
+def choose_cobalt(mods_dir: Path) -> bool:
+    existing = _find_existing_cobalt_dir(mods_dir)
+    if existing is not None:
+        result = dialog(
+            '--yesnocancel',
+            tr(
+                f'Se detectó Cobalt en mods/{existing.name}. ¿Querés descargar e instalar la última versión oficial '
+                'desde GitHub (Raytwo/Cobalt)? Solo se copiarán los archivos necesarios (subsdk9 y cache.lut).',
+                f'An existing Cobalt installation was found in mods/{existing.name}. Download and install the latest '
+                'official release from GitHub (Raytwo/Cobalt)? Only the required files (subsdk9 and cache.lut) will be installed.',
+            ),
+            '--yes-label', tr('Actualizar Cobalt', 'Update Cobalt'),
+            '--no-label', tr('Conservar actual', 'Keep current'),
+        )
+    else:
+        result = dialog(
+            '--yesnocancel',
+            tr(
+                '¿Descargar e instalar Cobalt Mod Loader desde su repositorio oficial (Raytwo/Cobalt)? '
+                'Permite usar mods de Cobalt en Engage Recomp. Solo se instalarán los archivos necesarios (subsdk9 y cache.lut).',
+                'Download and install Cobalt Mod Loader from its official repository (Raytwo/Cobalt)? '
+                'Enables Cobalt mods in Engage Recomp. Only the required files (subsdk9 and cache.lut) will be installed.',
+            ),
+            '--yes-label', tr('Instalar Cobalt', 'Install Cobalt'),
+            '--no-label', tr('Sin Cobalt', 'Skip Cobalt'),
+        )
+    if result.returncode == 1:
+        return False
+    if result.returncode != 0:
+        raise KeyboardInterrupt
+    return True
+
+
+def _validate_https_host(url: str) -> None:
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or '').lower()
+    if parsed.scheme != 'https' or host not in COBALT_ALLOWED_HOSTS:
+        raise ValueError(f'Refusing untrusted Cobalt download URL: {url}')
+
+
+def fetch_cobalt_release_url(api_url: str = COBALT_RELEASE_API, timeout: float = 30.0) -> tuple[str, str]:
+    """Query Raytwo/Cobalt latest GitHub release and return (tag_name, zip_download_url)."""
+    _validate_https_host(api_url)
+    req = urllib.request.Request(
+        api_url,
+        headers={
+            'Accept': 'application/vnd.github+json',
+            'User-Agent': f'Engage-Recomp/{VERSION}',
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read(1024 * 1024).decode('utf-8'))
+    tag = str(data.get('tag_name') or 'latest')
+    assets = data.get('assets') or []
+    chosen = None
+    for asset in assets:
+        name = str(asset.get('name') or '')
+        url = str(asset.get('browser_download_url') or '')
+        if name.lower() == 'release.zip' and url:
+            chosen = url
+            break
+    if not chosen:
+        for asset in assets:
+            name = str(asset.get('name') or '')
+            url = str(asset.get('browser_download_url') or '')
+            if name.lower().endswith('.zip') and url:
+                chosen = url
+                break
+    if not chosen:
+        raise RuntimeError('No release .zip asset found in Raytwo/Cobalt latest release')
+    _validate_https_host(chosen)
+    return tag, chosen
+
+
+def install_cobalt_from_zip(zip_path: Path, mods_dir: Path) -> Path:
+    """Extract only the Cobalt files used by Engage Recomp (subsdk9 and cache.lut) into mods/Cobalt."""
+    payloads: dict[str, bytes] = {}
+    with zipfile.ZipFile(zip_path, 'r') as zf:
+        by_norm: dict[str, zipfile.ZipInfo] = {}
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            norm = info.filename.replace('\\', '/').lstrip('/')
+            if norm.startswith('__MACOSX/') or '..' in Path(norm).parts:
+                continue
+            by_norm[norm.lower()] = info
+        for rel in COBALT_REQUIRED_FILES:
+            info = by_norm.get(rel.lower())
+            if info is None:
+                raise ValueError(f'Cobalt release archive is missing required file: {rel}')
+            if info.file_size <= 0 or info.file_size > COBALT_MAX_ZIP_BYTES:
+                raise ValueError(f'Unexpected size for {rel} in Cobalt archive: {info.file_size}')
+            with zf.open(info, 'r') as stream:
+                raw = stream.read(COBALT_MAX_ZIP_BYTES + 1)
+            if len(raw) > COBALT_MAX_ZIP_BYTES or not raw:
+                raise ValueError(f'Invalid payload size for {rel} in Cobalt archive')
+            payloads[rel] = raw
+
+    subsdk = payloads[COBALT_REQUIRED_FILES[0]]
+    if len(subsdk) < 0x60 or subsdk[:4] != b'NSO0':
+        raise ValueError('Cobalt subsdk9 in release archive is not a valid NSO0 binary')
+
+    mods_dir.mkdir(parents=True, exist_ok=True)
+    target = mods_dir / 'Cobalt'
+    stage = mods_dir / f'.Cobalt.installing.{os.getpid()}.{uuid.uuid4().hex[:8]}'
+    backup = mods_dir / f'.Cobalt.backup.{os.getpid()}.{uuid.uuid4().hex[:8]}'
+    prev = _find_existing_cobalt_dir(mods_dir)
+    moved_prev: tuple[Path, Path] | None = None
+    try:
+        stage.mkdir(parents=True, exist_ok=False)
+        for rel, data in payloads.items():
+            dst = stage / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            with dst.open('wb') as out:
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+            dst.chmod(0o644)
+        if prev is not None and prev.exists():
+            os.replace(prev, backup)
+            moved_prev = (prev, backup)
+        if target.exists() or target.is_symlink():
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+            else:
+                shutil.rmtree(target)
+        os.replace(stage, target)
+        sync_dir(mods_dir)
+    except Exception:
+        shutil.rmtree(stage, ignore_errors=True)
+        if moved_prev is not None and moved_prev[1].exists() and not moved_prev[0].exists():
+            try:
+                os.replace(moved_prev[1], moved_prev[0])
+            except OSError:
+                pass
+        raise
+    else:
+        if moved_prev is not None and moved_prev[1].exists():
+            if moved_prev[1].is_symlink() or moved_prev[1].is_file():
+                moved_prev[1].unlink(missing_ok=True)
+            else:
+                shutil.rmtree(moved_prev[1], ignore_errors=True)
+    return target
+
+
+def download_and_install_cobalt(mods_dir: Path, *, api_url: str = COBALT_RELEASE_API, timeout: float = 60.0) -> tuple[str, Path]:
+    """Download Raytwo/Cobalt latest release zip and install only the files required by Engage Recomp."""
+    tag, url = fetch_cobalt_release_url(api_url=api_url, timeout=min(timeout, 30.0))
+    req = urllib.request.Request(url, headers={'User-Agent': f'Engage-Recomp/{VERSION}'})
+    fd, tmp_name = tempfile.mkstemp(prefix='engage-cobalt-', suffix='.zip')
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as out, urllib.request.urlopen(req, timeout=timeout) as resp:
+            final_url = resp.geturl()
+            if final_url:
+                _validate_https_host(final_url)
+            total = 0
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > COBALT_MAX_ZIP_BYTES:
+                    raise ValueError('Cobalt release archive exceeds maximum allowed size')
+                out.write(chunk)
+        installed = install_cobalt_from_zip(tmp_path, mods_dir)
+        return tag, installed
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def validate_dlc(source):
@@ -501,6 +705,9 @@ def install(args):
     dlc = args.dlc
     if not dlc and not args.no_dlc and not args.noninteractive: dlc = choose_dlc(exefs.parent)
     imports = validate_dlc(dlc) if dlc else []
+    want_cobalt = bool(getattr(args, 'cobalt', False))
+    if not want_cobalt and not getattr(args, 'no_cobalt', False) and not args.noninteractive:
+        want_cobalt = choose_cobalt(root / 'mods')
     if not isinstance(base_bytes, int):
         base_bytes = _scan_no_symlinks_bytes(exefs) + _scan_no_symlinks_bytes(romfs)
     dlc_folders = [folder for _, folder in imports]
@@ -518,6 +725,33 @@ def install(args):
     installation = Installation(root)
     with installation.lock():
         installation.recover()
+        cobalt_installed_tag = None
+        if want_cobalt:
+            cprog = _KDialogProgress(tr('Descargando e instalando Cobalt (Raytwo/Cobalt)…',
+                                        'Downloading and installing Cobalt (Raytwo/Cobalt)…')) if not args.noninteractive else None
+            try:
+                cobalt_installed_tag, _ = download_and_install_cobalt(installation.root / 'mods')
+                (installation.root / 'cache/cobalt-needs.txt').unlink(missing_ok=True)
+            except (OSError, ValueError, RuntimeError, urllib.error.URLError, zipfile.BadZipFile) as err:
+                if cprog:
+                    cprog.close()
+                    cprog = None
+                if args.noninteractive:
+                    raise RuntimeError(f'Cobalt download/install failed: {err}') from err
+                cont = dialog(
+                    '--warningyesno',
+                    tr(
+                        f'No se pudo descargar/instalar Cobalt ({err}). ¿Querés continuar la instalación sin Cobalt?',
+                        f'Could not download/install Cobalt ({err}). Continue installing without Cobalt?',
+                    ),
+                    '--yes-label', tr('Continuar sin Cobalt', 'Continue without Cobalt'),
+                    '--no-label', tr('Cancelar', 'Cancel'),
+                )
+                if cont.returncode != 0:
+                    raise KeyboardInterrupt
+            finally:
+                if cprog:
+                    cprog.close()
         token, workspace = installation.workspace()
         staged = workspace / 'data/extracted'
         staged.mkdir()
@@ -573,17 +807,25 @@ def install(args):
             save_incremental_cache(compile_dir, installation.root / 'cache/gamelib-build')
         launchers(installation.root, stored)
         installation.cleanup_workspace(token)
+        extracted = installation.root / 'extracted'
+        cobalt_needs = installation.root / 'cache/cobalt-needs.txt'
+        need_rebuild = False
         if reused:
-            extracted = installation.root / 'extracted'
             try:
                 missing = missing_code_patches(extracted / 'engagegame.so', extracted / 'exefs/main',
-                                               cheats_file, mods_dir)
+                                               cheats_file, mods_dir, cobalt_needs=cobalt_needs)
             except (OSError, ValueError) as error:
                 missing = ['(' + str(error) + ')']
             if missing:
                 with log.open('a') as stream:
                     stream.write('Code patches not compiled in yet: ' + ', '.join(missing) + '\n')
-                rebuild_gamelib(installation, interactive=not args.noninteractive)
+                need_rebuild = True
+        if not need_rebuild and has_cobalt_mod(mods_dir) and (cobalt_installed_tag is not None or not cobalt_needs.is_file()):
+            with log.open('a') as stream:
+                stream.write(f'Probing and compiling Cobalt hooks ({cobalt_installed_tag or "existing"})\n')
+            need_rebuild = True
+        if need_rebuild:
+            rebuild_gamelib(installation, interactive=not args.noninteractive, launch_after=True)
         shader_status = 'skipped'
         if not args.no_shaders:
             shader_status = prepare_shaders_step(
@@ -612,32 +854,121 @@ def _atomic_copy(src: Path, dst: Path):
     os.replace(tmp, dst)
 
 
+def _copy_gamelib_outputs(output: Path, extracted: Path):
+    target = extracted / 'engagegame.so'
+    if output.resolve() == target.resolve():
+        return
+    _atomic_copy(output, target)
+    for suf in ('.so.id', '.so.cheats', '.so.hooks', '.so.inline_hooks'):
+        src = output.with_suffix(suf)
+        dst = extracted / ('engagegame' + suf)
+        if src.is_file():
+            _atomic_copy(src, dst)
+        elif suf != '.so.id':
+            dst.unlink(missing_ok=True)
+    sync_dir(extracted)
+
+
+def _copy_modlib_outputs(output: Path | None, extracted: Path):
+    if output is None:
+        for suf in ('.so', '.so.id', '.so.manifest'):
+            (extracted / ('engagemods' + suf)).unlink(missing_ok=True)
+        sync_dir(extracted)
+        return
+    target = extracted / 'engagemods.so'
+    if output.resolve() == target.resolve():
+        return
+    _atomic_copy(output, target)
+    for suf in ('.so.id', '.so.manifest'):
+        src = output.with_suffix(suf)
+        dst = extracted / ('engagemods' + suf)
+        if src.is_file():
+            _atomic_copy(src, dst)
+        else:
+            dst.unlink(missing_ok=True)
+    sync_dir(extracted)
+
+
+def _probe_cobalt_needs(installation: Installation, bundle: Path | None = None, timeout: float = 25.0) -> bool:
+    """Run headless ENGAGE_COBALT_PROBE=1 to discover Cobalt + .nro plugin hooks/patches into cache/cobalt-needs.txt."""
+    engage_bin = (bundle or BUNDLE) / 'engage-recomp'
+    extracted = installation.root / 'extracted'
+    if not engage_bin.is_file() or not (extracted / 'engagegame.so').is_file() or not (extracted / 'engagemods.so').is_file():
+        return False
+    env = _mesa_cache_env(installation.root)
+    env.update(
+        ENGAGE_COBALT='1',
+        ENGAGE_COBALT_PROBE='1',
+        LARECOMP_NO_AUDIO='1',
+        LARECOMP_DATA_ROOT=str(installation.root),
+        LARECOMP_GAME_LIB=str(extracted / 'engagegame.so'),
+        LARECOMP_MODS_LIB=str(extracted / 'engagemods.so'),
+        SDL_VIDEODRIVER='dummy',
+    )
+    print('Probing Cobalt & plugins for required hooks and patches...', flush=True)
+    proc = subprocess.Popen(
+        [str(engage_bin), str(extracted), '--play'],
+        cwd=installation.root, env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+    )
+    try:
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            stop_session(proc)
+            print('[cobalt-probe] timed out; continuing with any recorded needs', flush=True)
+            return (installation.root / 'cache/cobalt-needs.txt').is_file()
+        if proc.returncode != 0:
+            tail = '\n'.join(out.splitlines()[-15:]) if out else ''
+            print(f'[cobalt-probe] exited with {proc.returncode}; continuing\n{tail}', flush=True)
+        return (installation.root / 'cache/cobalt-needs.txt').is_file()
+    finally:
+        if proc.poll() is None:
+            stop_session(proc)
+
+
 def _run_rebuild_worker(installation: Installation):
     extracted = installation.root / 'extracted'
     if not (extracted / 'exefs/main').is_file():
         raise ValueError(tr('Faltan archivos extraídos en ', 'Missing extracted game files in ') + str(extracted))
     cache_build = installation.root / 'cache/gamelib-build'
     cheats_file = installation.root / 'cheats.txt'
+    mods_dir = installation.root / 'mods'
+    cobalt_needs = installation.root / 'cache/cobalt-needs.txt'
+
+    # 1) Compile engagemods.so if Cobalt or active .nro plugins are present (remove stale one if disabled).
+    modlib_out = build_modlib(BUNDLE, cache_build, mods_dir) if mods_dir.is_dir() else None
+    _copy_modlib_outputs(modlib_out, extracted)
+
+    # 2) If Cobalt is active, probe its runtime hooks/inline hooks/patches so one rebuild covers everything.
+    if modlib_out is not None and has_cobalt_mod(mods_dir):
+        if 0x40bc00 not in compiled_hooks(extracted / 'engagegame.so'):
+            # Bootstrap il2cpp_init hook (single chunk) so Cobalt runs during headless probe.
+            boot_out = build(
+                BUNDLE,
+                cache_build,
+                extracted / 'exefs',
+                cheats_path=cheats_file if cheats_file.is_file() else None,
+                mods_path=mods_dir,
+                cobalt_needs=cobalt_needs if cobalt_needs.is_file() else None,
+                incremental=True,
+                existing_so=extracted / 'engagegame.so',
+            )
+            _copy_gamelib_outputs(boot_out, extracted)
+        _probe_cobalt_needs(installation, BUNDLE)
+
+    # 3) Incremental rebuild of engagegame.so with cheats, code mods, and probed Cobalt/plugin hooks & patches.
     output = build(
         BUNDLE,
         cache_build,
         extracted / 'exefs',
         cheats_path=cheats_file if cheats_file.is_file() else None,
-        mods_path=installation.root / 'mods',
+        mods_path=mods_dir,
+        cobalt_needs=cobalt_needs if cobalt_needs.is_file() else None,
         incremental=True,
         existing_so=extracted / 'engagegame.so',
     )
-    if output.resolve() != (extracted / 'engagegame.so').resolve():
-        _atomic_copy(output, extracted / 'engagegame.so')
-        id_file = output.with_suffix('.so.id')
-        if id_file.is_file():
-            _atomic_copy(id_file, extracted / 'engagegame.so.id')
-        cheats_out = output.with_suffix('.so.cheats')
-        if cheats_out.is_file():
-            _atomic_copy(cheats_out, extracted / 'engagegame.so.cheats')
-        else:
-            (extracted / 'engagegame.so.cheats').unlink(missing_ok=True)
-        sync_dir(extracted)
+    _copy_gamelib_outputs(output, extracted)
     save_incremental_cache(cache_build, cache_build)
 
 
@@ -652,8 +983,8 @@ def rebuild_gamelib(installation: Installation, interactive: bool = True, *, lau
         if interactive:
             message = (tr('Actualizando el código del juego para esta versión. ',
                           'Updating the game code for this version. ') if launch_after else
-                       tr('Recompilando el código del juego con cheats.txt. ',
-                          'Rebuilding game code with cheats.txt. '))
+                       tr('Recompilando el código del juego con mods y cheats. ',
+                          'Rebuilding game code with mods and cheats. '))
             message += tr('Registro en ', 'Log at ') + str(log)
             progress = dialog('--progressbar', textwrap.fill(message, 72), '0').stdout.strip()
             if progress and qdbus:
@@ -680,19 +1011,20 @@ def rebuild_gamelib(installation: Installation, interactive: bool = True, *, lau
                 subprocess.run([qdbus, *shlex.split(progress), 'close'], capture_output=True)
     if interactive and not launch_after:
         dialog('--msgbox', tr(
-            'Compilación finalizada. Se aplicaron los cheats de cheats.txt. Ya podés volver a abrir Engage Recomp.',
-            'Compilation finished. Cheats from cheats.txt were applied. You can launch Engage Recomp again now.'
+            'Compilación finalizada. Se aplicaron los mods y cheats. Ya podés volver a abrir Engage Recomp.',
+            'Compilation finished. Mods and cheats were applied. You can launch Engage Recomp again now.'
         ))
 
 
 def main():
     parser = argparse.ArgumentParser()
-    for flag in ('install', 'play', 'settings', 'prepare-shaders', 'no-shaders', 'force', 'noninteractive', 'no-dlc', 'rebuild', 'rebuild-worker'):
+    for flag in ('install', 'play', 'settings', 'prepare-shaders', 'no-shaders', 'force', 'noninteractive', 'no-dlc', 'cobalt', 'no-cobalt', 'rebuild', 'rebuild-worker'):
         parser.add_argument('--' + flag, action='store_true')
     for flag in ('root', 'exefs', 'romfs', 'dlc', 'worker', 'appimage', 'reuse-gamelib', 'cheats', 'mods'):
         parser.add_argument('--' + flag, type=Path)
     args = parser.parse_args()
     if args.dlc and args.no_dlc: parser.error('--dlc and --no-dlc are mutually exclusive')
+    if args.cobalt and args.no_cobalt: parser.error('--cobalt and --no-cobalt are mutually exclusive')
     if args.worker:
         staged = args.worker / 'data/extracted'
         print('Copying ExeFS', flush=True)
@@ -703,21 +1035,37 @@ def main():
             print('Copying DLC', flush=True)
             copy_dlc(validate_dlc(args.dlc), staged / 'dlc')
         reuse = getattr(args, 'reuse_gamelib', None)
+        mods_arg = getattr(args, 'mods', None)
         if reuse and reusable_gamelib(reuse):
             print('Reusing verified game library', flush=True)
             shutil.copy2(reuse, staged / 'engagegame.so')
             (staged / 'engagegame.so.id').write_text(GAMELIB_ID + '\n')
-            if reuse.with_suffix('.so.cheats').is_file():  # (the cheat / code mod patches it has compiled in)
-                shutil.copy2(reuse.with_suffix('.so.cheats'), staged / 'engagegame.so.cheats')
+            for suf in ('.so.cheats', '.so.hooks', '.so.inline_hooks'):
+                if reuse.with_suffix(suf).is_file():
+                    shutil.copy2(reuse.with_suffix(suf), staged / ('engagegame' + suf))
+            existing_mods = reuse.parent / 'engagemods.so'
+            if reusable_gamelib(existing_mods):
+                shutil.copy2(existing_mods, staged / 'engagemods.so')
+                for suf in ('.so.id', '.so.manifest'):
+                    if existing_mods.with_suffix(suf).is_file():
+                        shutil.copy2(existing_mods.with_suffix(suf), staged / ('engagemods' + suf))
         else:
             print('Generating and compiling game library', flush=True)
             cheats_path = getattr(args, 'cheats', None)
             output = build(BUNDLE, args.worker / 'compile', staged / 'exefs', cheats_path=cheats_path,
-                           mods_path=getattr(args, 'mods', None))
+                           mods_path=mods_arg)
             shutil.copy2(output, staged / output.name)
             shutil.copy2(output.with_suffix('.so.id'), staged / 'engagegame.so.id')
-            if output.with_suffix('.so.cheats').is_file():
-                shutil.copy2(output.with_suffix('.so.cheats'), staged / 'engagegame.so.cheats')
+            for suf in ('.so.cheats', '.so.hooks', '.so.inline_hooks'):
+                if output.with_suffix(suf).is_file():
+                    shutil.copy2(output.with_suffix(suf), staged / ('engagegame' + suf))
+            if mods_arg and mods_arg.is_dir():
+                modlib_out = build_modlib(BUNDLE, args.worker / 'compile', mods_arg)
+                if modlib_out is not None:
+                    shutil.copy2(modlib_out, staged / 'engagemods.so')
+                    for suf in ('.so.id', '.so.manifest'):
+                        if modlib_out.with_suffix(suf).is_file():
+                            shutil.copy2(modlib_out.with_suffix(suf), staged / ('engagemods' + suf))
         return
     if args.rebuild_worker:
         _run_rebuild_worker(Installation(args.root or Path.home() / 'Games/Engage-Recomp'))
@@ -752,6 +1100,8 @@ def main():
         env.update(LARECOMP_DATA_ROOT=str(installation.root),
             LARECOMP_GAME_LIB=str(extracted / 'engagegame.so'),
             LARECOMP_PACE='0', SDL_APP_ID='engage-recomp')
+        if (extracted / 'engagemods.so').is_file():
+            env.setdefault('LARECOMP_MODS_LIB', str(extracted / 'engagemods.so'))
         complete_frames = env.get('ENGAGE_COMPLETE_FRAMES') not in (None, '', '0')
         if complete_frames:
             (installation.root / 'cache/preparation.txt').unlink(missing_ok=True)

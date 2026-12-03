@@ -178,8 +178,19 @@ static VkFormat storage_view_format(VkFormat f) {
 // ================================================================== output resolution / per-frame clears
 // Same rules as metal.m (see the comments there).
 static float g_rs_x = 1, g_rs_y = 1;
+static float g_ui_rs_x = 1, g_ui_rs_y = 1;
 void renderer_get_scale(float *sx, float *sy) { *sx = g_rs_x; *sy = g_rs_y; }
 void renderer_set_scale(float sx, float sy) { g_rs_x = sx; g_rs_y = sy; }
+void renderer_get_ui_scale(float *sx, float *sy) { *sx = g_ui_rs_x; *sy = g_ui_rs_y; }
+void renderer_set_ui_scale(float sx, float sy) { g_ui_rs_x = sx; g_ui_rs_y = sy; }
+// Note: do NOT use b->presented here because copy_texture propagates presented to 3D sources for LAS widescreen.
+bool renderer_texture_uses_ui_scale(const NvnTexture *t) {
+    return t && (t->is_window_tex || (t->flags & 1u) != 0 || t->is_ui_depth);
+}
+void renderer_target_scale(const NvnTexture *t, float *sx, float *sy) {
+    if (renderer_texture_uses_ui_scale(t)) { *sx = g_ui_rs_x; *sy = g_ui_rs_y; }
+    else { *sx = g_rs_x; *sy = g_rs_y; }
+}
 uint64_t renderer_present_count(void);
 
 static bool tex_scalable(const NvnTexture *t) {
@@ -280,10 +291,24 @@ void vk_collect_dead(void) {
     ndead = k;
 }
 
+// Reboot (GPU is idle after vkDeviceWaitIdle): destroy every deferred image/view unconditionally so
+// resources deferred with vk_pending_seq() = submit_seq + 1 don't leak across in-place reboots.
+void vk_collect_dead_all(void) {
+    for (int i = 0; i < ndead; i++) {
+        if (dead[i].view) vkDestroyImageView(g_vk.dev, dead[i].view, NULL);
+        else vmaDestroyImage(g_vk.vma, dead[i].img, dead[i].mem);
+    }
+    ndead = 0;
+    extern uint32_t vk_view_gen;
+    vk_view_gen++;
+}
+
 static void create_image(NvnTexture *t, TexBackend *b) {
     VkFmt mf = fmt_of(t->format);
-    b->req_sx = b->sx = b->scalable ? g_rs_x : 1;
-    b->req_sy = b->sy = b->scalable ? g_rs_y : 1;
+    float want_sx = 1, want_sy = 1;
+    if (b->scalable) renderer_target_scale(t, &want_sx, &want_sy);
+    b->req_sx = b->sx = want_sx;
+    b->req_sy = b->sy = want_sy;
     uint32_t tw = t->width ? t->width : 1, th = t->height ? t->height : 1;
     if (b->scalable) {
         uint32_t gw = tw, gh = th;
@@ -301,8 +326,8 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         }
     }
     if (getenv("LARECOMP_LOG_TARGET_SIZE") && t->width >= 1280 && t->height >= 720)
-        LOG("[target-size] guest %ux%u -> allocated %ux%u fmt %#x flags %#x scalable %d\n",
-            t->width, t->height, tw, th, t->format, t->flags, b->scalable);
+        LOG("[target-size] guest %ux%u -> allocated %ux%u fmt %#x flags %#x scalable %d ui %d\n",
+            t->width, t->height, tw, th, t->format, t->flags, b->scalable, renderer_texture_uses_ui_scale(t));
     VkImageType type = VK_IMAGE_TYPE_2D;
     uint32_t layers = 1, depth = 1;
     switch (t->target) {
@@ -405,6 +430,8 @@ static void create_image(NvnTexture *t, TexBackend *b) {
                  : type == VK_IMAGE_TYPE_3D ? VK_IMAGE_VIEW_TYPE_3D
                  : t->target == 8 ? VK_IMAGE_VIEW_TYPE_CUBE : t->target == 9 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
                  : layers > 1 || t->target == 4 || t->target == 6 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    b->frame_cleared = 0;
+    b->touched_frame = 0;
     vk_image_init_layout(vk_upload_cmd(), b->image, b->aspect);
     if (depthfmt) {
         // New depth / stencil images start zeroed (as fresh memory reads on Apple GPUs). The game builds its depth
@@ -420,6 +447,24 @@ static void create_image(NvnTexture *t, TexBackend *b) {
                                .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
         VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
         vkCmdPipelineBarrier2(cb, &di);
+    } else if (b->scalable && !b->astc_bw && samples == 1 && (ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+        // Recycled VMA VRAM on resolution/dynamic resize can hold stale pixels from previous targets; clear newly
+        // allocated scalable color render targets once on creation/resize (zero steady-state cost).
+        // A/B toggle: ENGAGE_CLEAR_SCALABLE_COLOR_ON_ALLOC=0 disables this clear.
+        static int clear_color = -1;
+        if (clear_color < 0)
+            clear_color = !getenv("ENGAGE_CLEAR_SCALABLE_COLOR_ON_ALLOC") || atoi(getenv("ENGAGE_CLEAR_SCALABLE_COLOR_ON_ALLOC")) != 0;
+        if (clear_color) {
+            VkCommandBuffer cb = vk_upload_cmd();
+            VkClearColorValue zero = {0};
+            VkImageSubresourceRange rg = {b->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+            vkCmdClearColorImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &rg);
+            VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                   .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                   .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+            VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+            vkCmdPipelineBarrier2(cb, &di);
+        }
     }
 }
 
@@ -473,27 +518,37 @@ TexBackend *vk_require_native_storage(NvnTexture *t) {
 }
 
 // Live game textures: an in-place reboot (vk_textures_reset) destroys them all.
-static NvnTexture **g_live;
+// Track both (t, b) so slot recycling (tex_slot_alloc overwriting t->backend) can never corrupt b->reg
+// or leave an orphaned entry that makes vk_textures_reset() spin forever.
+typedef struct { NvnTexture *t; TexBackend *b; } LiveTex;
+static LiveTex *g_live;
 static int g_nlive, g_cap_live;
 static void live_add(NvnTexture *t, TexBackend *b) {
-    if (g_nlive == g_cap_live) { g_cap_live = g_cap_live ? g_cap_live * 2 : 1024; g_live = realloc(g_live, g_cap_live * sizeof *g_live); }
-    g_live[g_nlive++] = t;
+    if (g_nlive == g_cap_live) { g_cap_live = g_cap_live ? g_cap_live * 2 : 1024; g_live = realloc(g_live, (size_t)g_cap_live * sizeof *g_live); }
+    g_live[g_nlive++] = (LiveTex){t, b};
     b->reg = g_nlive;
 }
 static void live_remove(TexBackend *b) {
     if (!b->reg) return;
-    NvnTexture *last = g_live[--g_nlive];
-    g_live[b->reg - 1] = last;
-    if (last->backend) ((TexBackend *)last->backend)->reg = b->reg;
+    int idx = b->reg - 1;
+    LiveTex last = g_live[--g_nlive];
+    if (idx < g_nlive) {
+        g_live[idx] = last;
+        if (last.b) last.b->reg = idx + 1;
+    }
     b->reg = 0;
 }
 
 static TexBackend *tex_backend(NvnTexture *t) {
     TexBackend *b = t->backend;
     if (b) {
-        if (b->scalable && (b->req_sx != g_rs_x || b->req_sy != g_rs_y)) {  // output resolution changed: reallocate
-            destroy_image(b);
-            create_image(t, b);
+        if (b->scalable) {
+            float want_sx, want_sy;
+            renderer_target_scale(t, &want_sx, &want_sy);
+            if (b->req_sx != want_sx || b->req_sy != want_sy) {  // output resolution or UI classification changed: reallocate
+                destroy_image(b);
+                create_image(t, b);
+            }
         }
         return b;
     }
@@ -542,13 +597,30 @@ void backend_texture_destroyed(NvnTexture *t);
 static void vk_sampler_cache_reset(void);
 void vk_textures_reset(void) {
     predecode_reset_all();
-    int n = g_nlive;
+    int n = g_nlive, orphans = 0;
     extern void vk_alias_reset(void);
     vk_alias_reset();
-    while (g_nlive > 0) backend_texture_destroyed(g_live[g_nlive - 1]);
-    vk_collect_dead();
+    while (g_nlive > 0) {
+        LiveTex lt = g_live[g_nlive - 1];
+        if (lt.t && lt.t->backend == lt.b) {
+            backend_texture_destroyed(lt.t);
+        } else if (lt.b) {
+            // Slot was recycled after a stale backend allocation: destroy directly so g_nlive always shrinks.
+            orphans++;
+            live_remove(lt.b);
+            destroy_image(lt.b);
+            pthread_mutex_lock(&pending_lock);
+            free(lt.b->pending_rgba);
+            lt.b->pending_rgba = NULL;
+            pthread_mutex_unlock(&pending_lock);
+            free(lt.b);
+        } else {
+            g_nlive--;
+        }
+    }
+    vk_collect_dead_all();
     vk_sampler_cache_reset();
-    LOG("[vk] reboot: %d textures released\n", n);
+    LOG("[vk] reboot: %d textures released%s\n", n, orphans ? " (incl. orphaned slots)" : "");
 }
 
 // ================================================================== uploads (same change detection as metal.m)
@@ -624,8 +696,9 @@ static PredecEnt predec_tab[PREDEC_TAB_CAP];
 static uint64_t predec_bytes_cached;
 static uint64_t predec_next_id = 1;
 static uint64_t predec_reset_gen = 1;
-static NvnTexture *predec_copying_tex;
-static bool predec_copying_cancel;
+static NvnTexture *predec_copying_tex[PREDEC_WORKERS];
+static bool predec_copying_cancel[PREDEC_WORKERS];
+static int predec_copying_count;
 static bool predec_enabled;
 static bool g_astc_hw_supported;
 static uint64_t prof_predec_hits, prof_predec_sync, prof_predec_drop;
@@ -665,8 +738,12 @@ static void predecode_cancel(NvnTexture *t) {
         int idx = (predec_q_head + i) % PREDEC_Q_CAP;
         if (predec_q[idx].active && predec_q[idx].t == t) predec_q[idx].active = false;
     }
-    while (predec_copying_tex == t) {
-        predec_copying_cancel = true;
+    for (;;) {
+        bool busy = false;
+        for (int i = 0; i < PREDEC_WORKERS; i++) {
+            if (predec_copying_tex[i] == t) { predec_copying_cancel[i] = true; busy = true; }
+        }
+        if (!busy) break;
         pthread_cond_wait(&predec_copy_cond, &predec_mu);
     }
     uint64_t h = ((uint64_t)(uintptr_t)t * 0x9E3779B97F4A7C15ull);
@@ -692,8 +769,9 @@ static void predecode_reset_all(void) {
     predec_reset_gen++;
     predec_q_head = 0;
     predec_q_count = 0;
-    while (predec_copying_tex != NULL) {
-        predec_copying_cancel = true;
+    while (predec_copying_count > 0) {
+        for (int i = 0; i < PREDEC_WORKERS; i++)
+            if (predec_copying_tex[i]) predec_copying_cancel[i] = true;
         pthread_cond_wait(&predec_copy_cond, &predec_mu);
     }
     for (int i = 0; i < PREDEC_TAB_CAP; i++) {
@@ -761,14 +839,20 @@ static void *predec_worker_fn(void *arg) {
                            .job_id = job_id, .format = j.format, .layers = j.layers, .levels = j.levels,
                            .bw = j.bw, .bh = j.bh, .srgb = j.srgb, .rgba_total = j.rgba_total};
 
-        // Guard memcpy of j.addr against concurrent backend_texture_destroyed(j.t).
-        predec_copying_tex = j.t;
-        predec_copying_cancel = false;
+        // Guard memcpy of j.addr against concurrent backend_texture_destroyed(j.t) and predecode_reset_all().
+        int cslot = -1;
+        for (int i = 0; i < PREDEC_WORKERS; i++)
+            if (!predec_copying_tex[i]) { cslot = i; break; }
+        if (cslot >= 0) {
+            predec_copying_tex[cslot] = j.t;
+            predec_copying_cancel[cslot] = false;
+            predec_copying_count++;
+        }
         pthread_mutex_unlock(&predec_mu);
 
         uint8_t *raw = NULL;
         bool ok_copy = false;
-        if (guest_mem_validate_range(j.addr, j.total, 1, GMEM_PERM_R) == GMEM_OK) {
+        if (cslot >= 0 && guest_mem_validate_range(j.addr, j.total, 1, GMEM_PERM_R) == GMEM_OK) {
             raw = malloc((size_t)j.total);
             if (raw) {
                 memcpy(raw, (const void *)(uintptr_t)j.addr, (size_t)j.total);
@@ -777,9 +861,12 @@ static void *predec_worker_fn(void *arg) {
         }
 
         pthread_mutex_lock(&predec_mu);
-        bool aborted = predec_copying_cancel || my_reset_gen != predec_reset_gen;
-        predec_copying_tex = NULL;
-        predec_copying_cancel = false;
+        bool aborted = (cslot < 0) || predec_copying_cancel[cslot] || my_reset_gen != predec_reset_gen;
+        if (cslot >= 0) {
+            predec_copying_tex[cslot] = NULL;
+            predec_copying_cancel[cslot] = false;
+            predec_copying_count--;
+        }
         pthread_cond_broadcast(&predec_copy_cond);
         if (!ok_copy || aborted || e->job_id != job_id || e->cancelled) {
             if (e->job_id == job_id && e->state == PREDEC_INFLIGHT) memset(e, 0, sizeof *e);

@@ -131,7 +131,7 @@ TRANSLATOR_ID := $(shell LC_ALL=C cat runtime/nvn/maxwell/translate.c runtime/nv
 $(B)/rt/nvn/vulkan/exec.o: runtime/nvn/maxwell/translate.c $(wildcard runtime/nvn/maxwell/scf*.[ch])
 $(B)/rt/nvn/vulkan/exec.o: RTFLAGS += -DTRANSLATOR_ID='"$(TRANSLATOR_ID)"'
 $(B)/rt/gamelib.o: $(GAMELIB_SRCS)
-$(B)/rt/gamelib.o: RTFLAGS += -DGAMELIB_ID='"$(GAMELIB_ID)"'
+$(B)/rt/gamelib.o $(B)/rt/modlib.o: RTFLAGS += -DGAMELIB_ID='"$(GAMELIB_ID)"'
 # the start screen's build of it (runtime/gamebuild.c) uses the same flags
 $(B)/rt/gamebuild.o: $(GAMELIB_SRCS) Makefile
 $(B)/rt/gamebuild.o: RTFLAGS += -DGAMELIB_ID='"$(GAMELIB_ID)"' -DGAMELIB_CFLAGS='"$(strip $(filter-out -Iruntime,$(GENFLAGS)))"' \
@@ -327,7 +327,7 @@ appimages:
 smoketest:
 	tools/linux/smoketest.sh
 
-.PHONY: dmg all gen gen-main gen-helper gen-objs runtime-objs deps deps-windows app dist rando-helper appimage appimages smoketest test-nvn test-nvn-sanitizers test-maxwell-depth-equal test-nfp test-settings test-libc-hle test-guest-abi test-kernel-regions test-eshop test-vk-queue test-steady-clock
+.PHONY: dmg all gen gen-main gen-helper gen-objs runtime-objs deps deps-windows app dist rando-helper appimage appimages smoketest test-nvn test-nvn-sanitizers test-maxwell-depth-equal test-nfp test-settings test-libc-hle test-skyline test-cobalt test-guest-abi test-kernel-regions test-eshop test-vk-queue test-steady-clock
 
 NVN_TEST_PHASE ?= 5
 NVN_TEST_CFLAGS := -O2 -g -fno-strict-aliasing -ffunction-sections -fdata-sections -Iruntime -Iruntime/nvn $(OSFLAGS) -DNVN_TEST_PHASE=$(NVN_TEST_PHASE)
@@ -371,6 +371,16 @@ test-modpatch:
 	@mkdir -p $(B)/nvn-tests
 	$(CC) -O2 -g -fno-strict-aliasing -Wall -Wextra -Iruntime $(OSFLAGS) tools/test_modpatch.c runtime/hle/modpatch.c -o $(B)/nvn-tests/test_modpatch
 	$(B)/nvn-tests/test_modpatch
+
+test-skyline:
+	@mkdir -p $(B)/nvn-tests
+	$(CC) -O2 -g -fno-strict-aliasing -Wall -Wextra -Iruntime $(OSFLAGS) tools/test_skyline.c runtime/hle/skyline.c -o $(B)/nvn-tests/test_skyline
+	$(B)/nvn-tests/test_skyline
+
+test-cobalt:
+	@mkdir -p $(B)/nvn-tests
+	$(CC) -O2 -g -fno-strict-aliasing -Wall -Wextra -Iruntime $(OSFLAGS) tools/test_cobalt.c runtime/hle/cobalt.c -o $(B)/nvn-tests/test_cobalt
+	$(B)/nvn-tests/test_cobalt
 
 test-libc-hle:
 	@mkdir -p $(B)/nvn-tests

@@ -18,7 +18,9 @@
 #include "osk.h"
 #include "theme.h"
 #include "../hle/cheatvm.h"
+#include "../hle/cobalt.h"
 #include "../hle/modpatch.h"
+#include "../hle/skyline.h"
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -50,6 +52,7 @@ void controls_bindings_draw(float scale);  // controls_ui.mm
 // ------------------------------------------------------------------ state shared with the main thread
 static std::atomic<bool> g_open{false};
 static std::atomic<bool> g_text_busy{false};  // a text field / the on-screen keyboard has the keys (render thread: ui_text_busy)
+static std::atomic<bool> g_want_text_input{false};  // direct keyboard text field active (excludes built-in controller OSK)
 static std::atomic<bool> g_want_fullscreen_apply{false};
 
 struct QEvent {
@@ -90,7 +93,7 @@ static void set_open(bool open) {
         menu_tabs_focus(!opened);  // selected one
         opened = true;
     }
-    else { settings_save(); osk_cancel(); g_text_busy = false; }
+    else { settings_save(); osk_cancel(); g_text_busy = false; g_want_text_input = false; }
 }
 
 static ImGuiKey key_from_scancode(SDL_Scancode sc) {
@@ -282,7 +285,14 @@ void menu_apply_window_requests(void *win) {
     SDL_Window *w = (SDL_Window *)win;
     g_pixel_density = SDL_GetWindowPixelDensity(w);
     static bool text_input;
-    bool want_text = capturing();
+    static int osk_fix = -1;
+    if (osk_fix < 0) osk_fix = !getenv("ENGAGE_MENU_OSK_FIX") || atoi(getenv("ENGAGE_MENU_OSK_FIX")) != 0;
+    // Only enable SDL text input when typing into a direct text field (or keyboard name entry), not simply because
+    // the F1 menu opened; otherwise SteamOS Gaming Mode pops up the system virtual keyboard on every F1 press.
+    // A/B toggle: ENGAGE_MENU_OSK_FIX=0 restores previous capturing() behavior.
+    bool want_text = osk_fix
+        ? (g_want_text_input.load() || (g_kbd.load() == 1 && !g_last_pad.load()))
+        : capturing();
     if (want_text != text_input) {
         if (want_text) SDL_StartTextInput(w);
         else SDL_StopTextInput(w);
@@ -456,8 +466,10 @@ static bool toggle(const char *label, bool *v) {
 }
 
 extern "C" void renderer_get_scale(float *sx, float *sy);
+extern "C" void renderer_get_ui_scale(float *sx, float *sy);
 extern "C" int input_pad_family(void);  // runtime/hle/input.c
 extern "C" double output_scale_dynamic_factor(void);
+extern "C" bool output_dynamic_ui_floor_enabled(void);
 
 static void tab_display(void) {
     float scale = ImGui::GetFontSize() / 34;
@@ -479,58 +491,115 @@ static void tab_display(void) {
     }
 
     opt_section("Rendering");
+    // Dynamic resolution and Integer Scaling are mutually exclusive (combining them caused resize artifacts).
+    if (g_settings.res_mode == RES_DYNAMIC && g_settings.upscaler == UPSCALE_INTEGER) {
+        g_settings.upscaler = UPSCALE_SHARP;
+        settings_save();
+    }
     // display order -> RES_* (the ini / enum order predates the menu order)
     // (up to 4x: 7680 x 4320, 8K - more only ran out of GPU memory, and sat next to 75% in the list)
     // (Match display in the middle: left from it 75% / 50% / 25%, right Dynamic then 1x-4x; user 2026-10-11)
-    static const char *res[] = {"25%", "50%", "75%", "Match display", "Dynamic", "900p", "1x", "2x", "3x", "4x"};
-    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, RES_900, 1, 2, 3, 4};
+    static const char *res_all[] = {"25%", "50%", "75%", "Match display", "Dynamic", "900p", "1x", "2x", "3x", "4x"};
+    static const int res_mode_all[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, RES_900, 1, 2, 3, 4};
+    static const char *res_no_dyn[] = {"25%", "50%", "75%", "Match display", "900p", "1x", "2x", "3x", "4x"};
+    static const int res_mode_no_dyn[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_900, 1, 2, 3, 4};
     enum { RES_MATCH_AT = 3 };
-    enum { NRES = sizeof res_mode / sizeof res_mode[0] };
+    float sx = 1, sy = 1, ui_sx = 1, ui_sy = 1;
+    renderer_get_scale(&sx, &sy);
+    renderer_get_ui_scale(&ui_sx, &ui_sy);
+    // Match post_process() (exec.c) / metalfx_upscale() (metal.m): upscaling runs only when the presented
+    // target (ui_sx, ui_sy) is smaller than the fitted 16:9 viewport inside the window.
+    const ImVec2 ds = ImGui::GetIO().DisplaySize;
+    const double fit = fmin((double)ds.x / 1920.0, (double)ds.y / 1080.0);
+    const double vp_w = 1920.0 * fit, vp_h = 1080.0 * fit;
+    const double pres_w = 1920.0 * ui_sx, pres_h = 1080.0 * ui_sy;
+    const bool upscaling = g_settings.res_mode != RES_MATCH && ((vp_w > pres_w + 1.0) || (vp_h > pres_h + 1.0));
+    const bool integer_blocks_dyn = g_settings.upscaler == UPSCALE_INTEGER && upscaling;
+    const char *const *res = integer_blocks_dyn ? res_no_dyn : res_all;
+    const int *res_mode = integer_blocks_dyn ? res_mode_no_dyn : res_mode_all;
+    const int nres = integer_blocks_dyn ? (int)(sizeof res_mode_no_dyn / sizeof res_mode_no_dyn[0])
+                                        : (int)(sizeof res_mode_all / sizeof res_mode_all[0]);
+    bool ui_split = g_settings.res_mode == RES_DYNAMIC && (fabsf(sx - ui_sx) > 0.001f || fabsf(sy - ui_sy) > 0.001f);
     {
         int ri = RES_MATCH_AT;
-        for (int i = 0; i < NRES; i++) if (res_mode[i] == g_settings.res_mode) ri = i;
-        float sx, sy;
-        renderer_get_scale(&sx, &sy);
-        char d[400];
-        int n = snprintf(d, sizeof d, "How sharp the image is. Match display: your screen's own resolution. Dynamic: "
-                                      "as sharp as your GPU keeps at full speed. 1x-4x: the Switch's 1080p times that. "
-                                      "75%% / 50%% / 25%%: a share of the display, for slower machines.\n\nRendering at "
-                                      "%.0f x %.0f.", 1920.0 * sx, 1080.0 * sy);
-        if (g_settings.res_mode == RES_DYNAMIC)
-            snprintf(d + n, sizeof d - n, " Dynamic: %.0f%% of the display right now.", output_scale_dynamic_factor() * 100);
-        if (opt_choice("Internal resolution", &ri, res, NRES, RES_MATCH_AT, d, false)) g_settings.res_mode = res_mode[ri];
+        for (int i = 0; i < nres; i++) if (res_mode[i] == g_settings.res_mode) ri = i;
+        char d[560];
+        int n;
+        if (ui_split)
+            n = snprintf(d, sizeof d, "How sharp the 3D scene is. Match display: your screen's own resolution. Dynamic: "
+                                      "as sharp as your GPU keeps at full speed (UI stays at least 1080p). 1x-4x: the "
+                                      "Switch's 1080p times that. 75%% / 50%% / 25%%: a share of the display, for slower "
+                                      "machines.\n\nRendering 3D at %.0f x %.0f, UI at %.0f x %.0f.",
+                         1920.0 * sx, 1080.0 * sy, pres_w, pres_h);
+        else
+            n = snprintf(d, sizeof d, "How sharp the image is. Match display: your screen's own resolution. Dynamic: "
+                                      "as sharp as your GPU keeps at full speed (UI stays at least 1080p). 1x-4x: the "
+                                      "Switch's 1080p times that. 75%% / 50%% / 25%%: a share of the display, for slower "
+                                      "machines.\n\nRendering at %.0f x %.0f.",
+                         1920.0 * sx, 1080.0 * sy);
+        if (g_settings.res_mode == RES_DYNAMIC && n > 0 && n < (int)sizeof d)
+            n += snprintf(d + n, sizeof d - n, " Dynamic: %.0f%% of the display right now%s.",
+                          output_scale_dynamic_factor() * 100,
+                          output_dynamic_ui_floor_enabled() ? " (UI minimum 1080p)" : "");
+        if (integer_blocks_dyn && n > 0 && n < (int)sizeof d)
+            snprintf(d + n, sizeof d - n, "\n\nDynamic is unavailable while Upscaler is set to Integer Scaling.");
+        if (opt_choice("Internal resolution", &ri, res, nres, RES_MATCH_AT, d, false)) {
+            g_settings.res_mode = res_mode[ri];
+            if (g_settings.res_mode == RES_DYNAMIC && g_settings.upscaler == UPSCALE_INTEGER)
+                g_settings.upscaler = UPSCALE_SHARP;
+            settings_save();
+        }
     }
-    {   // The default is MetalFX on macOS and AMD FSR 1 elsewhere.
-        constexpr int up_default = 2;
+    {   // def = 0 ("None - Bilinear") so active upscalers (AMD FSR 1 / MetalFX and Integer Scaling) render bright white
+        // when actively upscaling, and grey out (opt_disable_next) whenever the image is not being upscaled.
+        const bool dyn_active = g_settings.res_mode == RES_DYNAMIC;
 #ifdef __APPLE__
-        static const char *ups[] = {"None - Bilinear", "Integer Scaling", "MetalFX"};
-        static const int upv[] = {UPSCALE_BILINEAR, UPSCALE_INTEGER, UPSCALE_METALFX};
+        static const char *ups_all[] = {"None - Bilinear", "Integer Scaling", "MetalFX"};
+        static const int upv_all[] = {UPSCALE_BILINEAR, UPSCALE_INTEGER, UPSCALE_METALFX};
+        static const char *ups_dyn[] = {"None - Bilinear", "MetalFX"};
+        static const int upv_dyn[] = {UPSCALE_BILINEAR, UPSCALE_METALFX};
         const char *ud = "How the image is scaled up to the window when it renders at a lower resolution. MetalFX: Apple's "
                          "upscaler, sharper. Integer Scaling: whole-number zoom with black borders for sharp pixels. "
                          "Bilinear: smooths between pixels.";
 #else
-        static const char *ups[] = {"None - Bilinear", "Integer Scaling", "AMD FSR 1"};
-        static const int upv[] = {UPSCALE_BILINEAR, UPSCALE_INTEGER, UPSCALE_FSR1};
+        static const char *ups_all[] = {"None - Bilinear", "Integer Scaling", "AMD FSR 1"};
+        static const int upv_all[] = {UPSCALE_BILINEAR, UPSCALE_INTEGER, UPSCALE_FSR1};
+        static const char *ups_dyn[] = {"None - Bilinear", "AMD FSR 1"};
+        static const int upv_dyn[] = {UPSCALE_BILINEAR, UPSCALE_FSR1};
         const char *ud = "How the image is scaled up to the window when it renders at a lower resolution. AMD FSR 1: "
                          "edge-aware upscaling and sharpening. Integer Scaling: whole-number zoom with black borders for "
-                         "sharp, even pixels (falls back to smooth scaling with Dynamic resolution or downsampling). "
-                         "Bilinear: smooths between pixels.";
+                         "sharp, even pixels. Bilinear: smooths between pixels.";
 #endif
-        int ui = up_default;
-        for (int i = 0; i < 3; i++)
+        const char *const *ups = dyn_active ? ups_dyn : ups_all;
+        const int *upv = dyn_active ? upv_dyn : upv_all;
+        const int nups = dyn_active ? 2 : 3;
+        int ui = nups - 1;
+        for (int i = 0; i < nups; i++)
             if (g_settings.upscaler == upv[i]) { ui = i; break; }
-        char udm[512];
+        char udm[560];
         if (g_settings.res_mode == RES_MATCH) {  // (renders at the window's size: nothing to scale up)
             snprintf(udm, sizeof udm, "%s\n\nNot used at Match display: the game already renders at your display's resolution.", ud);
             ud = udm;
             opt_disable_next();
+        } else if (!upscaling) {
+            snprintf(udm, sizeof udm, "%s\n\nNot currently upscaling: the presented image (%.0f x %.0f) already matches or exceeds the display viewport (%.0f x %.0f).",
+                     ud, pres_w, pres_h, vp_w, vp_h);
+            ud = udm;
+            opt_disable_next();
+        } else if (dyn_active) {
+            snprintf(udm, sizeof udm, "%s\n\nInteger Scaling is unavailable while Internal resolution is set to Dynamic.", ud);
+            ud = udm;
         }
-        if (opt_choice("Upscaler", &ui, ups, 3, up_default, ud)) g_settings.upscaler = upv[ui];
+        if (opt_choice("Upscaler", &ui, ups, nups, 0, ud)) {
+            g_settings.upscaler = upv[ui];
+            settings_save();
+        }
     }
     static const char *aa[] = {"Off", "SMAA"};
-    opt_choice("Anti-aliasing", &g_settings.antialias, aa, 2, AA_OFF,
-               "Smooths jagged edges of the game image before it is scaled to the window. SMAA: finds the edges and "
-               "blends only along them, so textures stay sharp. Most useful at a lower internal resolution.");
+    if (opt_choice("Anti-aliasing", &g_settings.antialias, aa, 2, AA_OFF,
+                   "Smooths jagged edges of the game image before it is scaled to the window. SMAA: finds the edges and "
+                   "blends only along them, so textures stay sharp. Most useful at a lower internal resolution."))
+        settings_save();
     static const char *waits[] = {"Off", "Balanced", "Full"};
     opt_choice("Wait for shaders", &g_settings.shader_wait, waits, 3, SHADER_WAIT_BALANCED,
                "What happens when something appears whose shaders aren't ready yet. Shaders seen in earlier sessions "
@@ -699,6 +768,12 @@ static bool confirm_rows(const char *id, const char *label, const char *yes, con
     return ok;
 }
 
+static std::atomic<int> g_pending_reboot{0};  // deferred until after vk_frame_end() and vk_backend_unlock()
+
+extern "C" int menu_take_pending_reboot(void) {
+    return g_pending_reboot.exchange(0, std::memory_order_acq_rel);
+}
+
 // Restart (Mods, after switching one): the game boots again in place (rt_request_reboot: the window and the menu
 // stay), and the mods are read again (runtime/hle/modpatch.c)
 static void restart_rows(const char *id, bool in_game) {
@@ -707,7 +782,8 @@ static void restart_rows(const char *id, bool in_game) {
              in_game ? "\n\nProgress since your last save is lost." : "");
     if (confirm_rows(id, "Restart", "Yes, restart", d)) {
         settings_save();
-        rt_request_reboot(RT_REBOOT_GAME);
+        if (in_game) g_pending_reboot.store(RT_REBOOT_GAME, std::memory_order_release);
+        else rt_request_reboot(RT_REBOOT_GAME);
         set_open(false);
     }
 }
@@ -719,25 +795,139 @@ static void rebuild_rows(const char *id, bool in_game) {
              in_game ? "\n\nProgress since your last save is lost." : "");
     if (confirm_rows(id, "Close and Rebuild", "Yes, close and rebuild", d)) {
         settings_save();
-        rt_request_reboot(RT_REBOOT_REBUILD);
+        if (in_game) g_pending_reboot.store(RT_REBOOT_REBUILD, std::memory_order_release);
+        else rt_request_reboot(RT_REBOOT_REBUILD);
         set_open(false);
     }
 }
 
-// Cheats: cheats.txt (Atmosphere's format, in the game folder): runtime/hle/cheatvm.c
-static void tab_cheats(bool in_game) {
-    opt_begin("##cheats", ImGui::GetFontSize() / 34);
-    char help[900];
+static bool is_cobalt_entry(const ModPatchInfo &mi) {
+    return mi.is_cobalt || mi.is_zip || mi.cobalt > 0;
+}
+
+static bool any_mod_needs_restart(void) {
+    int nm = modpatch_count();
+    bool cobalt_active = cobalt_is_loaded();
+    int cobalt_missing = skyline_missing_hooks() + skyline_missing_inline_hooks() + skyline_missing_words();
+    bool cobalt_on = false, cobalt_compiled = false;
+    for (int i = 0; i < nm; i++) {
+        ModPatchInfo mi;
+        if (modpatch_info(i, &mi) && mi.is_cobalt) {
+            cobalt_on = mi.on;
+            cobalt_compiled = mi.missing_plugins == 0;
+            bool cobalt_needs_rb = mi.on && (!cobalt_compiled || (cobalt_active && cobalt_missing > 0));
+            if (mi.pending && !cobalt_needs_rb) return true;
+        }
+    }
+    for (int i = 0; i < nm; i++) {
+        ModPatchInfo mi;
+        if (!modpatch_info(i, &mi) || mi.is_cobalt || !mi.pending) continue;
+        bool cobalt_entry = is_cobalt_entry(mi);
+        if (cobalt_entry && !cobalt_on) continue;
+        bool mod_needs_rb = mi.on && (mi.missing_words > 0 || mi.missing_plugins > 0 ||
+                                      (mi.status == MODPATCH_NEEDS_REBUILD && !(mi.cobalt && cobalt_compiled)));
+        if (!mod_needs_rb) return true;
+    }
+    return false;
+}
+
+static void draw_mod_row(int i, const ModPatchInfo &mi, bool cobalt_active, bool cobalt_compiled, int cobalt_missing,
+                         bool dimmed, bool &restart, bool &need_rebuild) {
+    bool cobalt_pending = mi.is_cobalt && cobalt_active && cobalt_missing > 0;
+    // A Cobalt mod only needs a rebuild if its own code/plugin isn't built in, OR if Cobalt itself isn't built in yet
+    // (if Cobalt is already compiled and was just toggled on, only a Restart is needed).
+    bool mod_needs_rb = !dimmed && mi.on &&
+                        (mi.missing_words > 0 || mi.missing_plugins > 0 ||
+                         (mi.status == MODPATCH_NEEDS_REBUILD && !(mi.cobalt && cobalt_compiled)) || cobalt_pending);
+    restart |= !dimmed && mi.pending && !mod_needs_rb;
+    need_rebuild |= mod_needs_rb;
+
+    std::string d;
+    if (dimmed) {
+        d = mi.on ? "Inactive: Cobalt mod loader is off. Turn on Cobalt mod loader above and Restart to use this mod."
+                  : "Off (and Cobalt mod loader is off).";
+    } else if (mi.pending) {
+        d = mi.on ? (mod_needs_rb ? "RESTART NEEDED: switched on, but it needs a rebuild first: use Close and Rebuild below."
+                                  : "RESTART NEEDED: switched on, it applies once the game restarts (Restart at the top).")
+                  : "RESTART NEEDED: switched off, it stays applied until the game restarts (Restart at the top).";
+    } else if (cobalt_pending) {
+        d = "Cobalt is running, but some hooks or patches from Cobalt or its plugins aren't built in yet. "
+            "Use Close and Rebuild below.";
+    } else if (mod_needs_rb) {
+        if (mi.missing_plugins)
+            d = "Not applied: its Cobalt .nro plugin(s) aren't built into the mods library yet. "
+                "Use Close and Rebuild below.";
+        else if (mi.cobalt && !cobalt_compiled)
+            d = "Not applied: Cobalt isn't built yet. Use Close and Rebuild below.";
+        else
+            d = "Not applied: it changes the game's code, and that isn't built in yet. Use Close and Rebuild below "
+                "(only the code it touches is rebuilt).";
+    } else if (mi.cobalt && !cobalt_active && cobalt_compiled && mi.on) {
+        d = "Ready: will apply after Restart once Cobalt loads.";
+    } else if (mi.status == MODPATCH_APPLIED) {
+        d = "Applied.";
+    } else if (mi.status == MODPATCH_OFF) {
+        d = "Off.";
+    } else {
+        d = mi.cobalt ? "Inactive: Cobalt mod loader is off or not installed."
+                      : "Not applied: none of its patches are for this version of the game (2.0.0).";
+    }
+    char facts[512];
+    int k = 0;
+    facts[0] = 0;
+    if (mi.romfs_files) k += snprintf(facts + k, sizeof facts - k, "\n\n%d game file(s) replaced or added.", mi.romfs_files);
+    if (mi.files)
+        k += snprintf(facts + k, sizeof facts - k, "%s%d patch file(s): %d byte(s) of game code, %d of game data.",
+                      k ? "\n" : "\n\n", mi.files, mi.code_bytes, mi.data_bytes);
+    if (mi.ignored) k += snprintf(facts + k, sizeof facts - k, " Patches for other versions are skipped.");
+    if (mi.is_zip)
+        k += snprintf(facts + k, sizeof facts - k, "%sCobalt .zip mod archive.", k ? "\n" : "\n\n");
+    else {
+        if (mi.cobalt_patches)
+            k += snprintf(facts + k, sizeof facts - k, "%s%d Cobalt XML / text / asset patch(es).",
+                          k ? "\n" : "\n\n", mi.cobalt_patches);
+        if (mi.cobalt_plugins)
+            k += snprintf(facts + k, sizeof facts - k, "%s%d Cobalt plugin(s) (.nro)%s.",
+                          k ? "\n" : "\n\n", mi.cobalt_plugins,
+                          mi.missing_plugins ? " (not built yet)" : "");
+    }
+    d += facts;
+    bool on = mi.on;
+    if (dimmed) {
+        opt_disable_next();
+        opt_toggle(mi.name, &on, true, d.c_str());
+    } else if (mod_needs_rb) {  // (switched on, but it can't fully apply until a rebuild; A: off)
+        d += "\n\nPress A to switch it off instead.";
+        if (opt_action(mi.name, "Needs rebuild", d.c_str()) && !modpatch_set_on(i, false))
+            ImGui::OpenPopup("##modrename");
+    } else if (opt_toggle(mi.name, &on, true, d.c_str()) && !modpatch_set_on(i, on))
+        ImGui::OpenPopup("##modrename");
+    if (!dimmed && mi.pending) {  // (the row's own warning: a mod is read when the game boots, it can't switch live)
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 28 * ImGui::GetFontSize() / 34);
+        ImGui::TextColored(THEME_GOLD, mod_needs_rb ? "Needs Close and Rebuild" : "Needs a restart");
+    }
+}
+
+// Cheats & Mods: cheats.txt (Atmosphere format) + standard mods (RomFS / IPS / pchtxt). Cobalt mods live in the Cobalt tab.
+static void tab_cheats_mods(bool in_game) {
+    opt_begin("##cheats_mods", ImGui::GetFontSize() / 34);
+    char help[1200];
+    const char *env = getenv("LARECOMP_MODS");
+    std::string dir = env && *env ? env : std::string(rt_data_root()) + "/mods";
     snprintf(help, sizeof help,
-             "Cheats come from cheats.txt in the game folder:\n%s/cheats.txt\n\n"
-             "It uses Atmosphere's format: a [Name] line, then that cheat's codes (and # lines under the name: its "
-             "description here). An Atmosphere cheat file for Engage 2.0.0 (8C08B9719E085F91847B5E0F935D9488.txt) "
-             "works as it is: copy it there as cheats.txt, then restart the game.\n\n"
-             "Cheats that only write memory (money, items, stats) work right away. Cheats that patch the game's code "
-             "(multipliers such as Exp x2) need it rebuilt once: Close and Rebuild.",
-             rt_data_root());
+             "Cheats (%s/cheats.txt) and standard mods (%s/<mod>/).\n\n"
+             "Cheats: Atmosphere format for Engage 2.0.0. Memory cheats work live; code cheats need Close and Rebuild.\n\n"
+             "Standard mods: Atmosphere RomFS (romfs/) and code patches (.ips / .pchtxt). Switch a mod here, then "
+             "Restart. For Cobalt XML/MSBT, .zip mods, and .nro plugins, use the Cobalt tab.",
+             rt_data_root(), dir.c_str());
     opt_page_desc(help);
-    int nc = cheatvm_count(), need = 0;
+
+    if (any_mod_needs_restart()) {
+        opt_section("Restart");
+        restart_rows("mods-restart", in_game);
+    }
+
+    int nc = cheatvm_count(), need_cheats = 0;
     opt_section("Cheats");
     if (nc == 0) opt_action("No cheats", "", help);
     for (int i = 0; i < nc; i++) {
@@ -748,90 +938,137 @@ static void tab_cheats(bool in_game) {
         if (ci.excludes && *ci.excludes) d += std::string("\n\nOnly one at a time: switching this on turns off ") + ci.excludes + ".";
         if (ci.unsupported) d += "\n\nThis cheat uses an opcode the cheat engine doesn't support, so it can't run.";
         else if (ci.needs_gen) d += "\n\nIt patches the game's code, and that patch isn't built in yet: use Close and "
-                                    "Rebuild below (only the code it touches is rebuilt).", need++;
+                                    "Rebuild below (only the code it touches is rebuilt).", need_cheats++;
         if (ci.unsupported || ci.needs_gen) opt_disable_next();
         if (opt_toggle(ci.name, &on, false, d.c_str())) { cheatvm_set(i, on); settings_save(); }
     }
-    if (need) {
-        opt_section("Rebuild");
-        rebuild_rows("cheats", in_game);
-    }
-    opt_end();
-}
 
-// Mods: game files (romfs) and code patches (IPS / pchtxt) in <data root>/mods, docs/MODS.md: runtime/hle/modpatch.c
-static void tab_mods(bool in_game) {
-    opt_begin("##mods", ImGui::GetFontSize() / 34);
-    char help[1000];
-    const char *env = getenv("LARECOMP_MODS");
-    std::string dir = env && *env ? env : std::string(rt_data_root()) + "/mods";
-    snprintf(help, sizeof help,
-             "Mod support is experimental.\n\n"
-             "Mods go in the mods folder of the game folder, each in its own folder (unzipped):\n%s/<mod>/\n\n"
-             "Game files (romfs): the mod's romfs folder, or Cobalt's Data folder, inside it. Code patches for "
-             "Engage 2.0.0: Atmosphere exefs patches (8C08B9719E085F91847B5E0F935D9488.ips), Cobalt's .ips files and "
-             "IPSwitch .pchtxt. Cobalt's plugins (.nro) and its XML / text patches (patches folder) aren't supported "
-             "yet.\n\n"
-             "Switch a mod off or on here, then Restart: a mod is applied when the game starts (cheats switch live). "
-             "A mod that changes the game's code needs it rebuilt once: Close and Rebuild.",
-             dir.c_str());
-    opt_page_desc(help);
-    int nm = modpatch_count();
+    int nm = modpatch_count(), shown_mods = 0;
+    bool restart = false, need_mod_rb = false;
     opt_section("Mods");
-    if (nm == 0) opt_action("No mods", "", help);
-    bool restart = false;  // (a mod switched since the game started)
     for (int i = 0; i < nm; i++) {
         ModPatchInfo mi;
-        if (!modpatch_info(i, &mi)) continue;
-        restart |= mi.pending && !(mi.on && mi.missing_words);  // (one that needs a rebuild: Close and Rebuild)
-        std::string d;
-        if (mi.pending)
-            d = mi.on ? (mi.missing_words ? "RESTART NEEDED: switched on, but its code isn't built in yet: use Close and "
-                                            "Rebuild below."
-                                          : "RESTART NEEDED: switched on, it applies once the game restarts (Restart below).")
-                      : "RESTART NEEDED: switched off, it stays applied until the game restarts (Restart below).";
-        else if (mi.status == MODPATCH_APPLIED) d = "Applied.";
-        else if (mi.status == MODPATCH_NEEDS_REBUILD)
-            d = "Not applied: it changes the game's code, and that isn't built in yet. Use Close and Rebuild below "
-                "(only the code it touches is rebuilt).";
-        else if (mi.status == MODPATCH_OFF) d = "Off.";
-        else d = mi.cobalt ? "Not applied: it needs Cobalt's plugins or patches, which aren't supported yet."
-                           : "Not applied: none of its patches are for this version of the game (2.0.0).";
-        char facts[400];
-        int k = 0;
-        facts[0] = 0;
-        if (mi.romfs_files) k += snprintf(facts + k, sizeof facts - k, "\n\n%d game file(s) replaced or added.", mi.romfs_files);
-        if (mi.files)
-            k += snprintf(facts + k, sizeof facts - k, "%s%d patch file(s): %d byte(s) of game code, %d of game data.",
-                          k ? "\n" : "\n\n", mi.files, mi.code_bytes, mi.data_bytes);
-        if (mi.ignored) k += snprintf(facts + k, sizeof facts - k, " Patches for other versions are skipped.");
-        if (mi.cobalt && mi.status != MODPATCH_NOTHING)
-            snprintf(facts + k, sizeof facts - k, "\n\nIt also has Cobalt plugins or patches, which aren't supported yet: "
-                     "those parts don't apply.");
-        d += facts;
-        bool on = mi.on;
-        if (on && mi.missing_words) {  // (neither on nor off: switched on, but it can't apply until a rebuild; A: off)
-            d += "\n\nPress A to switch it off instead.";
-            if (opt_action(mi.name, "Needs rebuild", d.c_str()) && !modpatch_set_on(i, false))
-                ImGui::OpenPopup("##modrename");
-        } else if (opt_toggle(mi.name, &on, true, d.c_str()) && !modpatch_set_on(i, on))
-            ImGui::OpenPopup("##modrename");
-        if (mi.pending) {  // (the row's own warning: a mod is read when the game boots, it can't switch live)
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 28 * ImGui::GetFontSize() / 34);
-            ImGui::TextColored(THEME_GOLD, mi.on && mi.missing_words ? "Needs Close and Rebuild" : "Needs a restart");
-        }
+        if (!modpatch_info(i, &mi) || is_cobalt_entry(mi)) continue;
+        shown_mods++;
+        draw_mod_row(i, mi, false, false, 0, false, restart, need_mod_rb);
     }
+    if (shown_mods == 0) opt_action("No standard mods", "", help);
     if (ImGui::BeginPopup("##modrename")) {
         ImGui::TextUnformatted("Couldn't rename the mod's folder (is another folder already named so?).");
         ImGui::EndPopup();
     }
-    if (restart) {
-        opt_section("Restart");
-        restart_rows("mods-restart", in_game);
-    }
-    if (modpatch_needs_rebuild()) {
+    (void)restart;
+    if (need_cheats || need_mod_rb) {
         opt_section("Rebuild");
-        rebuild_rows("mods-rebuild", in_game);
+        rebuild_rows("cheats-mods-rebuild", in_game);
+    }
+    opt_end();
+}
+
+// Cobalt: dedicated tab for the Cobalt loader, XML/MSBT patches, .zip mods, Cobalt Data/ bundles, and .nro plugins.
+static void tab_cobalt(bool in_game) {
+    opt_begin("##cobalt", ImGui::GetFontSize() / 34);
+    char help[1200];
+    const char *env = getenv("LARECOMP_MODS");
+    std::string dir = env && *env ? env : std::string(rt_data_root()) + "/mods";
+    snprintf(help, sizeof help,
+             "Cobalt support is experimental.\n\n"
+             "Extract a Cobalt release zip into %s/Cobalt/ and run Close and Rebuild once. Put Cobalt mods (folders "
+             "with patches/, Data/, plugins/*.nro, or .zip archives) in %s/.\n\n"
+             "Switch a Cobalt mod on or off here, then Restart. Adding Cobalt or new .nro plugins requires Close and "
+             "Rebuild once.",
+             dir.c_str(), dir.c_str());
+    opt_page_desc(help);
+
+    int nm = modpatch_count();
+    bool cobalt_active = cobalt_is_loaded();
+    int miss_hooks = skyline_missing_hooks();
+    int miss_inline = skyline_missing_inline_hooks();
+    int miss_sky_words = skyline_missing_words();
+    int cobalt_missing = miss_hooks + miss_inline + miss_sky_words;
+
+    int cobalt_idx = -1;
+    ModPatchInfo cmi = {};
+    for (int i = 0; i < nm; i++) {
+        ModPatchInfo mi;
+        if (modpatch_info(i, &mi) && mi.is_cobalt) { cobalt_idx = i; cmi = mi; break; }
+    }
+    bool cobalt_compiled = cobalt_idx >= 0 && cmi.missing_plugins == 0;
+    bool restart = false, need_cobalt_rb = false;
+
+    if (any_mod_needs_restart()) {
+        opt_section("Restart");
+        restart_rows("cobalt-restart", in_game);
+    }
+
+    opt_section("Cobalt");
+    if (cobalt_idx < 0) {
+        opt_action("Cobalt mod loader", "Not installed",
+                   "Cobalt is not installed in mods/. Extract a Cobalt release zip into mods/Cobalt/ and run Close and Rebuild.");
+    } else {
+        bool cobalt_needs_rb = cmi.on && (!cobalt_compiled || (cobalt_active && cobalt_missing > 0));
+        char cdesc[440];
+        if (cobalt_needs_rb) {
+            need_cobalt_rb = true;
+            if (!cobalt_compiled) {
+                snprintf(cdesc, sizeof cdesc,
+                         "Cobalt isn't built into the mods library yet. Use Close and Rebuild below.\n\nPress A to switch it off instead.");
+            } else {
+                snprintf(cdesc, sizeof cdesc,
+                         "Cobalt is loaded (%d hook(s), %d inline hook(s)), but %d hook(s), %d inline hook(s), and %d "
+                         "code patch word(s) are not built into the game library yet. Use Close and Rebuild below.\n\n"
+                         "Press A to switch it off instead.",
+                         skyline_hook_count(), skyline_inline_hook_count(), miss_hooks, miss_inline, miss_sky_words);
+            }
+            if (opt_action("Cobalt mod loader", "Needs rebuild", cdesc) && !modpatch_set_on(cobalt_idx, false))
+                ImGui::OpenPopup("##modrename");
+        } else {
+            if (cmi.pending) {
+                snprintf(cdesc, sizeof cdesc, "%s",
+                         cmi.on ? "RESTART NEEDED: Cobalt switched on. Use Restart at the top to load Cobalt and its mods."
+                                : "RESTART NEEDED: Cobalt switched off. Use Restart at the top to disable Cobalt and its mods.");
+                restart = true;
+            } else if (cobalt_active) {
+                snprintf(cdesc, sizeof cdesc,
+                         "Active (%d function hook(s), %d inline hook(s)). XML/MSBT patches, .zip mods, Addressables "
+                         "bundles, and compiled .nro plugins are running. Switch off and Restart to disable all Cobalt mods.",
+                         skyline_hook_count(), skyline_inline_hook_count());
+            } else {
+                snprintf(cdesc, sizeof cdesc,
+                         "Off. All Cobalt mods below are inactive. Switch on and Restart to enable Cobalt and its mods.");
+            }
+            bool on = cmi.on;
+            if (opt_toggle("Cobalt mod loader", &on, true, cdesc)) {
+                if (!modpatch_set_on(cobalt_idx, on)) ImGui::OpenPopup("##modrename");
+                else modpatch_info(cobalt_idx, &cmi);
+            }
+            if (cmi.pending) {
+                restart = true;
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 28 * ImGui::GetFontSize() / 34);
+                ImGui::TextColored(THEME_GOLD, "Needs a restart");
+            }
+        }
+    }
+
+    // Dim all Cobalt mods whenever Cobalt mod loader is off or not installed so it's obvious they aren't running.
+    bool cobalt_dimmed = (cobalt_idx < 0) || !cmi.on;
+    int shown_cobalt = 0;
+    opt_section("Cobalt Mods");
+    for (int i = 0; i < nm; i++) {
+        ModPatchInfo mi;
+        if (!modpatch_info(i, &mi) || !is_cobalt_entry(mi) || mi.is_cobalt) continue;
+        shown_cobalt++;
+        draw_mod_row(i, mi, cobalt_active, cobalt_compiled, cobalt_missing, cobalt_dimmed, restart, need_cobalt_rb);
+    }
+    if (shown_cobalt == 0) opt_action("No Cobalt mods", "", help);
+    if (ImGui::BeginPopup("##modrename")) {
+        ImGui::TextUnformatted("Couldn't rename the mod's folder or archive (is another item already named so?).");
+        ImGui::EndPopup();
+    }
+    (void)restart;
+    if (need_cobalt_rb) {
+        opt_section("Rebuild");
+        rebuild_rows("cobalt-rebuild", in_game);
     }
     opt_end();
 }
@@ -840,19 +1077,22 @@ static void tab_mods(bool in_game) {
 extern "C" int g_nmodules;  // (runtime/loader.c: 0 until the game's modules - and the mods - are loaded)
 static double g_notice_t0 = -1;  // (reset by a reboot: menu_reset)
 static int g_notice_mods = -1;
+static int g_notice_sky_missing = -1;
 static std::string g_notice_text;
 
 static void rebuild_notice(ImGuiIO &io, float scale) {
     (void)io;
     if (g_nmodules <= 0) return;
+    int sky_miss = skyline_missing_hooks() + skyline_missing_inline_hooks() + skyline_missing_words();
     if (g_notice_t0 < 0) g_notice_t0 = ImGui::GetTime();
-    if (ImGui::GetTime() - g_notice_t0 > 20) return;
-    if (g_notice_mods < 0) {
-        g_notice_mods = 0;
+    if (g_notice_mods < 0 || sky_miss != g_notice_sky_missing) {
+        if (sky_miss > 0 && g_notice_sky_missing == 0) g_notice_t0 = ImGui::GetTime();
+        g_notice_sky_missing = sky_miss;
         std::string mods, cheats;
         for (int i = 0, n = modpatch_count(); i < n; i++) {
             ModPatchInfo mi;
-            if (modpatch_info(i, &mi) && mi.status == MODPATCH_NEEDS_REBUILD) mods += std::string("\n  ") + mi.name;
+            if (modpatch_info(i, &mi) && (mi.status == MODPATCH_NEEDS_REBUILD || (mi.is_cobalt && sky_miss > 0)))
+                mods += std::string("\n  ") + mi.name;
         }
         for (int i = 0, n = cheatvm_count(); i < n; i++) {
             CheatInfo ci;
@@ -863,6 +1103,7 @@ static void rebuild_notice(ImGuiIO &io, float scale) {
         if (!cheats.empty()) g_notice_text += (g_notice_text.empty() ? "" : "\n") + std::string("Cheats that need a rebuild:") + cheats;
         g_notice_mods = 1;
     }
+    if (ImGui::GetTime() - g_notice_t0 > 20) return;
     if (g_notice_text.empty()) return;
     ImGui::SetNextWindowPos(ImVec2(12 * scale, 12 * scale));
     ImGui::SetNextWindowBgAlpha(0.6f);
@@ -915,7 +1156,7 @@ extern "C" void inventory_overlay_draw(ImVec2 display, ImFont *font);
 // Reboot (runtime/main.c): the game is gone - menu and name dialog close; the ImGui context stays.
 RT_ON_RESET(menu_reset) {
     set_open(false);
-    g_notice_t0 = -1, g_notice_mods = -1;
+    g_notice_t0 = -1, g_notice_mods = -1, g_notice_sky_missing = -1;
     g_kbd = 0;
     osk_cancel();
     pthread_mutex_lock(&q_lock);
@@ -986,11 +1227,10 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     Tab tabs[11];
     int ntabs = 0;
     if (prelaunch) tabs[ntabs++] = {"Game Files", -1, true};
-    static const char *names[] = {"Video", "Audio", "Save Editor", "Randomizer", "Warp", "Cheats", "Game",
-                                  "Cosmetics", "Controls", "Quit", "Mods"};
-    // Controls, Video, Audio, Game, Cheats, Mods, Quit (ids stay: test hooks). Link's Awakening's pages - Save
-    // Editor, Randomizer, Warp, Cosmetics - aren't shown: they read and patch that game's memory. (Cheats, id 5: now
-    // Engage's cheats.txt.)
+    static const char *names[] = {"Video", "Audio", "Save Editor", "Randomizer", "Warp", "Cheats & Mods", "Game",
+                                  "Cosmetics", "Controls", "Quit", "Cobalt"};
+    // Controls, Video, Audio, Game, Cheats & Mods, Cobalt, Quit (ids stay: test hooks). Link's Awakening's pages - Save
+    // Editor, Randomizer, Warp, Cosmetics - aren't shown: they read and patch that game's memory.
     static const int order[] = {8, 0, 1, 6, 5, 10, 9};
     for (int i : order)  // (Quit: in game only - the start screen has its own QUIT, and an eleventh tab cut names short)
         if (i != 9 || !prelaunch) tabs[ntabs++] = {names[i], i, in_game || (i != 2 && i != 4)};
@@ -1083,8 +1323,8 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                     break;
                 case 3: rando_tab_draw(scale); break;
                 case 4: if (warp_tab_draw(scale)) set_open(false); break;
-                case 5: tab_cheats(in_game); break;
-                case 10: tab_mods(in_game); break;
+                case 5: tab_cheats_mods(in_game); break;
+                case 10: tab_cobalt(in_game); break;
                 case 6: tab_game(); break;
                 case 7: tab_cosmetics(); break;
                 case 8: tab_about(); break;
@@ -1235,6 +1475,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     if (kbd) keyboard_draw(io, scale);
     ImGui::Render();
     g_text_busy = open && ui_text_busy();
+    g_want_text_input = open && ui_text_busy() && !osk_is_open();
 #ifdef __APPLE__
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
     ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), cb, enc);

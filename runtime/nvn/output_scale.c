@@ -10,6 +10,7 @@
 // Test overrides: LARECOMP_SCALE=<f> (render height = 1080 x f), LARECOMP_WIDE_TEST=<f> (forced shape).
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "../hle.h"
 #include "../settings.h"
@@ -63,6 +64,18 @@ static void dyn_update(double now, double gpu_ms) {
 
 double output_scale_dynamic_factor(void) { return g_dyn; }
 
+// Mandatory A/B toggle: ENGAGE_DYNAMIC_UI_1080P=0 (or ENGAGE_DYNAMIC_UI_720P=0 / ENGAGE_UI_RES=0) disables
+// the 1080p minimum UI floor in Dynamic mode.
+bool output_dynamic_ui_floor_enabled(void) {
+    const char *e1080 = getenv("ENGAGE_DYNAMIC_UI_1080P");
+    if (e1080 && *e1080) return atoi(e1080) != 0;
+    const char *e720 = getenv("ENGAGE_DYNAMIC_UI_720P");
+    if (e720 && *e720) return atoi(e720) != 0;
+    const char *u = getenv("ENGAGE_UI_RES");
+    if (u && *u && (!strcmp(u, "0") || !strcmp(u, "match") || !strcmp(u, "off"))) return false;
+    return true;
+}
+
 bool output_integer_viewport(unsigned rw, unsigned rh, float crop[4], double *vx, double *vy, double *vw, double *vh) {
     if (g_settings.upscaler != UPSCALE_INTEGER || g_settings.res_mode == RES_DYNAMIC) return false;
     // Select texels whose centers lie inside the intended crop, then align the UVs to their edges.
@@ -114,6 +127,16 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     double cap = fmin(MAX_TEX / (1920.0 * sx), MAX_TEX / (1080.0 * sy));
     if (cap < 1.0) { sx *= cap; sy *= cap; }
     o->sx = sx; o->sy = sy; o->shape = shape;
+    double ui_sx = sx, ui_sy = sy;
+    if (forced <= 0 && mode == RES_DYNAMIC && output_dynamic_ui_floor_enabled()) {
+        double uh = 1.0;  // 1080p minimum UI target in Dynamic mode
+        if (h > uh) uh = h;
+        double usx = uh * shape, usy = uh;
+        double ucap = fmin(MAX_TEX / (1920.0 * usx), MAX_TEX / (1080.0 * usy));
+        if (ucap < 1.0) { usx *= ucap; usy *= ucap; }
+        ui_sx = usx; ui_sy = usy;
+    }
+    o->ui_sx = ui_sx; o->ui_sy = ui_sy;
     // where the image goes in the window: fills it when reshaped, else a fitted 16:9 box
     if (reshape) { o->vw = dw; o->vh = dh; }
     else { o->vw = 1920.0 * fit; o->vh = 1080.0 * fit; }

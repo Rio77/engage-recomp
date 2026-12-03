@@ -5,20 +5,28 @@
 # Engage Recomp
 
 Experimental native Linux recompilation of **Fire Emblem Engage 2.0.0**, aimed
-at Steam Deck. Version **0.2.0** uses static
-ARM64-to-C translation and a Vulkan runtime derived from
-[FE3H Recomp](https://gitlab.com/onerag90/fe3h-recomp) and
+at Steam Deck. Version **0.3.8** uses static ARM64-to-C translation and a Vulkan
+runtime derived from [FE3H Recomp](https://gitlab.com/onerag90/fe3h-recomp) and
 [LASRecomp](https://github.com/peiikai/LASRecomp).
 
 **You must supply your own extracted ExeFS and RomFS, with the 2.0.0 update
 applied to the base game.** Update-only files are insufficient. No game files,
-recompiled game library, saves or shader cache are distributed.
+recompiled game library, saves, mods, or shader cache are distributed.
+
+## What's new in 0.3.8
+
+- **Cobalt Mod Loader support (experimental):** run Cobalt mods (XML/MSBT patches, `.zip` mods, `Data/` bundles, and `.nro` plugins) compiled automatically into `engagemods.so` with one-click rebuilds from **F1 → Cobalt**.
+- **Optional automatic Cobalt setup in the installer:** during installation or update, you can optionally download and install the latest official Cobalt release from `Raytwo/Cobalt` (only the required `subsdk9` and `cache.lut` files are placed in `mods/Cobalt/`).
+- **F1 → Cobalt & Cheats & Mods improvements:** Cobalt has its own dedicated ON/OFF switch (dimming dependent Cobalt mods when off), `Restart` sits at the top of the list, and in-place restart stability with Cobalt/mods was hardened.
+- **Crisp 1080p minimum UI in Dynamic resolution:** 2D menus, HUD, and text stay at least `1080p` while 3D scales dynamically; fixed resolutions keep coupled UI so AMD FSR 1 works as expected.
+- **Video & Steam Deck fixes:** `Dynamic` and `Integer Scaling` are now mutually exclusive to prevent resize glitches, newly allocated scalable color targets are cleared on resize, `AMD FSR 1` highlights in bright white when actively upscaling and greys out when inactive, and opening the `F1` menu no longer triggers Steam Deck's virtual keyboard in Gaming Mode.
 
 ## Install on Steam Deck
 
 1. Download and extract the installer kit from Releases in Desktop mode.
 2. Run `Install.desktop` (or `Install.sh`). Select the installation folder and
-   your ExeFS/RomFS folders, then optionally an extracted DLC folder, when asked. Spanish and English follow the desktop
+   your ExeFS/RomFS folders, then optionally an extracted DLC folder and
+   automatic Cobalt download when asked. Spanish and English follow the desktop
    language. Default destination: `~/Games/Engage-Recomp`.
 3. Wait for local generation, compilation and offline shader/pipeline preparation. A fresh installation
    compiles the game library locally. Progress details go to `installation.log`; cancellation
@@ -41,29 +49,26 @@ install a game. Python 3.10+, KDialog and a Vulkan-capable x86-64-v3 Linux syste
 are required; SteamOS provides them. Launch scripts use AppImage extraction
 mode, so FUSE is not required. Other Linux distributions are not yet validated.
 
+## Mods, Cobalt and cheats (experimental)
+
+Put each mod (folder or Cobalt `.zip`) inside `~/Games/Engage-Recomp/mods/`:
+RomFS mods (`romfs/` or Cobalt `Data/`), 2.0.0 code patches (Atmosphere `.ips`,
+IPSwitch `.pchtxt`), and Cobalt mods (XML/MSBT `patches/`, `.zip`, and `.nro`
+plugins once Cobalt is installed via the installer or manually into
+`mods/Cobalt/`). Cheats go in `~/Games/Engage-Recomp/cheats.txt` (Atmosphere
+format). **F1 → Cheats & Mods** and **F1 → Cobalt** toggle them on/off and
+trigger incremental rebuilds when code patches or plugins are added. See
+[docs/MODS.md](docs/MODS.md).
+
 ## State and limitations
 
-Version 0.2.0 corrects a Maxwell shader translation that could darken grass
-when an attack landed. Battle-end progression and new saves have been tested
-using the packaged runtime. Known shaders and pipelines are prepared in the
-background during gameplay startup. First use of new resources can still
-cause a pause or a temporary visual omission while they finish building.
-60 FPS is a selectable target, **not a promise of stable 60 FPS**. See the
-validation report for the measured scene and its limitations.
+Known shaders and pipelines are prepared during setup and in the background at
+startup; first use of unseen resources can still cause a brief pause. 60 FPS is
+a selectable target, **not a promise of stable 60 FPS**.
 
 Known issues: intermittent monochrome opening movie; Additional Content can
 freeze while music continues; DLC is not comprehensively validated. Initial
-loads can be slow. See [VALIDATION.md](VALIDATION.md) for actual release checks.
-
-## Mods and cheats (experimental)
-
-Put each mod, unzipped, in its own folder in `~/Games/Engage-Recomp/mods/` (the
-`mods` folder of your installation): RomFS mods (their `romfs` folder, or
-Cobalt's `Data` folder) and code patches for 2.0.0 (Atmosphere `.ips`, IPSwitch
-`.pchtxt`). Cheats go in `~/Games/Engage-Recomp/cheats.txt` (Atmosphere format).
-**F1 → Mods** and **F1 → Cheats** list them and switch them on or off. Cobalt
-plugins (`.nro`) and its XML / text patches aren't supported yet. Mod support is
-experimental. See [docs/MODS.md](docs/MODS.md).
+loads can be slow. See [VALIDATION.md](VALIDATION.md) and [CHANGES.md](CHANGES.md).
 
 ## Data, updates and recovery
 
@@ -71,7 +76,8 @@ Saves and configuration live in the chosen installation root, separately from
 `extracted`. The installer stages a replacement before switching it into place.
 Previous extracted data remains in `.recovery`; failed builds remain under
 `.installer-work` for diagnosis. Do not delete these while installing or playing.
-For an update, run the new installer and select the same installation folder.
+For an update, run the new installer and select the same installation folder
+(when `GAMELIB_ID` matches, the compiled game library is reused in minutes).
 Rerun the installer to recover an interrupted activation. Back up your saves
 before changing versions. No automatic update or cloud synchronization is installed.
 

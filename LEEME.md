@@ -1,15 +1,26 @@
-# Engage Recomp 0.2.0
+# Engage Recomp 0.3.8
 
 Port nativo experimental de Fire Emblem Engage 2.0.0 para Linux y Steam Deck.
 Necesitás tus propios archivos **ExeFS y RomFS del juego base con la actualización
 2.0.0 aplicada**. El instalador no descarga ni incluye el juego.
 
+## Novedades en 0.3.8
+
+- **Soporte de Cobalt Mod Loader (experimental):** compatible con mods de Cobalt (parches XML/MSBT, archivos `.zip`, carpetas `Data/` y plugins `.nro`), compilados automáticamente en `engagemods.so` con recompilación rápida desde **F1 → Cobalt**.
+- **Instalación automática opcional de Cobalt en el instalador:** al instalar o actualizar, el instalador pregunta si querés descargar e instalar la última versión oficial de Cobalt desde `Raytwo/Cobalt`, colocando únicamente los archivos necesarios (`subsdk9` y `cache.lut`) en `mods/Cobalt/`.
+- **Mejoras en F1 → Cobalt y Cheats & Mods:** interruptor propio para Cobalt Mod Loader (apaga visualmente en gris los mods de Cobalt cuando está desactivado), botón `Restart` al inicio de la lista y mayor estabilidad al reiniciar en caliente con Cobalt/mods.
+- **UI mínima en 1080p con resolución Dynamic:** textos, menús y HUD se mantienen como mínimo en `1080p` mientras el 3D escala dinámicamente; en resoluciones fijas la UI sigue acoplada para mantener compatibilidad completa con AMD FSR 1.
+- **Correcciones de video y Steam Deck:** exclusión mutua entre `Dynamic` e `Integer Scaling` para evitar glitches al cambiar resolución, limpieza de targets de color al redimensionar, resaltado blanco de `AMD FSR 1` cuando está reescalando (y gris cuando no está activo) y corrección para que el menú `F1` ya no abra el teclado virtual en Modo Gaming.
+
+## Instalación en Steam Deck
+
 1. En modo Escritorio, extraé el paquete del release y abrí `Install.desktop`
    o ejecutá `sh Install.sh` desde esa carpeta.
 2. Elegí dónde instalarlo (por defecto `~/Games/Engage-Recomp`) y seleccioná
-   las carpetas `exefs` y `romfs` de tu copia. Después elegí si querés importar DLC,
-   antes de iniciar la compilación. Seleccioná la carpeta con subcarpetas ID/romfs
-   o ID/contenido extraído. No se admiten contenedores NSP/XCI/NCA cifrados.
+   las carpetas `exefs` y `romfs` de tu copia. Después elegí si querés importar DLC
+   y si querés descargar e instalar Cobalt automáticamente desde su repositorio oficial.
+   Para DLC, seleccioná la carpeta con subcarpetas `ID/romfs` o `ID/contenido extraído`.
+   No se admiten contenedores NSP/XCI/NCA cifrados.
 3. Esperá la generación, la compilación local y la preparación de shaders.
    El detalle queda en `installation.log`. No requiere Podman ni instalar paquetes en SteamOS.
 4. Añadí `Engage-Recomp.sh`, dentro de la instalación, como juego externo a Steam.
@@ -20,30 +31,29 @@ La AppImage también se puede ejecutar directamente, dándole permiso de ejecuci
 El kit usa extracción automática para no depender de FUSE. Se necesitan Python
 3.10+, KDialog y soporte Vulkan, ya disponibles en SteamOS.
 
-Para actualizar, ejecutá el instalador nuevo y elegí la misma carpeta.
+## Actualización, mods y respaldos
+
+Para actualizar, ejecutá el instalador nuevo y elegí la misma carpeta (cuando
+coincide `GAMELIB_ID`, se reutiliza la librería compilada en pocos minutos).
 Las partidas y la configuración quedan en la carpeta elegida. La instalación
-prepara el reemplazo aparte y conserva la anterior en `.recovery`. Si falla una
-compilación, consultá el registro y repetí el instalador. Si se interrumpe el
-cambio final, volver a ejecutarlo recupera la instalación. Los intentos fallidos
-quedan en `.installer-work`; con el juego y el instalador cerrados podés guardar
-el registro y retirar únicamente esos intentos. No borres `save` ni tu respaldo.
+prepara el reemplazo aparte y conserva la anterior en `.recovery`. No borres
+`save` ni tu respaldo.
 
-Mods y cheats (experimental): poné cada mod, descomprimido, en su propia carpeta
-dentro de `~/Games/Engage-Recomp/mods/` (la carpeta `mods` de tu instalación):
-mods RomFS (su carpeta `romfs`, o la carpeta `Data` de Cobalt) y parches de código
-para la 2.0.0 (`.ips` de Atmosphere, `.pchtxt` de IPSwitch). Los cheats van en
-`~/Games/Engage-Recomp/cheats.txt` (formato Atmosphere). **F1 → Mods** y
-**F1 → Cheats** los muestran y los encienden o apagan. Los plugins de Cobalt
-(`.nro`) y sus parches XML / de texto aún no son compatibles. Detalles en
-`docs/MODS.md`.
+**Mods, Cobalt y cheats (experimental):** poné cada mod (carpeta o `.zip` de Cobalt)
+dentro de `~/Games/Engage-Recomp/mods/`: mods RomFS (`romfs/` o `Data/`), parches
+de código para la 2.0.0 (`.ips` de Atmosphere, `.pchtxt` de IPSwitch) y mods de Cobalt
+(parches XML/MSBT, `.zip` y plugins `.nro` con Cobalt instalado). Los cheats van en
+`~/Games/Engage-Recomp/cheats.txt` (formato Atmosphere). **F1 → Cheats & Mods** y
+**F1 → Cobalt** permiten activarlos, desactivarlos y recompilar incrementalmente.
+Detalles en [docs/MODS.md](docs/MODS.md).
 
-La versión 0.2.0 corrige una traducción de shaders Maxwell que podía oscurecer
-el pasto durante el impacto de un ataque. El juego prepara en segundo plano los
-shaders y pipelines conocidos. Los recursos nuevos todavía pueden producir
-pausas u omisiones visuales breves durante su primera carga. Elegir 60 FPS no
-garantiza mantenerlos durante toda la campaña. Persisten el color intermitente
-en la cinemática inicial y un bloqueo en Contenido adicional; los DLC no están
-validados de forma completa. Consultá `VALIDATION.md` y `PREVIOUS-VALIDATION.md`.
+## Estado y licencias
+
+El juego prepara shaders y pipelines conocidos durante la instalación y al iniciar;
+los recursos nuevos aún pueden causar pausas breves la primera vez. Elegir 60 FPS no
+garantiza mantenerlos durante toda la campaña. Persisten el color intermitente en la
+cinemática inicial y un bloqueo en Contenido adicional; los DLC no están validados de
+forma completa. Consultá `VALIDATION.md` y `CHANGES.md`.
 
 Código heredado bajo MIT y dependencias con sus licencias propias. `THIRD_PARTY.md`
 y `UPSTREAM.md` detallan autores, referencias y fuentes correspondientes. La

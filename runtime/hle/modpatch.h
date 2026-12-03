@@ -19,8 +19,13 @@ typedef struct {
     int code_bytes;     // bytes it writes into the code (.text: compiled in as instruction variants)
     int data_bytes;     // bytes it writes into data (.rodata / .data: written at load)
     int missing_words;  // instructions of its code not compiled in (NEEDS_REBUILD; for an OFF mod: if switched on)
-    int romfs_files;    // game files it replaces or adds (its romfs/ folder, or Cobalt's Data/ at its root)
-    int cobalt;         // what only Cobalt can do (plugins/*.nro, patches/ - XML / text merging): not supported yet
+    int romfs_files;      // game files it replaces or adds (its romfs/ folder, or Cobalt's Data/ at its root)
+    int cobalt;           // total Cobalt-only items (patches/ + .nro plugins + .zip)
+    int cobalt_patches;   // patches/ folder (XML / MSBT / Lua)
+    int cobalt_plugins;   // .nro plugin files
+    int missing_plugins;  // Cobalt subsdk9 or .nro plugins not yet compiled into engagemods.so
+    bool is_cobalt;       // folder containing Cobalt's exefs/subsdk9
+    bool is_zip;          // .zip mod archive (loaded by Cobalt)
 } ModPatchInfo;
 
 struct Module;

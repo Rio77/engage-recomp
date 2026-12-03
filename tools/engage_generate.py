@@ -11,13 +11,23 @@ def main():
     multiprocessing.freeze_support()
     parser = argparse.ArgumentParser()
     parser.add_argument('--workspace', type=Path, required=True)
-    parser.add_argument('--exefs', type=Path, required=True)
-    parser.add_argument('--hle', type=Path, required=True)
+    parser.add_argument('--exefs', type=Path, default=None)
+    parser.add_argument('--hle', type=Path, default=None)
     parser.add_argument('--cheats', type=Path, default=None)
-    parser.add_argument('--mods', type=Path, default=None)  # <data root>/mods: code mods (tools/modpatch.py)
+    parser.add_argument('--mods', type=Path, default=None)  # <data root>/mods: code mods & Cobalt/plugins
+    parser.add_argument('--cobalt-needs', type=Path, default=None)  # <data root>/cache/cobalt-needs.txt
     parser.add_argument('--update-cheats', action='store_true')
+    parser.add_argument('--modlib-only', action='store_true')
     args = parser.parse_args()
     workspace = args.workspace.resolve()
+    os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
+    if args.modlib_only:
+        import modlib_gen
+        mods_path = args.mods.resolve() if args.mods and args.mods.is_dir() else None
+        modlib_gen.generate_modlib(workspace, mods_path, simd='c')
+        return
+    if not args.exefs or not args.hle:
+        parser.error('--exefs and --hle are required unless --modlib-only is set')
     exefs = args.exefs.resolve(strict=True)
     hle = args.hle.resolve(strict=True)
     cheats_path = str(args.cheats.resolve()) if args.cheats else os.devnull
@@ -27,7 +37,11 @@ def main():
         os.environ['LARECOMP_MODS'] = mods_dir
     else:
         os.environ.pop('LARECOMP_MODS', None)
-    os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
+    cobalt_needs = str(args.cobalt_needs.resolve()) if args.cobalt_needs and args.cobalt_needs.is_file() else None
+    if cobalt_needs:
+        os.environ['LARECOMP_COBALT_NEEDS'] = cobalt_needs
+    else:
+        os.environ.pop('LARECOMP_COBALT_NEEDS', None)
     # Preflight every module before generating any output.
     from nso import Nso
     if not args.update_cheats:
@@ -40,7 +54,7 @@ def main():
     try:
         if args.update_cheats:
             dirty = gen.update_main_chunks(str(exefs / 'main'), str(workspace / 'generated/main'), cheats_path, simd='c',
-                                          mods_dir=mods_dir)
+                                          mods_dir=mods_dir, cobalt_needs=cobalt_needs)
             if dirty is not None:
                 (workspace / 'dirty_chunks.txt').write_text('\n'.join(dirty) + ('\n' if dirty else ''))
                 if dirty:
@@ -76,8 +90,13 @@ def main():
         _m = _Mod('main', str(exefs / 'main'), 0x7000000000, 'c')
         gen.VARIANTS.clear()
         gen.VARIANTS.update((a, ('rando_word', ws)) for a, ws in gen.RANDO_CODE.items())
-        for off, ws in gen.main_variants(_m, cheats_path, mods_dir).items():
+        for off, ws in gen.main_variants(_m, cheats_path, mods_dir, cobalt_needs=cobalt_needs).items():
             gen.VARIANTS[off] = ('cheat_word', ws)
+        gen.HOOK_POINTS.clear()
+        gen.INLINE_HOOKS.clear()
+        _d, _ind, _inl = gen._cobalt_hook_sets(_m, mods_dir=mods_dir, cobalt_needs=cobalt_needs)
+        gen.HOOK_POINTS.update(_d)
+        gen.INLINE_HOOKS.update(_inl)
         import patch_sdk_unwind
         sys.argv = ['patch-sdk', str(workspace / 'generated/sdk')]
         patch_sdk_unwind.main()
