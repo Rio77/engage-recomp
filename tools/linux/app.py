@@ -472,7 +472,7 @@ def prepare_shaders_step(root: Path, app_path: Path | None = None, interactive: 
 
 
 def prepare_shaders_cli(args):
-    installation = Installation(args.root or default_root())
+    installation = Installation(args.root or default_root(), app_dirs=not launcher_data())
     app_arg = os.environ.get('APPIMAGE') or args.appimage
     app_path = Path(app_arg).resolve() if app_arg else None
     with installation.lock():
@@ -663,7 +663,7 @@ def prepare(args):
     """Windowless setup step (RecompLauncher's `prepare`): copy the player's ExeFS and RomFS into <root>/extracted and
     build the game library there. No dialogs and no AppImage needed. With extracted/ already there (a new release),
     it rebuilds from that and needs no copy."""
-    installation = Installation(args.root or default_root())
+    installation = Installation(args.root or default_root(), app_dirs=not launcher_data())
     root = installation.root
     extracted = root / 'extracted'
     log = root / 'installation.log'
@@ -856,12 +856,12 @@ def main():
                 shutil.copy2(output.with_suffix('.so.cheats'), staged / 'engagegame.so.cheats')
         return
     if args.rebuild_worker:
-        _run_rebuild_worker(Installation(args.root or default_root()))
+        _run_rebuild_worker(Installation(args.root or default_root(), app_dirs=not launcher_data()))
         return
     if args.prepare_shaders: return prepare_shaders_cli(args)
     if args.prepare: return prepare(args)
     if args.rebuild:
-        installation = Installation(args.root or default_root())
+        installation = Installation(args.root or default_root(), app_dirs=not launcher_data())
         with installation.lock():
             installation.recover()
             rebuild_gamelib(installation, interactive=not args.noninteractive)
@@ -872,7 +872,7 @@ def main():
             sys.exit('Set Engage Recomp up with Easy Setup in RecompLauncher first.')
         args.play = True
     if args.install or not (args.play or args.settings): return install(args)
-    installation = Installation(args.root or default_root())
+    installation = Installation(args.root or default_root(), app_dirs=not launcher_data())
     with installation.lock() as lock_fd:
         installation.recover()
         if args.settings:

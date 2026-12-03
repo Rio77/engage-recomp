@@ -76,7 +76,7 @@ def sync_tree(root):
 
 
 class Installation:
-    def __init__(self, root):
+    def __init__(self, root, app_dirs=True):
         root = Path(root).expanduser()
         if root.is_symlink():
             raise InstallError('The installation folder must not be a symbolic link.')
@@ -84,7 +84,8 @@ class Installation:
         if self.root == Path('/') or self.root == Path.home().resolve():
             raise InstallError('Choose a dedicated Engage installation folder.')
         self.root.mkdir(parents=True, exist_ok=True)
-        for name in ('apps', 'Amiibo', 'runtime', '.installer-work', '.recovery'):
+        # app_dirs False: no apps/ or runtime/ (RecompLauncher runs the unpacked application and keeps no AppImage copy).
+        for name in (('apps', 'runtime') if app_dirs else ()) + ('Amiibo', '.installer-work', '.recovery'):
             p = self.root / name
             if p.is_symlink():
                 raise InstallError(f'Unsafe installation folder: {name}')
