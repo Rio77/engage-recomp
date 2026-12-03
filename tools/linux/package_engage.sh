@@ -31,6 +31,7 @@ for path in root.rglob('__pycache__'):
     shutil.rmtree(path)
 PY
 cp tools/linux/Engage-AppRun "$A/AppRun"
+cp recomplauncher.json "$A/recomplauncher.json"
 chmod +x "$A/AppRun"
 cp docs/icon/engage.png "$A/engage-recomp.png"
 ln -sf engage-recomp.png "$A/.DirIcon"

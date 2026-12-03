@@ -35,7 +35,7 @@ def main():
         for name in ('Install.sh', 'Install.desktop', 'run_appimage.py'):
             shutil.copy2(ROOT / 'tools/linux' / name, kit / name)
         for name in ('README.md', 'LEEME.md', 'LICENSE', 'THIRD_PARTY.md', 'UPSTREAM.md',
-                     'VALIDATION.md', 'PREVIOUS-VALIDATION.md', 'CHANGES.md'):
+                     'VALIDATION.md', 'PREVIOUS-VALIDATION.md', 'CHANGES.md', 'recomplauncher.json'):
             shutil.copy2(ROOT / name, kit / name)
         shutil.copy2(ROOT / 'docs/icon/engage.png', kit / 'engage.png')
         (kit / 'docs').mkdir()
@@ -46,6 +46,9 @@ def main():
         checksums(kit)
         with tarfile.open(OUT / (VERSION + '-installer-linux-x86_64.tar.gz'), 'w:gz') as archive:
             archive.add(kit, arcname=kit.name)
+        # The same folder as the AppImage, for RecompLauncher and anyone who wants a plain folder (recomplauncher.json on top).
+        with tarfile.open(OUT / (VERSION + '-linux-x86_64.tar.gz'), 'w:gz') as archive:
+            archive.add(BASE / 'Engage.AppDir', arcname=VERSION + '-linux-x86_64')
         sources = temporary / (VERSION + '-corresponding-sources')
         project = sources / 'project'
         project.mkdir(parents=True)
@@ -62,7 +65,7 @@ def main():
         checksums(sources)
         with tarfile.open(OUT / (sources.name + '.tar.gz'), 'w:gz') as archive:
             archive.add(sources, arcname=sources.name)
-    assets = [image, OUT / (VERSION + '-installer-linux-x86_64.tar.gz'), OUT / (VERSION + '-corresponding-sources.tar.gz')]
+    assets = [image, OUT / (VERSION + '-installer-linux-x86_64.tar.gz'), OUT / (VERSION + '-linux-x86_64.tar.gz'), OUT / (VERSION + '-corresponding-sources.tar.gz')]
     (OUT / 'SHA256SUMS').write_text(''.join(sha(p) + '  ' + p.name + '\n' for p in assets))
     print((OUT / 'SHA256SUMS').read_text())
 
