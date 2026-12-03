@@ -868,7 +868,7 @@ def main():
         return
     if launcher_data() and not (args.install or args.play or args.settings):
         # Started by RecompLauncher without arguments: play a finished setup, never run the AppImage installer.
-        if not ((args.root or default_root()) / 'extracted/engagegame.so').is_file():
+        if not _is_built(args.root or default_root()):
             sys.exit('Set Engage Recomp up with Easy Setup in RecompLauncher first.')
         args.play = True
     if args.install or not (args.play or args.settings): return install(args)
