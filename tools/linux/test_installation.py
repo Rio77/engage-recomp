@@ -61,6 +61,28 @@ class Transactions(unittest.TestCase):
                     inst.recover()
                     self.assertIn((inst.root / 'extracted/value').read_text(), ('old', 'new'))
                     self.assertFalse(inst.journal.exists())
+    def test_build_without_stored_app(self):
+        # The windowless setup step (RecompLauncher, unpacked) commits with no AppImage copy.
+        for point in (None, 'prepared', 'old-moved', 'new-moved', 'manifest-written'):
+            with self.subTest(point=point), tempfile.TemporaryDirectory() as temp:
+                inst = Installation(Path(temp) / 'root')
+                with inst.lock():
+                    (inst.root / 'extracted').mkdir()
+                    (inst.root / 'extracted/value').write_text('old')
+                    token, work = inst.workspace()
+                    (work / 'data/extracted').mkdir()
+                    (work / 'data/extracted/value').write_text('new')
+                    def fail(where):
+                        if where == point: raise RuntimeError('simulated interruption')
+                    if point is None:
+                        inst.commit(token, None, 'test', fail)
+                        self.assertEqual((inst.root / 'extracted/value').read_text(), 'new')
+                    else:
+                        with self.assertRaises(RuntimeError): inst.commit(token, None, 'test', fail)
+                        inst.recover()
+                        self.assertIn((inst.root / 'extracted/value').read_text(), ('old', 'new'))
+                    self.assertFalse(inst.journal.exists())
+                    self.assertEqual(list((inst.root / 'apps').iterdir()), [])
     def test_invalid_app_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
             inst = Installation(Path(temp) / 'root')

@@ -215,9 +215,12 @@ class Installation:
         staged = work / 'data' / 'extracted'
         if staged.is_symlink() or not staged.is_dir() or not staged.resolve().is_relative_to(work.resolve()):
             raise InstallError('The prepared game files are missing.')
-        app = self.root / 'apps' / (app_hash + '.AppImage')
-        if not re.fullmatch('[0-9a-f]{64}', app_hash) or app.is_symlink() or digest(app) != app_hash:
-            raise InstallError('The prepared application could not be verified.')
+        # app_hash None: a build made by the windowless setup step from the unpacked application (RecompLauncher),
+        # which keeps no AppImage copy.
+        if app_hash is not None:
+            app = self.root / 'apps' / (app_hash + '.AppImage')
+            if not re.fullmatch('[0-9a-f]{64}', app_hash) or app.is_symlink() or digest(app) != app_hash:
+                raise InstallError('The prepared application could not be verified.')
         # User mods are separate from the original files and are retained on reinstall.
         if (current / 'mods').exists():
             if (staged / 'mods').exists():
@@ -275,12 +278,16 @@ class Installation:
             raise InstallError('Unsupported installation recovery record.')
         work, backup, current = self._paths(record['token'])
         app_hash = record.get('app_sha256', '')
-        if not re.fullmatch('[0-9a-f]{64}', app_hash):
+        if app_hash is None:  # (a build with no stored AppImage, see commit)
+            stored = True
+        elif not re.fullmatch('[0-9a-f]{64}', app_hash):
             raise InstallError('Invalid application in the recovery record.')
-        app = self.root / 'apps' / (app_hash + '.AppImage')
+        else:
+            app = self.root / 'apps' / (app_hash + '.AppImage')
+            stored = app.is_file() and not app.is_symlink() and digest(app) == app_hash
         marker = current / '.install-id'
         is_new = marker.is_file() and not marker.is_symlink() and marker.read_text(encoding='ascii') == record['token']
-        if is_new and app.is_file() and not app.is_symlink() and digest(app) == app_hash:
+        if is_new and stored:
             atomic_json(self.root / 'current.json', {k: v for k, v in record.items() if k != 'previous'})
             result = 'completed'
         elif is_new and backup.is_dir():

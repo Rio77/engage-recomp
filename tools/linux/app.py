@@ -27,9 +27,21 @@ BUNDLE = Path(__file__).resolve().parents[2] / 'bin'
 ES = os.environ.get('LANG', '').startswith('es')
 SHADER_CACHE_RESERVE = 512 * 1024**2
 MAX_SHADER_CRASH_RETRIES = 3
+# Written by --prepare once a build has finished (removed before it starts one), so a cut-off build never looks done.
+BUILD_MARKER = 'engage-build.json'
 
 
 def tr(es, en): return es if ES else en
+
+
+def launcher_data():
+    """RecompLauncher's {data} folder when it started us (RECOMPLAUNCHER=1), else None."""
+    data = os.environ.get('RECOMPLAUNCHER_DATA')
+    return Path(data) if os.environ.get('RECOMPLAUNCHER') == '1' and data else None
+
+
+def default_root():
+    return launcher_data() or Path.home() / 'Games/Engage-Recomp'
 
 
 def dialog(*args, title='Engage Recomp'):
@@ -460,7 +472,7 @@ def prepare_shaders_step(root: Path, app_path: Path | None = None, interactive: 
 
 
 def prepare_shaders_cli(args):
-    installation = Installation(args.root or Path.home() / 'Games/Engage-Recomp')
+    installation = Installation(args.root or default_root())
     app_arg = os.environ.get('APPIMAGE') or args.appimage
     app_path = Path(app_arg).resolve() if app_arg else None
     with installation.lock():
@@ -471,7 +483,7 @@ def prepare_shaders_cli(args):
         current = installation.root / 'current.json'
         if app_path is None and current.is_file():
             info = json.loads(current.read_text(encoding='utf-8'))
-            cand = installation.root / 'apps' / (info.get('app_sha256', '') + '.AppImage')
+            cand = installation.root / 'apps' / ((info.get('app_sha256') or '') + '.AppImage')
             if cand.is_file():
                 app_path = cand
         status = prepare_shaders_step(
@@ -488,7 +500,7 @@ def prepare_shaders_cli(args):
 
 
 def install(args):
-    root = args.root or Path.home() / 'Games/Engage-Recomp'
+    root = args.root or default_root()
     if not args.exefs:
         result = dialog('--inputbox', tr('Carpeta de instalación', 'Installation folder'), root)
         if result.returncode: return
@@ -602,6 +614,125 @@ def install(args):
                 'Installation complete. Add Engage-Recomp.sh to Steam as a non-Steam game. ') + str(installation.root))
 
 
+def progress(fraction, text):
+    print(f'progress {fraction:.3f} {text}', flush=True)
+
+
+def _run_prepare_worker(command, log, start, end):
+    """Run a builder in its own session for --prepare: log its lines, echo them, and turn them into progress lines."""
+    total = done = 0
+    with log.open('a', encoding='utf-8') as stream:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                   errors='replace', start_new_session=True)
+        try:
+            for line in process.stdout:
+                stream.write(line)
+                stream.flush()
+                line = line.strip()
+                units = re.match(r'Compiling (\d+) units', line)
+                if units:
+                    total = int(units[1])
+                    progress(start + (end - start) * 0.1, line)
+                elif total and line.startswith('Compiling '):
+                    done += 1
+                    progress(start + (end - start) * (0.1 + 0.9 * min(done, total) / total), line)
+                elif line:
+                    print(line, flush=True)
+            if process.wait():
+                raise RuntimeError('The build stopped with code ' + str(process.returncode) + '. See ' + str(log))
+        finally:
+            if process.poll() is None:
+                stop_session(process)
+
+
+def _write_build_marker(root: Path):
+    atomic_json(root / BUILD_MARKER, {'format': 1, 'gamelib': GAMELIB_ID, 'version': VERSION})
+
+
+def _is_built(root: Path):
+    extracted = root / 'extracted'
+    try:
+        marker = json.loads((root / BUILD_MARKER).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(marker, dict) and marker.get('gamelib') == GAMELIB_ID
+            and reusable_gamelib(extracted / 'engagegame.so') and (extracted / 'romfs').is_dir())
+
+
+def prepare(args):
+    """Windowless setup step (RecompLauncher's `prepare`): copy the player's ExeFS and RomFS into <root>/extracted and
+    build the game library there. No dialogs and no AppImage needed. With extracted/ already there (a new release),
+    it rebuilds from that and needs no copy."""
+    installation = Installation(args.root or default_root())
+    root = installation.root
+    extracted = root / 'extracted'
+    log = root / 'installation.log'
+    with installation.lock():
+        installation.recover()
+        # A cancelled run is ended with its whole process tree, so nothing of it cleans up after itself. This run
+        # holds the lock, so whatever is left in the work folder is from such a run.
+        for leftover in (root / '.installer-work').iterdir():
+            if leftover.is_dir() and not leftover.is_symlink(): shutil.rmtree(leftover)
+            else: leftover.unlink()
+        if _is_built(root):
+            progress(1, 'Already built')
+            return
+        (root / BUILD_MARKER).unlink(missing_ok=True)
+        if (extracted / 'exefs/main').is_file() and (extracted / 'romfs').is_dir():
+            if not reusable_gamelib(extracted / 'engagegame.so'):
+                progress(0.05, 'Building the game library from the files kept in ' + str(extracted))
+                _run_prepare_worker([sys.executable, str(Path(__file__).resolve()), '--rebuild-worker',
+                                     '--root', str(root)], root / 'rebuild.log', 0.05, 0.95)
+                if not reusable_gamelib(extracted / 'engagegame.so'):
+                    raise RuntimeError('The build did not produce a compatible library. See ' + str(root / 'rebuild.log'))
+            _write_build_marker(root)
+            progress(1, 'Ready to play')
+            return
+        game = args.game
+        if not game or not game.is_dir():
+            print('wrong-input game Choose your Fire Emblem Engage folder: the one with exefs and romfs, '
+                  'with the 2.0.0 update applied.', flush=True)
+            sys.exit(1)
+        game = game.resolve()
+        exefs, romfs = game / 'exefs', game / 'romfs'
+        progress(0, 'Checking your game files')
+        try:
+            base_bytes = validate(exefs, romfs)
+        except (OSError, ValueError) as error:
+            print('wrong-input game This is not Fire Emblem Engage with the 2.0.0 update applied, or exefs or romfs '
+                  'is missing (' + str(error) + ').', flush=True)
+            sys.exit(1)
+        if root.is_relative_to(game) or game.is_relative_to(root):
+            print('wrong-input game Your game folder must be outside the game\'s own folder.', flush=True)
+            sys.exit(1)
+        required = base_bytes + 8 * 1024**3
+        free = shutil.disk_usage(root).free
+        if free < required:
+            print(f'Not enough free space in {root}: the setup copies your game files and compiles them, and needs '
+                  f'{required / 1024**3:.1f} GiB ({free / 1024**3:.1f} GiB free). Free some up and press Set Up again.',
+                  flush=True)
+            sys.exit(1)
+        token, workspace = installation.workspace()
+        (workspace / 'data/extracted').mkdir()
+        log.write_text('')
+        command = [sys.executable, str(Path(__file__).resolve()), '--worker', str(workspace),
+                   '--exefs', str(exefs), '--romfs', str(romfs)]
+        cheats_file, mods_dir = root / 'cheats.txt', root / 'mods'
+        if cheats_file.is_file(): command += ['--cheats', str(cheats_file)]
+        if mods_dir.is_dir(): command += ['--mods', str(mods_dir)]
+        progress(0.02, 'Copying your game files')
+        _run_prepare_worker(command, log, 0.02, 0.95)
+        progress(0.96, 'Installing the build')
+        backup = installation.commit(token, None, VERSION)
+        if backup: shutil.rmtree(backup)  # (the game files it replaced; saves and settings are not in extracted/)
+        compile_dir = workspace / 'compile'
+        if compile_dir.is_dir():
+            save_incremental_cache(compile_dir, root / 'cache/gamelib-build')
+        installation.cleanup_workspace(token)
+        _write_build_marker(root)
+        progress(1, 'Ready to play')
+
+
 def _atomic_copy(src: Path, dst: Path):
     tmp = dst.with_name(dst.name + '.tmp')
     with src.open('rb') as sf, tmp.open('wb') as df:
@@ -687,9 +818,9 @@ def rebuild_gamelib(installation: Installation, interactive: bool = True, *, lau
 
 def main():
     parser = argparse.ArgumentParser()
-    for flag in ('install', 'play', 'settings', 'prepare-shaders', 'no-shaders', 'force', 'noninteractive', 'no-dlc', 'rebuild', 'rebuild-worker'):
+    for flag in ('install', 'play', 'settings', 'prepare-shaders', 'no-shaders', 'force', 'noninteractive', 'no-dlc', 'rebuild', 'rebuild-worker', 'prepare'):
         parser.add_argument('--' + flag, action='store_true')
-    for flag in ('root', 'exefs', 'romfs', 'dlc', 'worker', 'appimage', 'reuse-gamelib', 'cheats', 'mods'):
+    for flag in ('root', 'exefs', 'romfs', 'dlc', 'worker', 'appimage', 'reuse-gamelib', 'cheats', 'mods', 'game'):
         parser.add_argument('--' + flag, type=Path)
     args = parser.parse_args()
     if args.dlc and args.no_dlc: parser.error('--dlc and --no-dlc are mutually exclusive')
@@ -720,17 +851,23 @@ def main():
                 shutil.copy2(output.with_suffix('.so.cheats'), staged / 'engagegame.so.cheats')
         return
     if args.rebuild_worker:
-        _run_rebuild_worker(Installation(args.root or Path.home() / 'Games/Engage-Recomp'))
+        _run_rebuild_worker(Installation(args.root or default_root()))
         return
     if args.prepare_shaders: return prepare_shaders_cli(args)
+    if args.prepare: return prepare(args)
     if args.rebuild:
-        installation = Installation(args.root or Path.home() / 'Games/Engage-Recomp')
+        installation = Installation(args.root or default_root())
         with installation.lock():
             installation.recover()
             rebuild_gamelib(installation, interactive=not args.noninteractive)
         return
+    if launcher_data() and not (args.install or args.play or args.settings):
+        # Started by RecompLauncher without arguments: play a finished setup, never run the AppImage installer.
+        if not ((args.root or default_root()) / 'extracted/engagegame.so').is_file():
+            sys.exit('Set Engage Recomp up with Easy Setup in RecompLauncher first.')
+        args.play = True
     if args.install or not (args.play or args.settings): return install(args)
-    installation = Installation(args.root or Path.home() / 'Games/Engage-Recomp')
+    installation = Installation(args.root or default_root())
     with installation.lock() as lock_fd:
         installation.recover()
         if args.settings:
@@ -825,5 +962,6 @@ if __name__ == '__main__':
     except KeyboardInterrupt: sys.exit(130)
     except Exception as error:
         traceback.print_exc()
-        if '--noninteractive' not in sys.argv and '--worker' not in sys.argv and '--rebuild-worker' not in sys.argv: dialog('--error', str(error))
+        if '--prepare' in sys.argv: print(error, flush=True)  # windowless: the reason as the last line, no dialog
+        elif '--noninteractive' not in sys.argv and '--worker' not in sys.argv and '--rebuild-worker' not in sys.argv: dialog('--error', str(error))
         sys.exit(1)
