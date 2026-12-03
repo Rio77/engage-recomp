@@ -721,7 +721,11 @@ def prepare(args):
         if cheats_file.is_file(): command += ['--cheats', str(cheats_file)]
         if mods_dir.is_dir(): command += ['--mods', str(mods_dir)]
         progress(0.02, 'Copying your game files')
-        _run_prepare_worker(command, log, 0.02, 0.95)
+        try:
+            _run_prepare_worker(command, log, 0.02, 0.95)
+        except BaseException:
+            installation.cleanup_workspace(token)  # (a copy of the game files; the log stays)
+            raise
         progress(0.96, 'Installing the build')
         backup = installation.commit(token, None, VERSION)
         if backup: shutil.rmtree(backup)  # (the game files it replaced; saves and settings are not in extracted/)
