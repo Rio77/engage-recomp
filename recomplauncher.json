@@ -1,0 +1,35 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Engage Recomp",
+  "repo": "Rio77/engage-recomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your Fire Emblem Engage with the 2.0.0 update applied: the folder that holds its extracted exefs and romfs.",
+      "help": "Update-only files are not enough. Encrypted NSP, XCI and NCA files are not accepted yet.",
+      "formats": [{ "type": "folder" }],
+      "check": { "nup_build_id": "8c08b9719e085f91847b5e0f935d9488" }
+    }
+  ],
+  "start": {
+    "program": ["Engage-Recomp-linux-x86_64.AppImage", "AppRun"],
+    "args": ["--play", "--root", "{data}"]
+  },
+  "prepare": {
+    "program": ["Engage-Recomp-linux-x86_64.AppImage", "AppRun"],
+    "args": ["--prepare", "--root", "{data}", "--game={input:game}"],
+    "label": "Copies your game files and compiles the game library (can take an hour or more)",
+    "done": ["{data}/engage-build.json"],
+    "keeps_copy": true
+  },
+  "folders": {
+    "game": [{ "path": "{data}/extracted" }],
+    "logs": [{ "path": "{data}" }],
+    "mods": [{ "path": "{data}/mods" }]
+  },
+  "saves": ["{data}/save", "{data}/fe3hrecomp.ini"],
+  "system": {
+    "linux": { "glibc": "2.35", "graphics": { "vulkan": "1.3" } }
+  }
+}
