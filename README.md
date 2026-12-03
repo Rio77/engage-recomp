@@ -4,6 +4,8 @@
 
 # Engage Recomp
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 Experimental native Linux recompilation of **Fire Emblem Engage 2.0.0**, aimed
 at Steam Deck. Version **0.2.0** uses static
 ARM64-to-C translation and a Vulkan runtime derived from
@@ -29,6 +31,10 @@ recompiled game library, saves or shader cache are distributed.
    Steam artwork if desired. Choose 30 or 60 FPS while playing in **F1 → Video → Frame rate**.
    You can also re-run offline shader preparation anytime after an AppImage or GPU driver update via
    `Engage-Recomp-<ver>.AppImage --prepare-shaders --root ~/Games/Engage-Recomp` (or pass `--no-shaders` during installation to skip it).
+
+In [RecompLauncher](https://recomplauncher.com), Easy Setup asks for the folder that holds
+your `exefs` and `romfs`, builds the game in its own data folder (`recompdata`, where
+saves, settings and logs go too) with no installer window, and Play starts it.
 
 DLC imports accept `<title-id>/romfs/...` or `<title-id>/...` (direct extracted
 RomFS payload). Select the parent folder containing the Engage DLC title IDs.
@@ -86,7 +92,9 @@ licenses, including the generator's Unicorn GPLv2 component. Preserve all notice
 
 Release maintainers can export the tracked project with `git archive` and pass
 that source-only TAR.GZ to `python3 tools/linux/release_kit.py` after building the
-AppImage. It assembles the installer, corresponding-source bundle and checksums;
+AppImage. It assembles the installer, a plain Linux tarball of the same folder as the
+AppImage (for RecompLauncher), the corresponding-source bundle and checksums; upload the
+AppImage and that tarball with each release too;
 private game build directories must never be used as the source export.
 
 The application icon was supplied by the maintainer; the MIT code license does
