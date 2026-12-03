@@ -688,7 +688,7 @@ def prepare(args):
             _write_build_marker(root)
             progress(1, 'Ready to play')
             return
-        game = args.game
+        game = Path(args.game) if args.game else None
         if not game or not game.is_dir():
             print('wrong-input game Choose your Fire Emblem Engage folder: the one with exefs and romfs, '
                   'with the 2.0.0 update applied.', flush=True)
@@ -824,8 +824,9 @@ def main():
     parser = argparse.ArgumentParser()
     for flag in ('install', 'play', 'settings', 'prepare-shaders', 'no-shaders', 'force', 'noninteractive', 'no-dlc', 'rebuild', 'rebuild-worker', 'prepare'):
         parser.add_argument('--' + flag, action='store_true')
-    for flag in ('root', 'exefs', 'romfs', 'dlc', 'worker', 'appimage', 'reuse-gamelib', 'cheats', 'mods', 'game'):
+    for flag in ('root', 'exefs', 'romfs', 'dlc', 'worker', 'appimage', 'reuse-gamelib', 'cheats', 'mods'):
         parser.add_argument('--' + flag, type=Path)
+    parser.add_argument('--game')  # (a string: an empty --game= is no folder, where Path('') would be the working one)
     args = parser.parse_args()
     if args.dlc and args.no_dlc: parser.error('--dlc and --no-dlc are mutually exclusive')
     if args.worker:
