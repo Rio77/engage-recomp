@@ -28,7 +28,7 @@
     "logs": [{ "path": "{data}" }],
     "mods": [{ "path": "{data}/mods" }]
   },
-  "saves": ["{data}/save", "{data}/fe3hrecomp.ini"],
+  "saves": ["{data}/save", "{data}/fe3hrecomp.ini", "{data}/Amiibo"],
   "system": {
     "linux": { "glibc": "2.35", "graphics": { "vulkan": "1.3" } }
   }
