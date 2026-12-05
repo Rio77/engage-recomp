@@ -13,7 +13,10 @@
 // hooked (an indirect call) so that, should anything call it, it is logged and plays only with vibration on.
 //
 // Everything stops while the in-game menu has the controls, on a reboot, and when the setting is off.
+// Hit pulses gain +0.2 s when ENGAGE_RUMBLE_LONG != 0 (intensity stays unchanged: Normal 150 % and Strong 200 %
+// already saturate low-motor output at 65535 on landed hits and Strong's high motor saturates before +15 %).
 // A/B: ENGAGE_RUMBLE=0 leaves vibration out whatever the setting (the game's values are dropped as before).
+// ENGAGE_RUMBLE_LONG=0 restores the original hit pulse lengths (250 ms / 180 ms).
 // ENGAGE_RUMBLE_LOG=1 logs every sound event, hit and the first game values (to tune and to check what the game sends).
 #include <SDL3/SDL.h>
 #include <pthread.h>
@@ -44,6 +47,11 @@ static bool rumble_allowed(void) {
 static bool rumble_log(void) {
     if (log_on < 0) { const char *e = getenv("ENGAGE_RUMBLE_LOG"); log_on = e && atoi(e) != 0; }
     return log_on;
+}
+static float rumble_hit_extra_s(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("ENGAGE_RUMBLE_LONG"); on = !e || atoi(e) != 0; }
+    return on ? 0.20f : 0.0f;
 }
 
 static double now_s(void) {
@@ -125,6 +133,7 @@ static void attack_hit_callback(Cpu *c) {
     float lo = 0, hi = 0, len = 0;
     if (!dropped && (phase & 0x8)) lo = 0.75f, hi = 0.45f, len = 0.25f;            // a hit lands
     else if (!dropped && (phase & 0x104)) lo = 0.35f, hi = 0.25f, len = 0.18f;   // guarded
+    if (len > 0) len += rumble_hit_extra_s();
     double t = now_s();
     if (rumble_log())
         LOG("[rumble] t=%.3f hit phase %#x%s -> pulse %.2f/%.2f %.0f ms\n", t, phase, dropped ? " (dropped dummy)" : "",

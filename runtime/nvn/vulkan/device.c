@@ -711,6 +711,7 @@ void vk_frame_end(const char *shot_path) {
     if (!cur_frame.ok) return;
     VkCommandBuffer cb = vk_cmd();
     vkCmdEndRendering(cb);
+    vk_gpuprof_mark_end(cb);
     VkSpan shot = {0};
     if (shot_path) save_window_image(cb, &shot);
     image_barrier_exact(cb, g_vk.sc_images[cur_frame.image], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
@@ -1025,6 +1026,8 @@ static void quick_exit_handler(void) {
 }
 
 void vk_shutdown_headless(void) {
+    extern void vk_astc_gpu_reset(void);
+    vk_astc_gpu_reset();
     if (g_vk.dev) {
         vkDeviceWaitIdle(g_vk.dev);
         if (g_vk.pool) vkDestroyCommandPool(g_vk.dev, g_vk.pool, NULL);

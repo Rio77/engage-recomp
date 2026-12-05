@@ -239,7 +239,12 @@ static void cq_resolve(int i) {  // (cq_lock held) submission slot i is done: it
     q->n = 0;
 }
 
+static uint64_t g_last_gpu_buf_copy_seq;
+
 static void cq_resolve_done(uint64_t done) {  // every slot whose submission is done
+    uint64_t last = __atomic_load_n(&g_last_gpu_buf_copy_seq, __ATOMIC_ACQUIRE);
+    if (last && done >= last)
+        __atomic_compare_exchange_n(&g_last_gpu_buf_copy_seq, &last, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
     pthread_mutex_lock(&cq_lock);
     for (int i = 0; i < SUBS; i++) if (cq[i].n && cq[i].seq <= done) cq_resolve(i);
     pthread_mutex_unlock(&cq_lock);
@@ -440,6 +445,9 @@ static void gp_mark(VkCommandBuffer cb, const char *fmt, ...) {
     gp_draws[gp_n] = 0;
     gp_n++;
 }
+void vk_gpuprof_mark_end(VkCommandBuffer cb) {
+    if (g_gpuprof_frame) gp_mark(cb, "(present end)");
+}
 void renderer_flush(void);
 void vk_gpuprof_report(void) {
     if (!gp_n) return;
@@ -477,6 +485,8 @@ void vk_gpuprof_report(void) {
 }
 
 static void flush_pending_clears(void);
+
+static void alias_collect_dead(bool force);
 
 // Submit the pending work (if any). wait/signal: binary semaphores for presentation (may be null).
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra) {
@@ -536,6 +546,7 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
     __atomic_fetch_add(&cum_submits, 1, __ATOMIC_RELAXED);
     ring_retire();
     vk_collect_dead();
+    alias_collect_dead(false);
 }
 
 // One guest thread at a time in the backend. Every NVN queue submits on the guest thread that owns it, and Three Houses
@@ -847,6 +858,7 @@ void renderer_sync(void) {
     pthread_mutex_unlock(&seq_lock);
     wait_why = "QueueFinish / sync all";
     vk_wait_seq(s);
+    alias_collect_dead(true);
 }
 
 uint64_t renderer_fence_seq(void) {
@@ -912,10 +924,10 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
     for (;;) {
         if (s->cur_pool == s->npools) {
             if (s->npools == 16) FATAL("descriptor pools exhausted\n");
-            VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32768}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096},
+            VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32768}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192},
                                             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768},
                                             {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1024},
-                                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024}};
+                                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4096}};
             VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192,
                                              .poolSizeCount = (uint32_t)(sizeof sizes / sizeof *sizes), .pPoolSizes = sizes};
             VK_CHECK(vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &s->pools[s->npools++]));
@@ -1147,6 +1159,23 @@ static uint32_t gcopy_list_gen = 1;  // bumped at list boundaries / UBO updates 
 static void guest_copy_flush(void) { gcopy_list_gen++; }
 static void guest_copy_hard_reset(void) { gcopy_gen++; gcopy_list_gen = 1; }
 int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
+void vk_sync_gpu_buf_writes(uint64_t addr, uint64_t size) {
+    uint64_t last = __atomic_load_n(&g_last_gpu_buf_copy_seq, __ATOMIC_ACQUIRE);
+    if (!last || !addr || !size) return;
+    uint64_t seq = copy_hazard_write_seq(addr, size);
+    if (!seq) return;
+    uint64_t done = vk_completed_seq();
+    if (done >= last) {
+        __atomic_compare_exchange_n(&g_last_gpu_buf_copy_seq, &last, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        return;
+    }
+    if (done >= seq) return;
+    if (seq >= vk_pending_seq()) renderer_submit_now();
+    copy_hazard_promote(addr, size, vk_frame_counter());
+    wait_why = "read back GPU buffer copy";
+    vk_wait_seq(seq);
+}
+
 static VkSpan guest_copy(uint64_t addr, uint64_t size) {
     if (!size) size = 16;
     if (!addr) {
@@ -1154,6 +1183,7 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size) {
         memset(z.ptr, 0, size);
         return z;
     }
+    vk_sync_gpu_buf_writes(addr, size);
     bool persist = ubo_persist_on();
     bool watch = persist && ubo_watch_on();
     uint64_t seq = vk_pending_seq() + (gcopy_gen << 40), h = (addr * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full);
@@ -1593,6 +1623,8 @@ void vk_prof_frame(uint64_t frame, uint64_t present_ns) {
     last_t = now; l_exec = cum_exec; l_wait = cur_wait; l_draws = cum_draws; l_subs = cum_submits;
 }
 
+static uint64_t prof_copy_hazard_hits, prof_copy_hazard_bytes;
+
 const char *renderer_stats(void) {
     static int dumps;
     if (dumps++ < 3) {
@@ -1677,8 +1709,11 @@ const char *renderer_stats(void) {
             prof_vc_hits = prof_vc_bypass = prof_vc_copied = prof_vc_queries = prof_vc_scan_pages = prof_vc_scan_ns = 0;
             extern uint64_t prof_tex_watch_skips;
             n = strlen(stats_text);
-            snprintf(stats_text + n, sizeof stats_text - n, " | tex unwritten %llu", (unsigned long long)prof_tex_watch_skips);
+            snprintf(stats_text + n, sizeof stats_text - n, " | tex unwritten %llu | hazard %llu (%.1f MB)",
+                     (unsigned long long)prof_tex_watch_skips, (unsigned long long)prof_copy_hazard_hits,
+                     prof_copy_hazard_bytes / 1048576.0);
             prof_tex_watch_skips = 0;
+            prof_copy_hazard_hits = prof_copy_hazard_bytes = 0;
         }
         pthread_mutex_lock(&wait_tab_lock);
         for (int i = 0; i < 12 && wait_tab[i].why; i++) {
@@ -2495,6 +2530,27 @@ static uint32_t buffer_texture_mask(int stage, const ShaderInfo *si) {
 static Prog *warm_find(NvnProgram *np, const ShaderKey *vkey, const ShaderKey *fkey);
 static void warm_start(void);
 static uint64_t program_key(NvnProgram *np, const ShaderKey *vkey, const ShaderKey *fkey) {
+    static int fast = -1;
+    if (__builtin_expect(fast < 0, 0)) {
+        const char *e = getenv("ENGAGE_FAST_PROG_HASH");
+        fast = (!e || atoi(e) != 0) ? 1 : 0;
+    }
+    if (fast) {
+        uint64_t hdr[4] = {
+            np->stages[0].code_addr, np->stages[1].code_addr,
+            np->stages[0].revision, np->stages[1].revision,
+        };
+        uint64_t h = hash_words(0xcbf29ce484222325ull, hdr, sizeof hdr);
+        h = hash_words(h, vkey, sizeof *vkey);
+        uint64_t rt = 0;
+        memcpy(&rt, fkey->rt_kind, sizeof fkey->rt_kind);
+        h = (h ^ rt) * 0x9E3779B97F4A7C15ull;
+        uint32_t m = key_buf_mask(fkey);
+        if (m) h = (h ^ m) * 0x9E3779B97F4A7C15ull;
+        if (fkey->glsl & SHADER_KEY_GLSL_DEPTH_EQ) h = (h ^ SHADER_KEY_GLSL_DEPTH_EQ) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 32;
+        return h ? h : 1;
+    }
     uint64_t h = 0xcbf29ce484222325ull;
     for (int i = 0; i < 2; i++) { uint64_t a = np->stages[i].code_addr; for (int k = 0; k < 8; k++) { h ^= (a >> (k * 8)) & 0xFF; h *= 0x100000001B3ull; } }
     for (int i = 0; i < 2; i++) { uint64_t a = np->stages[i].revision; for (int k = 0; k < 8; k++) { h ^= (a >> (k * 8)) & 0xFF; h *= 0x100000001B3ull; } }
@@ -3923,6 +3979,30 @@ static VkBuffer gmem_buf;
 static VkDeviceMemory gmem_mem;
 static uint64_t gmem_size;
 static bool gmem_managed;
+static bool gmem_coherent;
+
+static uint32_t host_coherent_mem_type(uint32_t bits, bool *out_coherent) {
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);
+    VkMemoryPropertyFlags need = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t first = UINT32_MAX;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+        if (!(bits & (1u << i))) continue;
+        VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
+        if ((f & need) != need) continue;
+        if (first == UINT32_MAX) first = i;
+        if (f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) {
+            if (out_coherent) *out_coherent = true;
+            return i;
+        }
+    }
+    if (first != UINT32_MAX) {
+        if (out_coherent) *out_coherent = true;
+        return first;
+    }
+    if (out_coherent) *out_coherent = false;
+    return (uint32_t)__builtin_ctz(bits);
+}
 
 // Called on the main thread before any guest code runs, while the reserved heap is empty.
 // Ordinary Vulkan memory avoids the AMD USERPTR/HMM walk on every command submission.
@@ -3973,7 +4053,7 @@ void vk_guest_heap_prepare(void) {
     }
     if (mapped != (void *)(uintptr_t)HEAP_BASE) FATAL("placed heap returned wrong address\n");
     memset(mapped, 0, HEAP_MAX);
-    gmem_buf = buf; gmem_mem = mem; gmem_size = HEAP_MAX; gmem_managed = true;
+    gmem_buf = buf; gmem_mem = mem; gmem_size = HEAP_MAX; gmem_managed = true; gmem_coherent = true;
 #ifdef __linux__
     // Validate the shared backing before the guest uses it: CPU write -> GPU copy -> CPU read.
     volatile uint32_t *probe = mapped;
@@ -4020,8 +4100,9 @@ static bool gmem_import(uint64_t size) {
     VkImportMemoryHostPointerInfoEXT imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
                                             .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
                                             .pHostPointer = (void *)(uintptr_t)HEAP_BASE};
+    bool coherent = false;
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp, .allocationSize = size,
-                               .memoryTypeIndex = (uint32_t)__builtin_ctz(mp.memoryTypeBits)};
+                               .memoryTypeIndex = host_coherent_mem_type(mp.memoryTypeBits, &coherent)};
     VkDeviceMemory mem;
     if (vkAllocateMemory(g_vk.dev, &ai, NULL, &mem) != VK_SUCCESS) return false;
     VkExternalMemoryBufferCreateInfo eb = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
@@ -4040,6 +4121,7 @@ static bool gmem_import(uint64_t size) {
     gmem_buf = buf;
     gmem_mem = mem;
     gmem_size = size;
+    gmem_coherent = coherent;
     LOG("[vk] guest heap imported for shader global memory: %llu MB\n", (unsigned long long)(size >> 20));
     return true;
 }
@@ -4380,22 +4462,57 @@ void vc_flush(void) {
 // Importing active pools lazily via VK_EXT_external_memory_host eliminates per-draw CPU
 // vertex/index copies and CPU index scans. Rollback: ENGAGE_ALIAS_DIRECT=0.
 #define ALIAS_POOL_MAX 512
+#define ALIAS_DEAD_MAX 256
+#define ALIAS_PRE_Q 64
 typedef struct {
-    uint64_t base, size;
+    uint64_t base, size, id, last_seq;
     VkBuffer buf;
     VkDeviceMemory mem;
+    bool coherent;
     bool active;
     bool import_failed;
+    bool importing;
 } AliasPool;
 static AliasPool g_alias_pools[ALIAS_POOL_MAX];
 static int g_alias_last = -1;
+static uint64_t g_alias_next_id = 1;
 static pthread_mutex_t g_alias_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_alias_imp_cv = PTHREAD_COND_INITIALIZER;
+
+typedef struct { VkBuffer buf; VkDeviceMemory mem; uint64_t retire_seq; } AliasDead;
+static AliasDead g_alias_dead[ALIAS_DEAD_MAX];
+static int g_alias_ndead;
+static pthread_mutex_t g_alias_dead_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct { uint64_t addr, size; } g_alias_pre_q[ALIAS_PRE_Q];
+static int g_alias_pre_head, g_alias_pre_count;
+static pthread_mutex_t g_alias_pre_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_alias_pre_cv = PTHREAD_COND_INITIALIZER;
+static pthread_once_t g_alias_pre_once = PTHREAD_ONCE_INIT;
 
 static bool alias_direct_on(void) {
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("ENGAGE_ALIAS_DIRECT");
         on = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return on != 0;
+}
+
+static bool alias_defer_free_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("ENGAGE_ALIAS_DEFER_FREE");
+        on = (e && strcmp(e, "0") == 0) ? 0 : 1;
+    }
+    return on != 0;
+}
+
+static bool alias_preimport_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("ENGAGE_ALIAS_PREIMPORT");
+        on = (e && atoi(e) != 0) ? 1 : 0;  // off by default: eager import pins unused texture/CPU pools (~800 MB)
     }
     return on != 0;
 }
@@ -4409,6 +4526,212 @@ static bool merge_alias_pools_on(void) {
     return on != 0;
 }
 
+static uint64_t alias_safe_pending_seq(void) {
+    pthread_mutex_lock(&seq_lock);
+    uint64_t s = submit_seq + 1;
+    pthread_mutex_unlock(&seq_lock);
+    return s;
+}
+
+static void alias_collect_dead(bool force) {
+    VkBuffer bufs[ALIAS_DEAD_MAX];
+    VkDeviceMemory mems[ALIAS_DEAD_MAX];
+    int n = 0;
+    uint64_t done = force ? UINT64_MAX : vk_completed_seq();
+    pthread_mutex_lock(&g_alias_dead_lock);
+    int keep = 0;
+    for (int i = 0; i < g_alias_ndead; i++) {
+        if (force || done >= g_alias_dead[i].retire_seq) {
+            bufs[n] = g_alias_dead[i].buf;
+            mems[n] = g_alias_dead[i].mem;
+            n++;
+        } else {
+            g_alias_dead[keep++] = g_alias_dead[i];
+        }
+    }
+    g_alias_ndead = keep;
+    pthread_mutex_unlock(&g_alias_dead_lock);
+    if (g_vk.dev) {
+        for (int i = 0; i < n; i++) {
+            if (bufs[i]) vkDestroyBuffer(g_vk.dev, bufs[i], NULL);
+            if (mems[i]) vkFreeMemory(g_vk.dev, mems[i], NULL);
+        }
+    }
+}
+
+static void alias_defer_dead(const VkBuffer *bufs, const VkDeviceMemory *mems, const uint64_t *seqs, int count) {
+    if (!count) return;
+    VkBuffer overflow_buf[64];
+    VkDeviceMemory overflow_mem[64];
+    int nover = 0;
+    uint64_t min_wait_seq = UINT64_MAX;
+    uint64_t cur_pending = alias_safe_pending_seq();
+    pthread_mutex_lock(&g_alias_dead_lock);
+    for (int i = 0; i < count; i++) {
+        uint64_t rseq = seqs[i] > cur_pending ? seqs[i] + 1 : cur_pending + 1;
+        if (g_alias_ndead < ALIAS_DEAD_MAX) {
+            g_alias_dead[g_alias_ndead++] = (AliasDead){bufs[i], mems[i], rseq};
+        } else if (nover < 64) {
+            overflow_buf[nover] = bufs[i];
+            overflow_mem[nover] = mems[i];
+            if (rseq < min_wait_seq) min_wait_seq = rseq;
+            nover++;
+        }
+    }
+    pthread_mutex_unlock(&g_alias_dead_lock);
+    if (nover > 0 && g_vk.dev) {
+        if (drain_guard_on()) vk_async_drain();
+        vk_backend_lock();
+        renderer_sync();
+        vk_backend_unlock();
+        for (int i = 0; i < nover; i++) {
+            if (overflow_buf[i]) vkDestroyBuffer(g_vk.dev, overflow_buf[i], NULL);
+            if (overflow_mem[i]) vkFreeMemory(g_vk.dev, overflow_mem[i], NULL);
+        }
+    }
+}
+
+static bool alias_pool_import_raw(uint64_t base, uint64_t size, VkBuffer *out_buf, VkDeviceMemory *out_mem, bool *out_coherent) {
+    if (!g_vk.dev || !g_vk.host_import || !size) return false;
+    static VkDevice cached_dev;
+    static PFN_vkGetMemoryHostPointerPropertiesEXT cached_props;
+    if (cached_dev != g_vk.dev) {
+        cached_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(g_vk.dev, "vkGetMemoryHostPointerPropertiesEXT");
+        cached_dev = g_vk.dev;
+    }
+    PFN_vkGetMemoryHostPointerPropertiesEXT props = cached_props;
+    VkMemoryHostPointerPropertiesEXT mp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    if (!props || props(g_vk.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                        (void *)(uintptr_t)base, &mp) != VK_SUCCESS || !mp.memoryTypeBits)
+        return false;
+    bool coherent = false;
+    VkImportMemoryHostPointerInfoEXT imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+                                            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                                            .pHostPointer = (void *)(uintptr_t)base};
+    VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp, .allocationSize = size,
+                               .memoryTypeIndex = host_coherent_mem_type(mp.memoryTypeBits, &coherent)};
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (vkAllocateMemory(g_vk.dev, &ai, NULL, &mem) != VK_SUCCESS) return false;
+    VkExternalMemoryBufferCreateInfo eb = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+                                           .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = size,
+                             .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (vkCreateBuffer(g_vk.dev, &bi, NULL, &buf) != VK_SUCCESS) {
+        vkFreeMemory(g_vk.dev, mem, NULL);
+        return false;
+    }
+    if (vkBindBufferMemory(g_vk.dev, buf, mem, 0) != VK_SUCCESS) {
+        vkDestroyBuffer(g_vk.dev, buf, NULL);
+        vkFreeMemory(g_vk.dev, mem, NULL);
+        return false;
+    }
+    *out_buf = buf;
+    *out_mem = mem;
+    if (out_coherent) *out_coherent = coherent;
+    LOG("[vk] alias pool imported zero-copy: %llx (%llu MB)\n",
+        (unsigned long long)base, (unsigned long long)(size >> 20));
+    return true;
+}
+
+static AliasPool *alias_import_slot_locked(AliasPool *p) {
+    uint64_t b = p->base, sz = p->size, pid = p->id;
+    while (p->active && p->id == pid && p->importing)
+        pthread_cond_wait(&g_alias_imp_cv, &g_alias_pool_lock);
+    AliasPool *cur = NULL;
+    for (int i = 0; i < ALIAS_POOL_MAX; i++) {
+        if (g_alias_pools[i].active && g_alias_pools[i].id == pid) { cur = &g_alias_pools[i]; break; }
+    }
+    if (!cur) return NULL;
+    if (cur->buf) return cur;
+    if (cur->import_failed) return NULL;
+    b = cur->base; sz = cur->size;
+    cur->importing = true;
+    pthread_mutex_unlock(&g_alias_pool_lock);
+
+    VkBuffer nbuf = VK_NULL_HANDLE;
+    VkDeviceMemory nmem = VK_NULL_HANDLE;
+    bool coherent = false;
+    bool ok = alias_pool_import_raw(b, sz, &nbuf, &nmem, &coherent);
+
+    pthread_mutex_lock(&g_alias_pool_lock);
+    AliasPool *match = NULL;
+    for (int i = 0; i < ALIAS_POOL_MAX; i++) {
+        if (g_alias_pools[i].active && g_alias_pools[i].id == pid) {
+            match = &g_alias_pools[i];
+            break;
+        }
+    }
+    if (match && match->base == b && match->size == sz && !match->buf && !match->import_failed) {
+        match->importing = false;
+        if (ok) {
+            match->buf = nbuf;
+            match->mem = nmem;
+            match->coherent = coherent;
+        } else {
+            match->import_failed = true;
+        }
+        pthread_cond_broadcast(&g_alias_imp_cv);
+        return match->buf ? match : NULL;
+    }
+    if (match) match->importing = false;
+    pthread_cond_broadcast(&g_alias_imp_cv);
+    if (ok && g_vk.dev) {
+        vkDestroyBuffer(g_vk.dev, nbuf, NULL);
+        vkFreeMemory(g_vk.dev, nmem, NULL);
+    }
+    return (match && match->buf) ? match : NULL;
+}
+
+static void *alias_preimport_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_alias_pre_mu);
+        while (g_alias_pre_count == 0) pthread_cond_wait(&g_alias_pre_cv, &g_alias_pre_mu);
+        uint64_t addr = g_alias_pre_q[g_alias_pre_head].addr;
+        uint64_t size = g_alias_pre_q[g_alias_pre_head].size;
+        g_alias_pre_head = (g_alias_pre_head + 1) % ALIAS_PRE_Q;
+        g_alias_pre_count--;
+        pthread_mutex_unlock(&g_alias_pre_mu);
+        if (!g_vk.dev || !g_vk.host_import || !size) continue;
+
+        pthread_mutex_lock(&g_alias_pool_lock);
+        AliasPool *target = NULL;
+        for (int i = 0; i < ALIAS_POOL_MAX; i++) {
+            AliasPool *p = &g_alias_pools[i];
+            if (p->active && !p->buf && !p->import_failed && !p->importing &&
+                addr >= p->base && addr + size <= p->base + p->size) {
+                target = p;
+                break;
+            }
+        }
+        if (target) alias_import_slot_locked(target);
+        pthread_mutex_unlock(&g_alias_pool_lock);
+    }
+    return NULL;
+}
+
+static void alias_preimport_init(void) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, alias_preimport_worker, NULL) == 0) pthread_detach(th);
+}
+
+static void alias_preimport_enqueue(uint64_t addr, uint64_t size) {
+    if (!alias_preimport_on() || !alias_direct_on() || !g_vk.dev || !g_vk.host_import || !size) return;
+    pthread_once(&g_alias_pre_once, alias_preimport_init);
+    pthread_mutex_lock(&g_alias_pre_mu);
+    if (g_alias_pre_count < ALIAS_PRE_Q) {
+        int tail = (g_alias_pre_head + g_alias_pre_count) % ALIAS_PRE_Q;
+        g_alias_pre_q[tail].addr = addr;
+        g_alias_pre_q[tail].size = size;
+        g_alias_pre_count++;
+        pthread_cond_signal(&g_alias_pre_cv);
+    }
+    pthread_mutex_unlock(&g_alias_pre_mu);
+}
+
 static void alias_add_range_locked(uint64_t base, uint64_t size) {
     if (!size) return;
     int free_i = -1, unimported_i = -1;
@@ -4417,10 +4740,11 @@ static void alias_add_range_locked(uint64_t base, uint64_t size) {
             g_alias_pools[i].base + g_alias_pools[i].size >= base + size)
             return;
         if (!g_alias_pools[i].active && free_i < 0) free_i = i;
-        else if (g_alias_pools[i].active && !g_alias_pools[i].buf && unimported_i < 0) unimported_i = i;
+        else if (g_alias_pools[i].active && !g_alias_pools[i].buf && !g_alias_pools[i].importing && unimported_i < 0)
+            unimported_i = i;
     }
     int slot = free_i >= 0 ? free_i : unimported_i;
-    if (slot >= 0) g_alias_pools[slot] = (AliasPool){.base = base, .size = size, .active = true};
+    if (slot >= 0) g_alias_pools[slot] = (AliasPool){.base = base, .size = size, .id = g_alias_next_id++, .active = true};
 }
 
 void vk_alias_pool_register(uint64_t storage, uint64_t size) {
@@ -4439,7 +4763,7 @@ void vk_alias_pool_register(uint64_t storage, uint64_t size) {
         int merged_into = -1;
         for (int i = 0; i < ALIAS_POOL_MAX; i++) {
             AliasPool *p = &g_alias_pools[i];
-            if (!p->active || p->buf || p->import_failed) continue;
+            if (!p->active || p->buf || p->import_failed || p->importing) continue;
             uint64_t p0 = p->base, p1 = p->base + p->size;
             if (m0 <= p1 && m1 >= p0) {
                 if (p0 < m0) m0 = p0;
@@ -4455,19 +4779,23 @@ void vk_alias_pool_register(uint64_t storage, uint64_t size) {
         if (merged_into >= 0) {
             g_alias_pools[merged_into].base = m0;
             g_alias_pools[merged_into].size = m1 - m0;
+            g_alias_pools[merged_into].id = g_alias_next_id++;
             pthread_mutex_unlock(&g_alias_pool_lock);
+            alias_preimport_enqueue(m0, m1 - m0);
             return;
         }
     }
     alias_add_range_locked(storage, size);
     pthread_mutex_unlock(&g_alias_pool_lock);
+    alias_preimport_enqueue(storage, size);
 }
 
-void vk_alias_pool_unregister(uint64_t addr, uint64_t size) {
+static void alias_pool_unregister_impl(uint64_t addr, uint64_t size, bool force_sync) {
     if (!size || addr < ALIAS_BASE || addr + size < addr || addr >= ALIAS_BASE + ALIAS_SIZE) return;
     uint64_t end = addr + size;
     VkBuffer dead_buf[64];
     VkDeviceMemory dead_mem[64];
+    uint64_t dead_seq[64];
     uint64_t rem_base[64], rem_size[64];
     int ndead = 0, nrem = 0;
 
@@ -4482,6 +4810,7 @@ void vk_alias_pool_unregister(uint64_t addr, uint64_t size) {
             if (p->buf && ndead < 64) {
                 dead_buf[ndead] = p->buf;
                 dead_mem[ndead] = p->mem;
+                dead_seq[ndead] = p->last_seq;
                 ndead++;
             }
             memset(p, 0, sizeof *p);
@@ -4489,11 +4818,15 @@ void vk_alias_pool_unregister(uint64_t addr, uint64_t size) {
         }
     }
     for (int i = 0; i < nrem; i++) alias_add_range_locked(rem_base[i], rem_size[i]);
+    pthread_cond_broadcast(&g_alias_imp_cv);
     pthread_mutex_unlock(&g_alias_pool_lock);
 
     if (ndead > 0 && g_vk.dev) {
-        // Queued lists may still use the pools: empty the queue first, without the lock its worker needs. What is queued
-        // meanwhile no longer finds them in the table. Under the lock, only the GPU work recorded so far is waited for.
+        if (!force_sync && alias_defer_free_on()) {
+            alias_defer_dead(dead_buf, dead_mem, dead_seq, ndead);
+            return;
+        }
+        // Physical page unmap or rollback path: drain worker queue and wait GPU idle before freeing USERPTR.
         if (drain_guard_on()) vk_async_drain();
         vk_backend_lock();
         renderer_sync();
@@ -4505,57 +4838,32 @@ void vk_alias_pool_unregister(uint64_t addr, uint64_t size) {
     }
 }
 
-static bool alias_pool_import(AliasPool *p) {
-    if (!g_vk.dev || !g_vk.host_import) { p->import_failed = true; return false; }
-    PFN_vkGetMemoryHostPointerPropertiesEXT props =
-        (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(g_vk.dev, "vkGetMemoryHostPointerPropertiesEXT");
-    VkMemoryHostPointerPropertiesEXT mp = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
-    if (!props || props(g_vk.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-                        (void *)(uintptr_t)p->base, &mp) != VK_SUCCESS || !mp.memoryTypeBits) {
-        p->import_failed = true;
-        return false;
-    }
-    VkImportMemoryHostPointerInfoEXT imp = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
-                                            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-                                            .pHostPointer = (void *)(uintptr_t)p->base};
-    VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &imp, .allocationSize = p->size,
-                               .memoryTypeIndex = (uint32_t)__builtin_ctz(mp.memoryTypeBits)};
-    VkDeviceMemory mem = VK_NULL_HANDLE;
-    if (vkAllocateMemory(g_vk.dev, &ai, NULL, &mem) != VK_SUCCESS) { p->import_failed = true; return false; }
-    VkExternalMemoryBufferCreateInfo eb = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
-                                           .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
-    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &eb, .size = p->size,
-                             .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
-    VkBuffer buf = VK_NULL_HANDLE;
-    if (vkCreateBuffer(g_vk.dev, &bi, NULL, &buf) != VK_SUCCESS) {
-        vkFreeMemory(g_vk.dev, mem, NULL);
-        p->import_failed = true;
-        return false;
-    }
-    if (vkBindBufferMemory(g_vk.dev, buf, mem, 0) != VK_SUCCESS) {
-        vkDestroyBuffer(g_vk.dev, buf, NULL);
-        vkFreeMemory(g_vk.dev, mem, NULL);
-        p->import_failed = true;
-        return false;
-    }
-    p->buf = buf;
-    p->mem = mem;
-    LOG("[vk] alias pool imported zero-copy: %llx (%llu MB)\n",
-        (unsigned long long)p->base, (unsigned long long)(p->size >> 20));
-    return true;
+void vk_alias_pool_unregister(uint64_t addr, uint64_t size) {
+    alias_pool_unregister_impl(addr, size, true);
+    alias_collect_dead(true);
 }
 
-static bool alias_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
+void vk_alias_pool_unregister_deferred(uint64_t addr, uint64_t size) {
+    alias_pool_unregister_impl(addr, size, false);
+}
+
+void vk_alias_pool_unregister_sync(uint64_t addr, uint64_t size) {
+    alias_pool_unregister_impl(addr, size, true);
+    alias_collect_dead(true);
+}
+
+static bool alias_lookup_buf(uint64_t addr, uint64_t size, bool require_coherent, VkBuffer *buf, VkDeviceSize *off) {
     if (!alias_direct_on() || !g_vk.host_import || !size) return false;
     uint64_t end = addr + size;
     if (end < addr || addr < ALIAS_BASE || end > ALIAS_BASE + ALIAS_SIZE) return false;
+    uint64_t seq = vk_pending_seq();
     pthread_mutex_lock(&g_alias_pool_lock);
     if (g_alias_last >= 0 && g_alias_last < ALIAS_POOL_MAX) {
         AliasPool *lp = &g_alias_pools[g_alias_last];
         if (lp->active && addr >= lp->base && end <= lp->base + lp->size) {
-            if (!lp->buf && !lp->import_failed) alias_pool_import(lp);
-            if (lp->buf) {
+            if (!lp->buf && !lp->import_failed) lp = alias_import_slot_locked(lp);
+            if (lp && lp->active && addr >= lp->base && end <= lp->base + lp->size && lp->buf && (!require_coherent || lp->coherent)) {
+                if (seq > lp->last_seq) lp->last_seq = seq;
                 *buf = lp->buf;
                 *off = addr - lp->base;
                 pthread_mutex_unlock(&g_alias_pool_lock);
@@ -4566,9 +4874,10 @@ static bool alias_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSi
     for (int i = 0; i < ALIAS_POOL_MAX; i++) {
         AliasPool *p = &g_alias_pools[i];
         if (!p->active || addr < p->base || end > p->base + p->size) continue;
-        if (!p->buf && !p->import_failed) alias_pool_import(p);
-        if (p->buf) {
-            g_alias_last = i;
+        if (!p->buf && !p->import_failed) p = alias_import_slot_locked(p);
+        if (p && p->active && addr >= p->base && end <= p->base + p->size && p->buf && (!require_coherent || p->coherent)) {
+            g_alias_last = (int)(p - g_alias_pools);
+            if (seq > p->last_seq) p->last_seq = seq;
             *buf = p->buf;
             *off = addr - p->base;
             pthread_mutex_unlock(&g_alias_pool_lock);
@@ -4578,6 +4887,14 @@ static bool alias_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSi
     }
     pthread_mutex_unlock(&g_alias_pool_lock);
     return false;
+}
+
+static bool alias_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
+    return alias_lookup_buf(addr, size, false, buf, off);
+}
+
+static bool alias_direct_copy(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
+    return alias_lookup_buf(addr, size, true, buf, off);
 }
 
 // Vertex / index data from imported guest pools (ALIAS_BASE or HEAP_BASE):
@@ -4593,7 +4910,11 @@ static bool guest_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSi
     static int copy = -1;
     if (copy < 0) copy = getenv("LARECOMP_VK_COPY_VERTICES") != NULL;
     if (copy) return false;
-    if (copy_order_on() && copy_hazard_dynamic(addr, size, vk_frame_counter())) return false;
+    if (copy_order_on() && copy_hazard_dynamic(addr, size, vk_frame_counter())) {
+        prof_copy_hazard_hits++;
+        prof_copy_hazard_bytes += size;
+        return false;
+    }
     if (addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE) {
         if (!alias_direct(addr, size, buf, off)) return false;
         if (copy_order_on()) copy_hazard_read(addr, size, vk_pending_seq());
@@ -4609,16 +4930,141 @@ static bool guest_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSi
     return true;
 }
 
-// A buffer copy is made by the CPU now; on the Switch the GPU makes it after the draws before it. Wait for the work that
-// still reads the destination in place (the dialogue panel's vertices: white for a frame when its text changed).
-static void copy_order_wait(uint64_t dst, uint64_t size) {
-    if (!copy_order_on()) return;
-    uint64_t seq = copy_hazard_copy(dst, size, vk_frame_counter());
-    if (!seq || vk_completed_seq() >= seq) return;
-    if (seq >= vk_pending_seq()) renderer_submit_now();
-    wait_why = "buffer copy over data in use";
-    __atomic_fetch_add(&stat_copy_waits, 1, __ATOMIC_RELAXED);
-    vk_wait_seq(seq);
+static bool log_waits_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("ENGAGE_LOG_WAITS"); on = (e && atoi(e) != 0) ? 1 : 0; }
+    return on != 0;
+}
+
+static bool gpu_buf_copy_on(void) {  // ENGAGE_GPU_BUF_COPY=0: always wait + CPU memmove
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("ENGAGE_GPU_BUF_COPY"); on = (e && atoi(e) == 0) ? 0 : 1; }
+    return on != 0;
+}
+
+static bool resolve_copy_dst(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off, bool *in_heap) {
+    *buf = VK_NULL_HANDLE;
+    *off = 0;
+    *in_heap = false;
+    if (addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE) return alias_direct_copy(addr, size, buf, off);
+    if (gmem_buf && gmem_coherent && addr >= HEAP_BASE && size <= gmem_size && addr - HEAP_BASE <= gmem_size - size) {
+        *buf = gmem_buf;
+        *off = addr - HEAP_BASE;
+        *in_heap = true;
+        return true;
+    }
+    return false;
+}
+
+static bool resolve_copy_src_buf(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
+    *buf = VK_NULL_HANDLE;
+    *off = 0;
+    if (addr >= ALIAS_BASE && addr < ALIAS_BASE + ALIAS_SIZE) return alias_direct(addr, size, buf, off);
+    if (gmem_buf && addr >= HEAP_BASE && size <= gmem_size && addr - HEAP_BASE <= gmem_size - size) {
+        *buf = gmem_buf;
+        *off = addr - HEAP_BASE;
+        return true;
+    }
+    return false;
+}
+
+// A buffer copy is made by the CPU when idle; when in-flight GPU work reads/writes dst, issue vkCmdCopyBuffer in
+// FIFO order against host-coherent shared memory (zero CPU stall), falling back to vk_wait_seq + memmove if unmapped.
+static void cmd_copy_buffer_to_buffer(uint64_t src, uint64_t dst, uint64_t size) {
+    uint64_t done = vk_completed_seq();
+    uint64_t pend = vk_pending_seq();
+    uint64_t frame = vk_frame_counter();
+    bool is_dyn = copy_order_on() && copy_hazard_dynamic(dst, size, frame);
+    uint64_t read_seq = copy_order_on() ? copy_hazard_read_seq(dst, size) : 0;
+    uint64_t dst_wseq = copy_hazard_write_seq(dst, size);
+    uint64_t src_wseq = copy_hazard_write_seq(src, size);
+
+    if (gpu_buf_copy_on() && !is_dyn && g_vk.dev && (read_seq > done || dst_wseq > done || src_wseq > done)) {
+        VkBuffer dst_buf = VK_NULL_HANDLE, src_buf = VK_NULL_HANDLE;
+        VkDeviceSize dst_off = 0, src_off = 0;
+        bool dst_in_heap = false;
+        if (resolve_copy_dst(dst, size, &dst_buf, &dst_off, &dst_in_heap)) {
+            bool non_overlap = (src < dst) ? (dst - src >= size) : (src - dst >= size);
+            if (src_wseq <= done && size <= (4ull << 20)) {
+                VkSpan s = vk_transient_copy((const void *)(uintptr_t)src, size, 16);
+                src_buf = s.buf;
+                src_off = s.off;
+            } else if (non_overlap) {
+                resolve_copy_src_buf(src, size, &src_buf, &src_off);
+            }
+            if (dst_buf && src_buf) {
+                if (dst_in_heap && vc_on) vc_mark_gpu(dst - HEAP_BASE, dst - HEAP_BASE + size);
+                flush_pending_clears();
+                vk_end_pass();
+                VkCommandBuffer cb = vk_cmd();
+                VkMemoryBarrier2 pre = {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                    .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                    .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                };
+                VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &pre};
+                vkCmdPipelineBarrier2(cb, &di);
+                VkBufferCopy region = {.srcOffset = src_off, .dstOffset = dst_off, .size = size};
+                vkCmdCopyBuffer(cb, src_buf, dst_buf, 1, &region);
+                VkMemoryBarrier2 post = {
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                    .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+                    .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+                };
+                VkDependencyInfo di_post = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &post};
+                vkCmdPipelineBarrier2(cb, &di_post);
+                if (copy_order_on()) (void)copy_hazard_copy(dst, size, frame);
+                copy_hazard_write(dst, size, pend);
+                __atomic_store_n(&g_last_gpu_buf_copy_seq, pend, __ATOMIC_RELEASE);
+                if (log_waits_on()) {
+                    static int ngpu;
+                    if (ngpu++ < 40)
+                        LOG("[wait-audit] gpu_copy #%d frame=%llu src=%llx dst=%llx size=%llu seq=%llu rseq=%llu dwseq=%llu swseq=%llu\n",
+                            ngpu, (unsigned long long)vk_frame_counter(),
+                            (unsigned long long)src, (unsigned long long)dst, (unsigned long long)size,
+                            (unsigned long long)pend, (unsigned long long)read_seq,
+                            (unsigned long long)dst_wseq, (unsigned long long)src_wseq);
+                }
+                guest_copy_flush();
+                st.ws_ubo_gen++;
+                g_need_full_barrier = true;
+                return;
+            }
+        }
+    }
+
+    uint64_t wait_seq = 0;
+    if (copy_order_on()) wait_seq = copy_hazard_copy(dst, size, vk_frame_counter());
+    if (dst_wseq > wait_seq) wait_seq = dst_wseq;
+    if (src_wseq > wait_seq) wait_seq = src_wseq;
+    if (wait_seq && done < wait_seq) {
+        uint64_t t0 = log_waits_on() ? SDL_GetTicksNS() : 0;
+        if (wait_seq >= pend) renderer_submit_now();
+        wait_why = "buffer copy over data in use";
+        __atomic_fetch_add(&stat_copy_waits, 1, __ATOMIC_RELAXED);
+        vk_wait_seq(wait_seq);
+        if (t0) {
+            static int nlog;
+            if (nlog++ < 80) {
+                double ms = (SDL_GetTicksNS() - t0) * 1e-6;
+                LOG("[wait-audit] copy_wait #%d frame=%llu src=%llx dst=%llx size=%llu seq=%llu pend=%llu done=%llu in_alias=%d in_heap=%d wait=%.2fms\n",
+                    nlog, (unsigned long long)vk_frame_counter(),
+                    (unsigned long long)src, (unsigned long long)dst, (unsigned long long)size,
+                    (unsigned long long)wait_seq, (unsigned long long)pend, (unsigned long long)done,
+                    (dst >= ALIAS_BASE && dst < ALIAS_BASE + ALIAS_SIZE) ? 1 : 0,
+                    (dst >= HEAP_BASE && dst < HEAP_BASE + gmem_size) ? 1 : 0,
+                    ms);
+            }
+        }
+    }
+    memmove((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, size);
+    guest_copy_flush();
+    st.ws_ubo_gen++;
+    g_need_full_barrier = true;
 }
 
 static int g_cs_n;  // (compute program table below)
@@ -4676,6 +5122,7 @@ void vk_exec_reset(void) {
     g_cs_n = 0;
     guest_copy_hard_reset();
     copy_hazard_reset();
+    __atomic_store_n(&g_last_gpu_buf_copy_seq, 0, __ATOMIC_RELEASE);
     csnap_reset();
     pthread_mutex_lock(&g_alias_pool_lock);
     for (int i = 0; i < ALIAS_POOL_MAX; i++) {
@@ -4685,7 +5132,10 @@ void vk_exec_reset(void) {
         }
         memset(&g_alias_pools[i], 0, sizeof g_alias_pools[i]);
     }
+    g_alias_last = -1;
+    pthread_cond_broadcast(&g_alias_imp_cv);
     pthread_mutex_unlock(&g_alias_pool_lock);
+    alias_collect_dead(true);
     if (gmem_buf && !gmem_managed) {
         vkDestroyBuffer(g_vk.dev, gmem_buf, NULL);
         vkFreeMemory(g_vk.dev, gmem_mem, NULL);
@@ -6751,8 +7201,11 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
                 t->width, t->format, (unsigned long long)x, (unsigned long long)w, (unsigned long long)src);
         if (t->addr && w &&
             guest_mem_validate_range(t->addr + x * bpb, w * bpb, 1, GMEM_PERM_RW) == GMEM_OK &&
-            guest_mem_validate_range(src, w * bpb, 1, GMEM_PERM_R) == GMEM_OK)
+            guest_mem_validate_range(src, w * bpb, 1, GMEM_PERM_R) == GMEM_OK) {
+            vk_sync_gpu_buf_writes(src, w * bpb);
+            vk_sync_gpu_buf_writes(t->addr + x * bpb, w * bpb);
             memmove((void *)(uintptr_t)(t->addr + x * bpb), (const void *)(uintptr_t)src, w * bpb);
+        }
         return;
     }
     alias_before_write(t, 0, "upload");
@@ -6780,6 +7233,7 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     uint32_t nz = (uint32_t)rg[5];
     uint64_t src_span = (nz > 0 && hb > 0) ? (uint64_t)(nz - 1) * img + (uint64_t)(hb - 1) * row + (uint64_t)wb * fi->bpb : 0;
     if (!src_span || guest_mem_validate_range(src, src_span, 1, GMEM_PERM_R) != GMEM_OK) return;
+    vk_sync_gpu_buf_writes(src, src_span);
     VkCommandBuffer cb = vk_cmd();
     vk_full_barrier(cb);
     uint64_t out_row = (uint64_t)wb * out_bpb;
@@ -7074,6 +7528,32 @@ static VkImageView post_view(TexBackend *d) {
     return vk_image_view(d, VK_IMAGE_VIEW_TYPE_2D, d->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
 }
 
+static bool exact_post_barrier_on(void) {  // ENGAGE_EXACT_POST_BARRIER=0: legacy vk_full_barrier per post pass
+    static int exact = -1;
+    if (exact < 0) { const char *e = getenv("ENGAGE_EXACT_POST_BARRIER"); exact = (!e || atoi(e) != 0) ? 1 : 0; }
+    return exact != 0;
+}
+
+static void post_barrier_img(VkCommandBuffer cb, const TexBackend *img) {
+    if (!img || !img->image) return;
+    if (!exact_post_barrier_on()) { vk_full_barrier(cb); return; }
+    VkImageMemoryBarrier2 ib = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = img->image,
+        .subresourceRange = {img->aspect, 0, img->levels ? img->levels : 1, 0, img->layers ? img->layers : 1},
+    };
+    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib};
+    vkCmdPipelineBarrier2(cb, &di);
+}
+
 // SMAA's lookup textures (runtime/nvn/smaa_data.c): 0 = area (160 x 560 R8G8), 1 = search (64 x 16 R8), uploaded once.
 static VkImageView smaa_lut(int i) {
     static TexBackend t[2];
@@ -7095,16 +7575,18 @@ static VkImageView smaa_lut(int i) {
         VkSpan s = vk_transient_copy(i ? smaa_search_tex() : smaa_area_tex(), (uint64_t)w * h * bpp, 16);
         VkBufferImageCopy c = {.bufferOffset = s.off, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
         vkCmdCopyBufferToImage(cb, s.buf, d->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        post_barrier_img(cb, d);
     }
     return post_view(d);
 }
 
 // One post pass (outside the window image's rendering): srcs (bindings 0..n-1) -> dst, fragment shader `fs`.
 // clear: start from zero (SMAA's edge pass only writes edge pixels; its weights / output read them).
-static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *srcs, int n, TexBackend *dst, const float pc[8],
-                      bool clear) {
+static void post_pass(VkCommandBuffer cb, const char *fs, const TexBackend *wait_src, const VkImageView *srcs, int n,
+                      TexBackend *dst, const float pc[8], bool clear) {
     VkPipeline pipe = post_pipeline(fs);  // (before the rendering begins: created inside it, the NVIDIA driver crashed)
-    vk_full_barrier(cb);
+    post_barrier_img(cb, wait_src);
+    if (g_gpuprof_frame) gp_mark(cb, "post: %s %ux%u", fs, dst->width, dst->height);
     VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = post_view(dst),
                                     .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
                                     .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
@@ -7152,62 +7634,40 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     bool fsr = up && g_settings.upscaler == UPSCALE_FSR1;  // (an upscale only)
     bool prepass = post_prepass_enabled();
     if (!smaa && !fsr) {
-        if (prepass) {
-            static int exact = -1;
-            if (exact < 0) {
-                const char *e = getenv("ENGAGE_EXACT_POST_BARRIER");
-                exact = (!e || atoi(e) != 0) ? 1 : 0;
-            }
-            if (exact) {
-                VkImageMemoryBarrier2 ib = {
-                    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-                    .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                    .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                    .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                    .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                    .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-                    .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-                    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                    .image = b->image,
-                    .subresourceRange = {b->aspect, 0, b->levels ? b->levels : 1, 0, b->layers ? b->layers : 1},
-                };
-                VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib};
-                vkCmdPipelineBarrier2(cb, &di);
-            } else {
-                vk_full_barrier(cb);
-            }
-        }
+        if (prepass) post_barrier_img(cb, b);
         return v;
     }
     extern void vk_frame_suspend(void);
     extern void vk_frame_resume(void);
     if (!prepass) vk_frame_suspend();
+    TexBackend *src_tex = b;
     if (smaa) {  // SMAA 1x: luma edges -> blending weights -> neighbourhood blending
         float w = (float)b->width, h = (float)b->height;
         float m[8] = {1.0f / w, 1.0f / h, w, h};
         TexBackend *edges = post_image(0, b->width, b->height), *weights = post_image(1, b->width, b->height);
         TexBackend *out = post_image(2, b->width, b->height);
         VkImageView in[3] = {v};
-        post_pass(cb, "smaa_edge.frag", in, 1, edges, m, true);
+        post_pass(cb, "smaa_edge.frag", src_tex, in, 1, edges, m, true);
         VkImageView wi[3] = {post_view(edges), smaa_lut(0), smaa_lut(1)};
-        post_pass(cb, "smaa_weight.frag", wi, 3, weights, m, true);
+        post_pass(cb, "smaa_weight.frag", edges, wi, 3, weights, m, true);
         VkImageView bi[3] = {v, post_view(weights)};
-        post_pass(cb, "smaa_blend.frag", bi, 2, out, m, false);
+        post_pass(cb, "smaa_blend.frag", weights, bi, 2, out, m, false);
         v = post_view(out);
+        src_tex = out;
     }
     if (fsr) {
         float iw = (float)b->width, ih = (float)b->height;
         TexBackend *e = post_image(3, ow, oh), *r = post_image(4, ow, oh);
         float pe[8] = {iw / ow, ih / oh, 0.5f * iw / ow - 0.5f, 0.5f * ih / oh - 0.5f, iw, ih};
         VkImageView ei[3] = {v};
-        post_pass(cb, "easu.frag", ei, 1, e, pe, false);
+        post_pass(cb, "easu.frag", src_tex, ei, 1, e, pe, false);
         float pr[8] = {exp2f(-0.2f), 0, 0, 0, (float)ow, (float)oh};  // (sharpness 0.2 stops: AMD's default)
         VkImageView ri_[3] = {post_view(e)};
-        post_pass(cb, "rcas.frag", ri_, 1, r, pr, false);
+        post_pass(cb, "rcas.frag", e, ri_, 1, r, pr, false);
         v = post_view(r);
+        src_tex = r;
     }
-    vk_full_barrier(cb);
+    post_barrier_img(cb, src_tex);
     if (!prepass) vk_frame_resume();
     {
         static uint32_t piw, pih, pow_, poh;
@@ -7246,6 +7706,7 @@ void vk_present_blit(VkCommandBuffer cb, TexBackend *b, VkImageView src, float v
     VkViewport vp = {(float)x, (float)y, (float)w_fit, (float)h_fit, 0, 1};
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
+    if (g_gpuprof_frame) gp_mark(cb, "present blit %ux%u", g_vk.sc_extent.width, g_vk.sc_extent.height);
     vkCmdDraw(cb, 3, 1, 0, 0);
     VkViewport full = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
     vkCmdSetViewport(cb, 0, 1, &full);
@@ -7347,6 +7808,7 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
     vkCmdSetScissor(cb, 0, 1, &sc);
     float pv[8] = {renderer_origin_lower_left() && !strstr(path, "window") ? 1.0f : 0.0f, 0, 0, 0, crop[0], crop[1], crop[2], crop[3]};
     vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
+    if (g_gpuprof_frame) gp_mark(cb, "present blit %ux%u", g_vk.sc_extent.width, g_vk.sc_extent.height);
     vkCmdDraw(cb, 3, 1, 0, 0);
     vkCmdEndRendering(cb);
     vk_full_barrier(cb);
@@ -7601,6 +8063,7 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_DRAW_ELEMENTS: draw(r, true); break;
         case CMD_UPDATE_UNIFORM_BUFFER:
             if (r->x[3] && guest_mem_validate_range(r->x[0] + r->x[2], r->x[3], 1, GMEM_PERM_RW) == GMEM_OK) {
+                vk_sync_gpu_buf_writes(r->x[0] + r->x[2], r->x[3]);
                 memcpy((void *)(uintptr_t)(r->x[0] + r->x[2]), x, r->x[3]);
                 guest_copy_flush();  // (cbuf copies shared within the submission are stale now)
                 st.ws_ubo_gen++;
@@ -7671,11 +8134,7 @@ static void exec_list(uint64_t handle, int depth) {
             if (r->x[2] &&
                 guest_mem_validate_range(r->x[1], r->x[2], 1, GMEM_PERM_RW) == GMEM_OK &&
                 guest_mem_validate_range(r->x[0], r->x[2], 1, GMEM_PERM_R) == GMEM_OK) {
-                copy_order_wait(r->x[1], r->x[2]);
-                memmove((void *)(uintptr_t)r->x[1], (void *)(uintptr_t)r->x[0], r->x[2]);
-                guest_copy_flush();
-                st.ws_ubo_gen++;
-                g_need_full_barrier = true;
+                cmd_copy_buffer_to_buffer(r->x[0], r->x[1], r->x[2]);
             }
             break;
         default: break;

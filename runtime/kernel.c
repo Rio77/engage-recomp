@@ -305,9 +305,11 @@ static uint32_t physical_memory_impl(uint64_t addr, uint64_t size, bool map) {
         // Phase 5A/5B: wait for in-flight GPU work and drop overlapping USERPTR alias imports
         // before discarding backing pages via MADV_DONTNEED (outside region_lock).
         extern void renderer_sync(void) __attribute__((weak));
+        extern void vk_alias_pool_unregister_sync(uint64_t addr, uint64_t size) __attribute__((weak));
         extern void vk_alias_pool_unregister(uint64_t addr, uint64_t size) __attribute__((weak));
         if (renderer_sync) renderer_sync();
-        if (vk_alias_pool_unregister) vk_alias_pool_unregister(addr, size);
+        if (vk_alias_pool_unregister_sync) vk_alias_pool_unregister_sync(addr, size);
+        else if (vk_alias_pool_unregister) vk_alias_pool_unregister(addr, size);
     }
 
     uint64_t end = addr + size;

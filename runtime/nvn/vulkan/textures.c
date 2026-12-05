@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "vk.h"
+#include "astc_gpu.h"
 #include "../../guest_mem.h"
 #include "../astc.h"
 #include "../renderer.h"
@@ -164,6 +165,16 @@ static bool format_supports(VkFormat f, VkFormatFeatureFlags want) {
     VkFormatProperties p;
     vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &p);
     return (p.optimalTilingFeatures & want) == want;
+}
+
+static bool astc_gpu_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("ENGAGE_ASTC_GPU");
+        on = (!e || atoi(e) != 0) ? 1 : 0;
+    }
+    return on != 0 && g_vk.storage_images &&
+           format_supports(VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
 }
 
 static VkFormat storage_view_format(VkFormat f) {
@@ -369,14 +380,16 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     VkFormat vf = mf.vf;
     VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     b->astc_bw = b->astc_bh = 0;
+    b->astc_gpu = false;
     if (!format_supports(vf, need)) {
         bool astc = vf >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && vf <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
         const FormatInfo *fi = t->layout.fmt;
-        if (astc && fi && fi->bpb == 16) {  // desktop GPUs: decoded on the CPU into an RGBA8 image of the same colour space
+        if (astc && fi && fi->bpb == 16) {  // desktop GPUs: compute shader decode (or CPU fallback) -> RGBA8
             b->astc_bw = fi->bw;
             b->astc_bh = fi->bh;
             b->astc_srgb = t->format >= 0x87;
             vf = b->astc_srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+            b->astc_gpu = (samples == 1 && depth == 1 && type == VK_IMAGE_TYPE_2D && astc_gpu_on());
         } else {
             static int nlog;
             if (nlog++ < 20) LOG("[vk] format %d (nvn %#x) not supported: RGBA8 instead\n", vf, t->format);
@@ -404,6 +417,10 @@ static void create_image(NvnTexture *t, TexBackend *b) {
             if (nlog++ < 10) LOG("[vk] image texture: format %d (nvn %#x) can't be stored to by shaders\n", vf, t->format);
         }
     }
+    if (b->astc_gpu) {
+        usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        if (storage_view_format(vf) != vf) flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+    }
     if (type == VK_IMAGE_TYPE_2D && layers >= 6 && tw == th && samples == 1) flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = flags, .imageType = type, .format = vf,
                             .extent = {tw, th, depth}, .mipLevels = levels, .arrayLayers = layers,
@@ -420,6 +437,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         VK_CHECK(vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL));
         depthfmt = false;
         storage_fmt = VK_FORMAT_UNDEFINED;
+        b->astc_gpu = false;
     }
     b->format = vf;
     b->storage_fmt = storage_fmt;
@@ -801,7 +819,6 @@ static bool predec_calc_rgba_size(const TexLayout *layout, uint32_t layers, uint
 
 static void *predec_worker_fn(void *arg) {
     (void)arg;
-    plat_thread_idle();
     uint8_t *scratch = NULL;
     size_t scratch_cap = 0;
     for (;;) {
@@ -923,6 +940,7 @@ static void *predec_worker_fn(void *arg) {
 }
 
 static void predecode_init_once(void) {
+    if (astc_gpu_on()) return;  // GPU compute ASTC decoder handles uploads directly without 1 GB CPU cache
     const char *e = getenv("ENGAGE_ASTC_PREDECODE");
     if (e && strcmp(e, "0") == 0) return;
     g_astc_hw_supported = format_supports(VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
@@ -1072,6 +1090,7 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     bool linear = (t->flags & 0x10) != 0;
     uint64_t total = (linear && t->stride) ? t->stride * t->height : tegra_total_size(&t->layout);
     if (!total || guest_mem_validate_range(t->addr, total, 1, GMEM_PERM_R) != GMEM_OK) return;
+    vk_sync_gpu_buf_writes(t->addr, total);
     b->checked_frame = frame;
     prof_tex_checks++;
     if (t->flags & 0x10) b->dynamic = true;
@@ -1198,14 +1217,63 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     for (uint32_t layer = 0; layer < layers; layer++) {
         for (uint32_t lv = 0; lv < levels; lv++) {
             LevelLayout l = tegra_level(&t->layout, lv);
-            if (b->astc_bw) {  // blocks -> linear block rows -> RGBA8 texels
+            if (b->astc_bw) {  // blocks -> GPU compute decode or CPU RGBA8 fallback
+                uint32_t img_w = l.w < level_w(b, lv) ? l.w : level_w(b, lv);
+                uint32_t img_h = l.h < level_h(b, lv) ? l.h : level_h(b, lv);
+                const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
+                if (b->astc_gpu && !pre_rgba && vk_astc_gpu_ready()) {
+                    bool need_deswiz = linear || (b->tp > 0 && layer == 0);
+                    uint32_t width_gobs = (l.wb * 16u + 63u) >> 6u;
+                    uint32_t gob_rows = 8u << l.block_height_log2;
+                    uint64_t swiz_bytes = (uint64_t)width_gobs * 512ull * (1ull << l.block_height_log2) *
+                                          ((l.hb + gob_rows - 1u) / gob_rows);
+                    uint64_t off_in_tex = layer * layer_size + l.offset;
+                    if (!need_deswiz && (off_in_tex > total || swiz_bytes > total - off_in_tex)) need_deswiz = true;
+                    VkSpan s;
+                    uint32_t swizzled = 0;
+                    if (!need_deswiz) {
+                        s = vk_transient(swiz_bytes, 16);
+                        memcpy(s.ptr, src, swiz_bytes);
+                        swizzled = 1u;
+                    } else {
+                        uint64_t blk_bytes = (uint64_t)l.wb * l.hb * 16ull;
+                        s = vk_transient(blk_bytes, 16);
+                        if (linear) {
+                            for (uint32_t y = 0; y < l.hb; y++)
+                                memcpy((uint8_t *)s.ptr + (uint64_t)y * l.wb * 16, src + (uint64_t)y * t->stride, l.wb * 16);
+                        } else {
+                            tegra_deswizzle(src, s.ptr, l.wb, l.hb, 1, 16, l.block_height_log2, l.block_depth_log2);
+                        }
+                        if (b->tp > 0 && layer == 0) texpatch_apply(b->tp - 1, lv, s.ptr, l.w, l.h, l.wb * 16);
+                    }
+                    VkImageViewCreateInfo svi = {
+                        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                        .image = b->image, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                        .format = VK_FORMAT_R8G8B8A8_UNORM,
+                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, lv, 1, layer, 1},
+                    };
+                    VkImageView sv = VK_NULL_HANDLE;
+                    bool dispatched = false;
+                    if (vkCreateImageView(g_vk.dev, &svi, NULL, &sv) == VK_SUCCESS) {
+                        AstcGpuPush pc = {
+                            .img_w = img_w, .img_h = img_h, .wb = l.wb, .hb = l.hb,
+                            .bw = b->astc_bw, .bh = b->astc_bh, .srgb = b->astc_srgb ? 1u : 0u,
+                            .swizzled = swizzled, .bh_log2 = l.block_height_log2, .width_gobs = width_gobs,
+                        };
+                        dispatched = vk_astc_gpu_dispatch(cb, s.buf, s.off, sv, &pc);
+                        vk_defer_view(sv);
+                    }
+                    if (dispatched) {
+                        vk_dl_note_upload((void *)b->image, img_w, img_h, lv);
+                        continue;
+                    }
+                }
                 VkSpan s = vk_transient((uint64_t)l.w * l.h * 4, 16);
                 if (pre_rgba) {
                     size_t sz = (size_t)l.w * l.h * 4;
                     memcpy(s.ptr, pre_rgba + pre_off, sz);
                     pre_off += sz;
                 } else {
-                    const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
                     size_t blk_bytes = (size_t)l.wb * l.hb * 16;
                     if (blk_bytes > astc_scratch_cap) {
                         uint8_t *nb = realloc(astc_scratch, blk_bytes);
@@ -1221,7 +1289,7 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
                 }
                 VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = l.w, .bufferImageHeight = l.h,
                                         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, layer, 1},
-                                        .imageExtent = {l.w < level_w(b, lv) ? l.w : level_w(b, lv), l.h < level_h(b, lv) ? l.h : level_h(b, lv), 1}};
+                                        .imageExtent = {img_w, img_h, 1}};
                 vk_dl_note_upload((void *)b->image, rg.imageExtent.width, rg.imageExtent.height, rg.imageSubresource.mipLevel);
                 vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
                 continue;

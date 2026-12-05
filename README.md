@@ -5,7 +5,7 @@
 # Engage Recomp
 
 Experimental native Linux recompilation of **Fire Emblem Engage 2.0.0**, aimed
-at Steam Deck. Version **0.3.8** uses static ARM64-to-C translation and a Vulkan
+at Steam Deck. Version **0.3.9** uses static ARM64-to-C translation and a Vulkan
 runtime derived from [FE3H Recomp](https://gitlab.com/onerag90/fe3h-recomp) and
 [LASRecomp](https://github.com/peiikai/LASRecomp).
 
@@ -13,7 +13,13 @@ runtime derived from [FE3H Recomp](https://gitlab.com/onerag90/fe3h-recomp) and
 applied to the base game.** Update-only files are insufficient. No game files,
 recompiled game library, saves, mods, or shader cache are distributed.
 
-## What's new in 0.3.8
+## What's new in 0.3.9
+
+- **Major stutter & hitch reduction:** GPU compute ASTC LDR texture decoding, async GPU buffer copies (`vkCmdCopyBuffer`) with repeated-readback promotion and copy-hazard cooldown, deferred `ALIAS` unregistration, exact post-process barriers, faster 8-byte pipeline hashing, reduced Cobalt per-sound logging, and faster TLS memory-region lookup.
+- **Somniel outfits in battle fix:** preserves mount/class animation bits when applying Somniel outfits in combat so mounted/unique characters such as Alfred no longer briefly T-pose on their mount at battle start.
+- **Combat rumble duration:** hit vibration pulses last `+0.2 s` longer (`450 ms` on landed hits, `380 ms` on guarded hits).
+
+### Previous (0.3.8)
 
 - **Cobalt Mod Loader support (experimental):** run Cobalt mods (XML/MSBT patches, `.zip` mods, `Data/` bundles, and `.nro` plugins) compiled automatically into `engagemods.so` with one-click rebuilds from **F1 → Cobalt**.
 - **Optional automatic Cobalt setup in the installer:** during installation or update, you can optionally download and install the latest official Cobalt release from `Raytwo/Cobalt` (only the required `subsdk9` and `cache.lut` files are placed in `mods/Cobalt/`).

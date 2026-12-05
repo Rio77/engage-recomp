@@ -1,10 +1,16 @@
-# Engage Recomp 0.3.8
+# Engage Recomp 0.3.9
 
 Port nativo experimental de Fire Emblem Engage 2.0.0 para Linux y Steam Deck.
 Necesitás tus propios archivos **ExeFS y RomFS del juego base con la actualización
 2.0.0 aplicada**. El instalador no descarga ni incluye el juego.
 
-## Novedades en 0.3.8
+## Novedades en 0.3.9
+
+- **Gran reducción de tirones (stutters):** decodificación de texturas ASTC LDR por GPU (compute shader), copias de buffers asíncronas en GPU (`vkCmdCopyBuffer`) con promoción de lecturas repetidas y cooldown de *copy hazard*, limpieza diferida de alias NVN, barreras exactas de post-proceso, hashing de 8 bytes para pipelines, menor ruido de logs de audio en Cobalt y caché TLS multi-región para accesos de memoria.
+- **Corrección de trajes de Somniel en batalla:** conserva los bits de clase/montura al usar trajes de Somniel en combate para que personajes montados como Alfred no aparezcan brevemente en pose de T al iniciar la batalla.
+- **Duración de vibración en combate:** los pulsos al golpear duran `+0.2 s` más (`450 ms` en golpe directo, `380 ms` en golpe bloqueado).
+
+### Anterior (0.3.8)
 
 - **Soporte de Cobalt Mod Loader (experimental):** compatible con mods de Cobalt (parches XML/MSBT, archivos `.zip`, carpetas `Data/` y plugins `.nro`), compilados automáticamente en `engagemods.so` con recompilación rápida desde **F1 → Cobalt**.
 - **Instalación automática opcional de Cobalt en el instalador:** al instalar o actualizar, el instalador pregunta si querés descargar e instalar la última versión oficial de Cobalt desde `Raytwo/Cobalt`, colocando únicamente los archivos necesarios (`subsdk9` y `cache.lut`) en `mods/Cobalt/`.

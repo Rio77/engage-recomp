@@ -45,18 +45,26 @@ typedef struct {
 static _Thread_local TlsCache g_tls_cache[GMEM_TLS_MAX];
 static _Thread_local int g_tls_last;
 static _Thread_local uint32_t g_tls_rr;
-static _Atomic int g_tls_slots_cfg = -1;
+static _Thread_local int g_tls_slots_tls = -1;
 
 static inline int gmem_tls_slots(void) {
-    int s = atomic_load_explicit(&g_tls_slots_cfg, memory_order_relaxed);
-    if (__builtin_expect(s < 0, 0)) {
+    if (__builtin_expect(g_tls_slots_tls < 0, 0)) {
         const char *e = getenv("ENGAGE_GMEM_TLS_SLOTS");
-        s = (e && e[0]) ? atoi(e) : 16;
+        int s = (e && e[0]) ? atoi(e) : 16;
         if (s < 1) s = 1;
         if (s > GMEM_TLS_MAX) s = GMEM_TLS_MAX;
-        atomic_store_explicit(&g_tls_slots_cfg, s, memory_order_relaxed);
+        g_tls_slots_tls = s;
     }
-    return s;
+    return g_tls_slots_tls;
+}
+
+static inline bool gmem_multi_cache_on(void) {
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char *e = getenv("ENGAGE_GMEM_MULTI_CACHE");
+        on = !e || atoi(e) != 0;
+    }
+    return on != 0;
 }
 
 const char *guest_mem_status_name(GuestMemStatus st) {
@@ -172,6 +180,9 @@ static GuestMemStatus validate_against_snapshot(uint64_t addr, size_t size, uint
             }
 
             uint64_t pos = addr;
+            bool multi = gmem_multi_cache_on();
+            uint64_t run_lo = 0, run_hi = 0;
+            uint32_t run_perm = ~0u;
             res = GMEM_UNMAPPED;
             for (int i = idx; i < n && pos < end; i++) {
                 uint64_t ra = g_regions[i].addr;
@@ -185,15 +196,25 @@ static GuestMemStatus validate_against_snapshot(uint64_t addr, size_t size, uint
                     res = GMEM_NO_PERM;
                     break;
                 }
-                if (pos == addr && end <= re) {
-                    hit_lo = ra;
-                    hit_hi = re;
-                    hit_perm = rp;
+                if (pos == addr) {
+                    run_lo = ra < wlo ? wlo : ra;
+                    run_perm = rp;
+                } else {
+                    run_perm &= rp;
                 }
+                run_hi = re > whi ? whi : re;
                 pos = re;
                 if (pos >= end) {
                     res = GMEM_OK;
+                    if (multi || (run_lo <= addr && end <= re)) {
+                        hit_lo = run_lo;
+                        hit_hi = run_hi;
+                        hit_perm = run_perm;
+                    }
                     break;
+                }
+                if (!multi) {
+                    run_lo = run_hi = 0;
                 }
             }
         }

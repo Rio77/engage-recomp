@@ -39,6 +39,13 @@ int main(void) {
     vk_backend_unlock();
     vk_async_drain();
     CHECK(fences == 8);
+    // Deferred finalize unregisters immediately without draining and frees on renderer_sync().
+    g_alias_pools[0] = (AliasPool){.active = true, .base = ALIAS_BASE, .size = 0x10000,
+                                   .buf = (VkBuffer)(uintptr_t)4, .mem = (VkDeviceMemory)(uintptr_t)5};
+    vk_alias_pool_unregister_deferred(ALIAS_BASE, 0x10000);
+    CHECK(destroyed == 1);
+    renderer_sync();
+    CHECK(destroyed == 2);
     puts("backend drain: ok");
     return 0;
 }

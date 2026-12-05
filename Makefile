@@ -423,6 +423,7 @@ test-vk-queue:
 	$(CC) -O2 -Wall tools/test_stick_deadzone.c -lm -o $(B)/nvn-tests/test_stick_deadzone && $(B)/nvn-tests/test_stick_deadzone
 	$(CC) -O2 -Wall tools/test_rumble_mix.c -o $(B)/nvn-tests/test_rumble_mix && $(B)/nvn-tests/test_rumble_mix
 	$(CC) -O2 -Wall tools/test_present_hold.c -o $(B)/nvn-tests/test_present_hold && $(B)/nvn-tests/test_present_hold
+	$(CC) -O2 -Wall tools/test_outfits_bits.c -o $(B)/nvn-tests/test_outfits_bits && $(B)/nvn-tests/test_outfits_bits
 
 test-nvn-sanitizers:
 	@mkdir -p $(B)/nvn-san

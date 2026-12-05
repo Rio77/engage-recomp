@@ -1,5 +1,19 @@
 # Engage Recomp
 
+## 0.3.9
+
+**English**
+
+- **Major Vulkan & runtime stutter reduction**: GPU compute ASTC LDR texture decoding (`ENGAGE_ASTC_GPU=1`), async `vkCmdCopyBuffer` buffer copies with repeated-readback promotion and copy-hazard cooldown (`ENGAGE_GPU_BUF_COPY=1`, `ENGAGE_COPY_HAZARD_PROMOTE_FRAMES=120`), deferred NVN `ALIAS` unregistration (`ENGAGE_ALIAS_DEFER_FREE=1`), exact post-process barriers (`ENGAGE_EXACT_POST_BARRIER=1`), 8-byte pipeline key hashing (`ENGAGE_FAST_PROG_HASH=1`), reduced per-sound Cobalt audio log spam (`ENGAGE_COBALT_QUIET_AUDIO_LOG=1`), and faster TLS guest-memory region lookups (`ENGAGE_GMEM_MULTI_CACHE=1`).
+- **Somniel outfits in battle fix**: preserved mount/class animation bits when swapping battle outfits so mounted/unique units such as Alfred no longer briefly T-pose on their mount at battle start (`ENGAGE_OUTFITS_KEEP_CLASS_ANIM=1`).
+- **Controller vibration tuning**: extended combat-hit rumble pulse duration by `+0.2 s` (`450 ms` landed / `380 ms` guarded, `ENGAGE_RUMBLE_LONG=1`).
+
+**Español**
+
+- **Reducción importante de tirones (Vulkan y runtime)**: decodificación de texturas ASTC LDR por shader compute en GPU (`ENGAGE_ASTC_GPU=1`), copias de buffers por GPU con `vkCmdCopyBuffer` y cooldown de *copy hazard* (`ENGAGE_GPU_BUF_COPY=1`, `ENGAGE_COPY_HAZARD_PROMOTE_FRAMES=120`), baja diferida de alias NVN (`ENGAGE_ALIAS_DEFER_FREE=1`), barreras exactas de post-proceso (`ENGAGE_EXACT_POST_BARRIER=1`), hashing de 8 bytes en `program_key` (`ENGAGE_FAST_PROG_HASH=1`), menos spam de logs de audio en Cobalt (`ENGAGE_COBALT_QUIET_AUDIO_LOG=1`) y caché multi-región por TLS para accesos de memoria (`ENGAGE_GMEM_MULTI_CACHE=1`).
+- **Corrección de trajes de Somniel en batalla**: conserva los bits de animación de montura/clase al aplicar trajes de Somniel en combate, evitando que unidades montadas o únicas como Alfred inicien en posición de T sobre el caballo (`ENGAGE_OUTFITS_KEEP_CLASS_ANIM=1`).
+- **Ajuste de vibración en combate**: añade `+0.2 s` a la duración de los pulsos de golpe (`450 ms` impacto / `380 ms` bloqueado, `ENGAGE_RUMBLE_LONG=1`).
+
 ## 0.3.8
 
 **English**

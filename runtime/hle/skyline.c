@@ -405,10 +405,25 @@ void hle_getRegionAddress(Cpu *c) {  // void *(Region)
     }
 }
 
+static bool cobalt_quiet_audio_log(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("ENGAGE_COBALT_QUIET_AUDIO_LOG"); on = (e && atoi(e) == 0) ? 0 : 1; }
+    return on != 0;
+}
+
+static bool cobalt_is_audio_spam(const char *p, int n) {
+    if (!p || n <= 0) return false;
+    return (n >= 11 && !memcmp(p, "[GameSound]", 11)) ||
+           (n >= 12 && !memcmp(p, "[PersonVoice", 12)) ||
+           (n >= 22 && !memcmp(p, "Getting Default voice:", 22)) ||
+           (n >= 14 && !memcmp(p, "[SoundManager]", 14));
+}
+
 void hle_skyline_tcp_send_raw(Cpu *c) {  // (const void *data, u64 size): Cobalt's println!
     int n = (int)(c->x[1] > 4096 ? 4096 : c->x[1]);
     const char *p = (const char *)(uintptr_t)c->x[0];
-    LOG("[cobalt] %.*s%s", n, p, (n && p[n - 1] == '\n') ? "" : "\n");
+    if (!cobalt_quiet_audio_log() || !cobalt_is_audio_spam(p, n))
+        LOG("[cobalt] %.*s%s", n, p, (n && p[n - 1] == '\n') ? "" : "\n");
     if (n >= 28 && memmem(p, (size_t)n, "Finished loading all plugins", 28)) {
         g_plugins_loaded = true;
         skyline_flush_needs();

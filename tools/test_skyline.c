@@ -147,6 +147,41 @@ int main(void) {
     snprintf(rmcmd, sizeof rmcmd, "rm -rf '%s'", tmpdir);
     assert(system(rmcmd) == 0);
     skyline_reset();
+
+    // ENGAGE_COBALT_QUIET_AUDIO_LOG filters per-sound Cobalt audio spam while preserving system/plugin messages.
+    {
+        extern void hle_skyline_tcp_send_raw(Cpu *c);
+        char logf[] = "/tmp/test_skyline_log_XXXXXX";
+        int fd = mkstemp(logf);
+        assert(fd >= 0);
+        int saved_err = dup(STDERR_FILENO);
+        assert(saved_err >= 0 && dup2(fd, STDERR_FILENO) >= 0);
+        close(fd);
+        const char *spam = "[GameSound] value_name: Person";
+        const char *voice = "[PersonVoice False]: Event";
+        const char *defv = "Getting Default voice: V_Test";
+        const char *mgr = "[SoundManager] Event name: X";
+        const char *keep = "[catalog] game base-catalog load: 12ms";
+        const char *msgs[5] = {spam, voice, defv, mgr, keep};
+        for (int i = 0; i < 5; i++) {
+            memset(&c, 0, sizeof c);
+            c.x[0] = (uint64_t)(uintptr_t)msgs[i];
+            c.x[1] = strlen(msgs[i]);
+            hle_skyline_tcp_send_raw(&c);
+        }
+        fflush(stderr);
+        dup2(saved_err, STDERR_FILENO);
+        close(saved_err);
+        FILE *lf = fopen(logf, "r");
+        assert(lf);
+        char lbuf[512] = {0};
+        size_t lnr = fread(lbuf, 1, sizeof lbuf - 1, lf);
+        fclose(lf);
+        unlink(logf);
+        assert(lnr > 0 && strstr(lbuf, "base-catalog") && !strstr(lbuf, "GameSound") &&
+               !strstr(lbuf, "PersonVoice") && !strstr(lbuf, "Getting Default") && !strstr(lbuf, "SoundManager"));
+    }
+
     printf("PASS test_skyline\n");
     return 0;
 }

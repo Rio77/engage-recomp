@@ -32,6 +32,27 @@ int main(void) {
     CHECK(copy_hazard_copy(0x1000, 0x100, 1) == 0 && !copy_hazard_dynamic(0x1000, 0x100, 1));
     copy_hazard_reset();
     CHECK(copy_hazard_copy(B, 0x9000, 9000) == 0 && !copy_hazard_dynamic(B, 0x9000, 9000));
+    // override via ENGAGE_COPY_HAZARD_FRAMES when unset/default (30 frames, promoted 120 frames)
+    CHECK(sizeof(CopyHazardPage) == 16);
+    CHECK(copy_hazard_window() == COPY_HAZARD_FRAMES);
+    CHECK(copy_hazard_promote_window() == COPY_HAZARD_PROMOTE_FRAMES);
+    // GPU async write tracking & non-mutating seq queries
+    copy_hazard_read(B + 0x4000, 0x200, 77);
+    CHECK(copy_hazard_read_seq(B + 0x4000, 0x200) == 77);
+    CHECK(!copy_hazard_dynamic(B + 0x4000, 0x200, 200));
+    copy_hazard_write(B + 0x4000, 0x1000, 88);
+    CHECK(copy_hazard_write_seq(B + 0x4000, 0x100) == 88);
+    CHECK(copy_hazard_write_seq(B + 0x5000, 0x100) == 0);
+    // immediate promotion to dynamic quarantine (e.g. after CPU readback sync on GPU copy)
+    CHECK(!copy_hazard_dynamic(B + 0x4000, 0x100, 200));
+    copy_hazard_promote(B + 0x4000, 0x100, 200);
+    CHECK(copy_hazard_dynamic(B + 0x4000, 0x100, 200));
+    CHECK(!copy_hazard_dynamic(B + 0x5000, 0x100, 200));
+    CHECK(copy_hazard_dynamic(B + 0x4000, 0x100, 200 + COPY_HAZARD_FRAMES + 1));
+    CHECK(copy_hazard_dynamic(B + 0x4000, 0x100, 200 + COPY_HAZARD_PROMOTE_FRAMES));
+    CHECK(!copy_hazard_dynamic(B + 0x4000, 0x100, 200 + COPY_HAZARD_PROMOTE_FRAMES + 1));
+    copy_hazard_reset();
+    CHECK(copy_hazard_write_seq(B + 0x4000, 0x100) == 0);
     puts("copy hazard: ok");
     return 0;
 }

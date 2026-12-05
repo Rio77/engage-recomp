@@ -905,8 +905,10 @@ NVN(nvnMemoryPoolFinalize) {
         bool retired = pool_slot_retire(h.slot_index, h.generation);
 #ifndef __APPLE__
         if (retired && p_size && p_storage >= ALIAS_BASE && p_storage < ALIAS_BASE + ALIAS_SIZE) {
+            extern void vk_alias_pool_unregister_deferred(uint64_t addr, uint64_t size) __attribute__((weak));
             extern void vk_alias_pool_unregister(uint64_t addr, uint64_t size) __attribute__((weak));
-            if (vk_alias_pool_unregister) vk_alias_pool_unregister(p_storage, p_size);
+            if (vk_alias_pool_unregister_deferred) vk_alias_pool_unregister_deferred(p_storage, p_size);
+            else if (vk_alias_pool_unregister) vk_alias_pool_unregister(p_storage, p_size);
         }
 #else
         (void)retired; (void)p_storage; (void)p_size;

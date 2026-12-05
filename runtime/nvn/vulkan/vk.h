@@ -96,8 +96,9 @@ typedef struct TexBackend {
     float req_sx, req_sy;  // the output scale it was made for (renderer_set_scale): a change reallocates it
     void *pending_rgba;  // host-produced pixels (video) waiting to be uploaded on the render thread
     uint32_t pending_w, pending_h, pending_stride;
-    uint8_t astc_bw, astc_bh;  // ASTC without GPU support: decoded to RGBA8 on upload (runtime/nvn/astc.c)
+    uint8_t astc_bw, astc_bh;  // ASTC without GPU support: decoded to RGBA8 (compute shader or CPU astc.c)
     bool astc_srgb;
+    bool astc_gpu;
     int tp;              // runtime/nvn/texpatch.c: 0 not checked yet, -1 none, else known UI texture + 1
     uint32_t tp_gen;     // texpatch_generation() it was last uploaded with
     int reg;  // slot in textures.c's live list + 1 (a reboot destroys them all)
@@ -138,6 +139,8 @@ void vk_xlat_stats(uint64_t *hits, uint64_t *misses);
 // ---- device / window (device.c)
 bool vk_init_headless(void);
 void vk_shutdown_headless(void);
+void vk_sync_gpu_buf_writes(uint64_t addr, uint64_t size);
+void vk_gpuprof_mark_end(VkCommandBuffer cb);
 void vk_pipeline_cache_save(void);
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);
 
