@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import argparse
 import ctypes
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -28,7 +29,7 @@ from engage_build import (GAMELIB_ID, build, build_modlib, compiled_hooks, has_c
 from install_core import Installation, atomic_json, digest, sync_dir
 from processes import stop_session
 
-VERSION = '0.3.10'
+VERSION = '0.3.11'
 BUNDLE = Path(__file__).resolve().parents[2] / 'bin'
 ES = os.environ.get('LANG', '').startswith('es')
 SHADER_CACHE_RESERVE = 512 * 1024**2
@@ -47,6 +48,17 @@ COBALT_REQUIRED_FILES = (
     'engage/cobalt/cache.lut',
 )
 COBALT_MAX_ZIP_BYTES = 64 * 1024 * 1024
+COBALT_META_FILE = '.cobalt-release.json'
+# Known official Raytwo/Cobalt subsdk9 SHA-256 hashes for pre-0.3.11 installs lacking .cobalt-release.json
+KNOWN_COBALT_SUBSDK9_TAGS = {
+    'c6b3f0205b64b09ca6552cb1059de97a921ea1ac965ec96add6da358431c9740': 'v1.31.0',
+}
+LAUNCHER_DISPLAY_NAME = 'Fire Emblem: Engage Recomp'
+# All official Fire Emblem Engage 2.0.0 add-on content (AOC) title IDs.
+KNOWN_ENGAGE_DLCS = frozenset({
+    '0100A6301214F001',  # Expansion Pass (Waves 1-4)
+    '0100A6301214F002',  # Order of Heroes Item Set
+})
 
 
 def tr(es, en): return es if ES else en
@@ -86,17 +98,63 @@ def _find_existing_cobalt_dir(mods_dir: Path) -> Path | None:
     return None
 
 
+def installed_cobalt_tag(cobalt_dir: Path) -> str | None:
+    """Return the installed Cobalt release tag when subsdk9 matches recorded metadata or a known release hash."""
+    subsdk_path = cobalt_dir / COBALT_REQUIRED_FILES[0]
+    if not subsdk_path.is_file():
+        return None
+    try:
+        subsdk_hash = digest(subsdk_path)
+    except OSError:
+        return None
+    meta_path = cobalt_dir / COBALT_META_FILE
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError, TypeError):
+            meta = None
+        if isinstance(meta, dict) and meta.get('subsdk9_sha256') == subsdk_hash:
+            tag = meta.get('tag')
+            if isinstance(tag, str) and tag.strip():
+                return tag.strip()
+    return KNOWN_COBALT_SUBSDK9_TAGS.get(subsdk_hash)
+
+
 def choose_cobalt(mods_dir: Path) -> bool:
     existing = _find_existing_cobalt_dir(mods_dir)
     if existing is not None:
+        local_tag = installed_cobalt_tag(existing)
+        try:
+            latest_tag, _ = fetch_cobalt_release_url(timeout=5.0)
+        except (OSError, ValueError, RuntimeError, urllib.error.URLError):
+            return False
+        if local_tag is not None and local_tag == latest_tag:
+            return False
+        if local_tag is not None:
+            prompt_es = (
+                f'Se detectó Cobalt {local_tag} en mods/{existing.name}. Hay una nueva versión oficial disponible '
+                f'({latest_tag}) en GitHub (Raytwo/Cobalt). ¿Querés actualizar Cobalt? Solo se copiarán los '
+                'archivos necesarios (subsdk9 y cache.lut).'
+            )
+            prompt_en = (
+                f'Cobalt {local_tag} is installed in mods/{existing.name}. A newer official release ({latest_tag}) '
+                'is available on GitHub (Raytwo/Cobalt). Update Cobalt? Only the required files (subsdk9 and cache.lut) '
+                'will be installed.'
+            )
+        else:
+            prompt_es = (
+                f'Se detectó Cobalt en mods/{existing.name}. La última versión oficial en GitHub es {latest_tag} '
+                '(Raytwo/Cobalt). ¿Querés descargar e instalar esa versión? Solo se copiarán los archivos '
+                'necesarios (subsdk9 y cache.lut).'
+            )
+            prompt_en = (
+                f'An existing Cobalt installation was found in mods/{existing.name}. The latest official release on '
+                f'GitHub is {latest_tag} (Raytwo/Cobalt). Download and install {latest_tag}? Only the required files '
+                '(subsdk9 and cache.lut) will be installed.'
+            )
         result = dialog(
             '--yesnocancel',
-            tr(
-                f'Se detectó Cobalt en mods/{existing.name}. ¿Querés descargar e instalar la última versión oficial '
-                'desde GitHub (Raytwo/Cobalt)? Solo se copiarán los archivos necesarios (subsdk9 y cache.lut).',
-                f'An existing Cobalt installation was found in mods/{existing.name}. Download and install the latest '
-                'official release from GitHub (Raytwo/Cobalt)? Only the required files (subsdk9 and cache.lut) will be installed.',
-            ),
+            tr(prompt_es, prompt_en),
             '--yes-label', tr('Actualizar Cobalt', 'Update Cobalt'),
             '--no-label', tr('Conservar actual', 'Keep current'),
         )
@@ -160,7 +218,7 @@ def fetch_cobalt_release_url(api_url: str = COBALT_RELEASE_API, timeout: float =
     return tag, chosen
 
 
-def install_cobalt_from_zip(zip_path: Path, mods_dir: Path) -> Path:
+def install_cobalt_from_zip(zip_path: Path, mods_dir: Path, *, release_tag: str | None = None) -> Path:
     """Extract only the Cobalt files used by Engage Recomp (subsdk9 and cache.lut) into mods/Cobalt."""
     payloads: dict[str, bytes] = {}
     with zipfile.ZipFile(zip_path, 'r') as zf:
@@ -204,6 +262,18 @@ def install_cobalt_from_zip(zip_path: Path, mods_dir: Path) -> Path:
                 out.flush()
                 os.fsync(out.fileno())
             dst.chmod(0o644)
+        if release_tag:
+            meta = stage / COBALT_META_FILE
+            meta_payload = json.dumps({
+                'tag': release_tag,
+                'subsdk9_sha256': hashlib.sha256(subsdk).hexdigest(),
+                'cache_lut_sha256': hashlib.sha256(payloads[COBALT_REQUIRED_FILES[1]]).hexdigest(),
+            }, indent=2) + '\n'
+            with meta.open('w', encoding='utf-8') as mf:
+                mf.write(meta_payload)
+                mf.flush()
+                os.fsync(mf.fileno())
+            meta.chmod(0o644)
         if prev is not None and prev.exists():
             os.replace(prev, backup)
             moved_prev = (prev, backup)
@@ -251,7 +321,7 @@ def download_and_install_cobalt(mods_dir: Path, *, api_url: str = COBALT_RELEASE
                 if total > COBALT_MAX_ZIP_BYTES:
                     raise ValueError('Cobalt release archive exceeds maximum allowed size')
                 out.write(chunk)
-        installed = install_cobalt_from_zip(tmp_path, mods_dir)
+        installed = install_cobalt_from_zip(tmp_path, mods_dir, release_tag=tag)
         return tag, installed
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -355,6 +425,84 @@ def copy_dlc(imports, target):
         _copy_tree_parallel(romfs, target / ident / 'romfs')
 
 
+def installed_dlc_ids(extracted_dir: Path) -> set[str]:
+    """Return uppercase 16-hex-digit DLC title IDs currently installed under extracted_dir/dlc."""
+    dlc_dir = extracted_dir / 'dlc'
+    if dlc_dir.is_symlink() or not dlc_dir.is_dir():
+        return set()
+    found: set[str] = set()
+    for entry in dlc_dir.iterdir():
+        if entry.name.startswith('.') or entry.is_symlink() or not entry.is_dir():
+            continue
+        if not re.fullmatch(r'[0-9a-fA-F]{16}', entry.name):
+            continue
+        romfs = entry / 'romfs'
+        romfs_bin = entry / 'romfs.bin'
+        has_romfs = (not romfs.is_symlink() and romfs.is_dir()
+                     and any(p.is_file() and not p.is_symlink() for p in romfs.rglob('*')))
+        has_bin = not romfs_bin.is_symlink() and romfs_bin.is_file()
+        if has_romfs or has_bin:
+            found.add(entry.name.upper())
+    return found
+
+
+def missing_known_dlcs(extracted_dir: Path) -> set[str]:
+    """Return known official Engage DLC title IDs not yet present in extracted_dir/dlc."""
+    return set(KNOWN_ENGAGE_DLCS) - installed_dlc_ids(extracted_dir)
+
+
+def merge_dlc_in_place(imports, extracted_dir: Path):
+    """Install selected DLC titles into extracted_dir/dlc while preserving other existing titles."""
+    dlc_dir = extracted_dir / 'dlc'
+    if dlc_dir.is_symlink():
+        raise ValueError('Installed DLC directory must not be a symbolic link.')
+    dlc_dir.mkdir(exist_ok=True)
+    for ident, romfs in imports:
+        target = dlc_dir / ident
+        if target.is_symlink():
+            raise ValueError('Invalid installed DLC title directory.')
+        stage = dlc_dir / f'.{ident}.installing.{os.getpid()}.{uuid.uuid4().hex[:8]}'
+        backup = dlc_dir / f'.{ident}.backup.{os.getpid()}.{uuid.uuid4().hex[:8]}'
+        moved_prev = False
+        try:
+            _copy_tree_parallel(romfs, stage / 'romfs')
+            if target.exists():
+                os.replace(target, backup)
+                moved_prev = True
+            os.replace(stage, target)
+            sync_dir(dlc_dir)
+        except Exception:
+            shutil.rmtree(stage, ignore_errors=True)
+            if moved_prev and backup.exists() and not target.exists():
+                try:
+                    os.replace(backup, target)
+                except OSError:
+                    pass
+            raise
+        else:
+            if moved_prev and backup.exists():
+                shutil.rmtree(backup, ignore_errors=True)
+
+
+def can_update_in_place(root: Path) -> bool:
+    """Return True if root holds a valid existing installation that can be updated in place."""
+    root = root.expanduser()
+    if root.is_symlink() or not (root / 'current.json').is_file():
+        return False
+    extracted = root / 'extracted'
+    if extracted.is_symlink() or not extracted.is_dir():
+        return False
+    exefs = extracted / 'exefs'
+    romfs = extracted / 'romfs'
+    if exefs.is_symlink() or romfs.is_symlink() or not exefs.is_dir() or not romfs.is_dir():
+        return False
+    try:
+        validate(exefs, romfs)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def validate(exefs, romfs):
     for name, ident in [('main', '8c08b9719e085f91847b5e0f935d9488'),
                         ('sdk', '56ec24747ec9e7f19b3efb062483a19d1da091a8'),
@@ -378,16 +526,17 @@ def launchers(root, app):
     shutil.copy2(BUNDLE / 'icon.png', icon)
     wrapper = root / 'run_appimage.py'
     shutil.copy2(Path(__file__).with_name('run_appimage.py'), wrapper)
-    for name, mode in [('Engage Recomp', '--play')]:
+    for stem, display_name, mode in [('Engage-Recomp', LAUNCHER_DISPLAY_NAME, '--play')]:
         # Shell arguments are quoted independently; paths with spaces remain intact.
-        script = root / (name.replace(' ', '-') + '.sh')
+        script = root / f'{stem}.sh'
         script.write_text('#!/bin/sh\nexec ' +
             shlex.join(['python3', str(wrapper), str(app), '--root', str(root), mode]) + '\n')
         script.chmod(0o755)
-        desktop = root / (name.replace(' ', '-') + '.desktop')
+        desktop = root / f'{stem}.desktop'
         def esc(value): return str(value).replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$')
-        desktop.write_text('[Desktop Entry]\nType=Application\nName=' + name + '\nExec="' + esc(script) +
+        desktop.write_text('[Desktop Entry]\nType=Application\nName=' + display_name + '\nExec="' + esc(script) +
             '"\nIcon=' + str(icon) + '\nTerminal=false\nCategories=Game;\n')
+        desktop.chmod(0o755)
     # Wayland compositors resolve a window icon through its application ID;
     # SDL_SetWindowIcon alone is insufficient there. Match SDL_APP_ID below.
     applications = Path.home() / '.local/share/applications'
@@ -691,14 +840,145 @@ def prepare_shaders_cli(args):
             raise RuntimeError('Shader preparation failed. See ' + str(installation.root / 'installation.log'))
 
 
+def _maybe_install_cobalt(installation: Installation, want_cobalt: bool, noninteractive: bool) -> str | None:
+    if not want_cobalt:
+        return None
+    cprog = _KDialogProgress(tr('Descargando e instalando Cobalt (Raytwo/Cobalt)…',
+                                'Downloading and installing Cobalt (Raytwo/Cobalt)…')) if not noninteractive else None
+    try:
+        cobalt_installed_tag, _ = download_and_install_cobalt(installation.root / 'mods')
+        (installation.root / 'cache/cobalt-needs.txt').unlink(missing_ok=True)
+        return cobalt_installed_tag
+    except (OSError, ValueError, RuntimeError, urllib.error.URLError, zipfile.BadZipFile) as err:
+        if cprog:
+            cprog.close()
+            cprog = None
+        if noninteractive:
+            raise RuntimeError(f'Cobalt download/install failed: {err}') from err
+        cont = dialog(
+            '--warningyesno',
+            tr(
+                f'No se pudo descargar/instalar Cobalt ({err}). ¿Querés continuar la instalación sin Cobalt?',
+                f'Could not download/install Cobalt ({err}). Continue installing without Cobalt?',
+            ),
+            '--yes-label', tr('Continuar sin Cobalt', 'Continue without Cobalt'),
+            '--no-label', tr('Cancelar', 'Cancel'),
+        )
+        if cont.returncode != 0:
+            raise KeyboardInterrupt
+        return None
+    finally:
+        if cprog:
+            cprog.close()
+
+
+def _needs_post_install_rebuild(installation: Installation, reused: bool, cobalt_installed_tag: str | None, log: Path,
+                                *, rebuild_if_stale: bool = False) -> bool:
+    extracted = installation.root / 'extracted'
+    cheats_file, mods_dir = installation.root / 'cheats.txt', installation.root / 'mods'
+    cobalt_needs = installation.root / 'cache/cobalt-needs.txt'
+    need_rebuild = rebuild_if_stale and not reused
+    if reused:
+        try:
+            missing = missing_code_patches(extracted / 'engagegame.so', extracted / 'exefs/main',
+                                           cheats_file, mods_dir, cobalt_needs=cobalt_needs)
+        except (OSError, ValueError) as error:
+            missing = ['(' + str(error) + ')']
+        if missing:
+            _append_log(log, 'Code patches not compiled in yet: ' + ', '.join(missing))
+            need_rebuild = True
+    if not need_rebuild and has_cobalt_mod(mods_dir) and (cobalt_installed_tag is not None or not cobalt_needs.is_file()):
+        _append_log(log, f'Probing and compiling Cobalt hooks ({cobalt_installed_tag or "existing"})')
+        need_rebuild = True
+    return need_rebuild
+
+
+def _finish_install_message(root: Path, shader_status: str, *, updated: bool):
+    if shader_status in ('cancelled', 'failed'):
+        msg = (
+            tr('Actualización completa. ', 'Update complete. ') if updated
+            else tr('Instalación completa. ', 'Installation complete. ')
+        ) + tr(
+            f'La preparación anticipada de shaders se omitió o canceló (se compilarán al jugar). Añadí Engage-Recomp.desktop a Steam como juego externo (aparecerá como "{LAUNCHER_DISPLAY_NAME}"). ',
+            f'Offline shader preparation was skipped or cancelled (shaders will compile on demand). Add Engage-Recomp.desktop to Steam as a non-Steam game (it will appear as "{LAUNCHER_DISPLAY_NAME}"). ',
+        )
+    else:
+        msg = (
+            tr('Actualización completa. ', 'Update complete. ') if updated
+            else tr('Instalación completa. ', 'Installation complete. ')
+        ) + tr(
+            f'Añadí Engage-Recomp.desktop a Steam como juego externo (aparecerá como "{LAUNCHER_DISPLAY_NAME}"). ',
+            f'Add Engage-Recomp.desktop to Steam as a non-Steam game (it will appear as "{LAUNCHER_DISPLAY_NAME}"). ',
+        )
+    dialog('--msgbox', msg + str(root))
+
+
+def _update_in_place(args, root: Path):
+    extracted = root / 'extracted'
+    installed_dlcs = installed_dlc_ids(extracted)
+    missing_dlcs = set(KNOWN_ENGAGE_DLCS) - installed_dlcs
+    dlc = getattr(args, 'dlc', None)
+    if not dlc and not getattr(args, 'no_dlc', False) and not args.noninteractive and missing_dlcs:
+        dlc = choose_dlc(root.parent)
+    imports = validate_dlc(dlc) if dlc else []
+    dlc_folders = [folder for _, folder in imports]
+    if any(root.resolve().is_relative_to(folder.resolve()) or folder.resolve().is_relative_to(root.resolve()) for folder in dlc_folders):
+        raise ValueError('The installation folder must be outside your source dump')
+    want_cobalt = bool(getattr(args, 'cobalt', False))
+    if not want_cobalt and not getattr(args, 'no_cobalt', False) and not args.noninteractive:
+        want_cobalt = choose_cobalt(root / 'mods')
+    parent = next(path for path in (root, *root.parents) if path.exists())
+    dlc_bytes = sum(_scan_no_symlinks_bytes(folder) for folder in dlc_folders)
+    existing_lib = extracted / 'engagegame.so'
+    reused = not getattr(args, 'force', False) and reusable_gamelib(existing_lib)
+    required = dlc_bytes + (1 * 1024**3 if reused else 4 * 1024**3) + SHADER_CACHE_RESERVE
+    if shutil.disk_usage(parent).free < required:
+        raise ValueError(tr('Espacio libre insuficiente para actualizar: ',
+            'Insufficient free space to update: ') + str(round(required / 1024**3, 1)) + ' GiB')
+    app = Path(os.environ.get('APPIMAGE') or getattr(args, 'appimage', None) or '').resolve()
+    if not app.is_file():
+        raise ValueError('Run the packaged AppImage to install')
+    installation = Installation(root)
+    with installation.lock():
+        installation.recover()
+        log = installation.root / 'installation.log'
+        _append_log(log, f'Starting in-place update to {VERSION} (installed DLCs: {sorted(installed_dlcs)}, missing known DLCs: {sorted(missing_dlcs)})')
+        cobalt_installed_tag = _maybe_install_cobalt(installation, want_cobalt, args.noninteractive)
+        if imports:
+            _append_log(log, f'Merging DLC in place: {[ident for ident, _ in imports]}')
+            merge_dlc_in_place(imports, extracted)
+        app_hash = digest(app)
+        stored = installation.add_app(app, app_hash)
+        installation.install_runtime(stored, app_hash)
+        need_rebuild = _needs_post_install_rebuild(installation, reused, cobalt_installed_tag, log,
+                                                   rebuild_if_stale=True)
+        if need_rebuild:
+            rebuild_gamelib(installation, interactive=not args.noninteractive, launch_after=True)
+        installation.commit_in_place(digest(stored), VERSION)
+        launchers(installation.root, stored)
+        shader_status = 'skipped'
+        if not getattr(args, 'no_shaders', False):
+            shader_status = prepare_shaders_step(
+                installation.root,
+                app_path=stored,
+                interactive=not args.noninteractive,
+                log_path=log,
+            )
+    if not args.noninteractive:
+        _finish_install_message(installation.root, shader_status, updated=True)
+
+
 def install(args):
     root = args.root or Path.home() / 'Games/Engage-Recomp'
-    if not args.exefs:
+    if not args.exefs and not args.noninteractive:
         result = dialog('--inputbox', tr('Carpeta de instalación', 'Installation folder'), root)
         if result.returncode: return
         root = Path(result.stdout.strip()).expanduser()
     if root.exists() and any(root.iterdir()) and not (root / 'current.json').is_file() and not (root / '.installer-work').is_dir():
         raise ValueError('Choose an empty dedicated installation folder')
+    if not args.exefs and not getattr(args, 'romfs', None) and can_update_in_place(root):
+        _update_in_place(args, root)
+        return
     exefs = args.exefs or choose('ExeFS — Engage 2.0.0', Path.home())
     romfs = args.romfs or choose('RomFS — Engage 2.0.0', exefs.parent)
     base_bytes = validate(exefs, romfs)
@@ -725,33 +1005,7 @@ def install(args):
     installation = Installation(root)
     with installation.lock():
         installation.recover()
-        cobalt_installed_tag = None
-        if want_cobalt:
-            cprog = _KDialogProgress(tr('Descargando e instalando Cobalt (Raytwo/Cobalt)…',
-                                        'Downloading and installing Cobalt (Raytwo/Cobalt)…')) if not args.noninteractive else None
-            try:
-                cobalt_installed_tag, _ = download_and_install_cobalt(installation.root / 'mods')
-                (installation.root / 'cache/cobalt-needs.txt').unlink(missing_ok=True)
-            except (OSError, ValueError, RuntimeError, urllib.error.URLError, zipfile.BadZipFile) as err:
-                if cprog:
-                    cprog.close()
-                    cprog = None
-                if args.noninteractive:
-                    raise RuntimeError(f'Cobalt download/install failed: {err}') from err
-                cont = dialog(
-                    '--warningyesno',
-                    tr(
-                        f'No se pudo descargar/instalar Cobalt ({err}). ¿Querés continuar la instalación sin Cobalt?',
-                        f'Could not download/install Cobalt ({err}). Continue installing without Cobalt?',
-                    ),
-                    '--yes-label', tr('Continuar sin Cobalt', 'Continue without Cobalt'),
-                    '--no-label', tr('Cancelar', 'Cancel'),
-                )
-                if cont.returncode != 0:
-                    raise KeyboardInterrupt
-            finally:
-                if cprog:
-                    cprog.close()
+        cobalt_installed_tag = _maybe_install_cobalt(installation, want_cobalt, args.noninteractive)
         token, workspace = installation.workspace()
         staged = workspace / 'data/extracted'
         staged.mkdir()
@@ -807,24 +1061,7 @@ def install(args):
             save_incremental_cache(compile_dir, installation.root / 'cache/gamelib-build')
         launchers(installation.root, stored)
         installation.cleanup_workspace(token)
-        extracted = installation.root / 'extracted'
-        cobalt_needs = installation.root / 'cache/cobalt-needs.txt'
-        need_rebuild = False
-        if reused:
-            try:
-                missing = missing_code_patches(extracted / 'engagegame.so', extracted / 'exefs/main',
-                                               cheats_file, mods_dir, cobalt_needs=cobalt_needs)
-            except (OSError, ValueError) as error:
-                missing = ['(' + str(error) + ')']
-            if missing:
-                with log.open('a') as stream:
-                    stream.write('Code patches not compiled in yet: ' + ', '.join(missing) + '\n')
-                need_rebuild = True
-        if not need_rebuild and has_cobalt_mod(mods_dir) and (cobalt_installed_tag is not None or not cobalt_needs.is_file()):
-            with log.open('a') as stream:
-                stream.write(f'Probing and compiling Cobalt hooks ({cobalt_installed_tag or "existing"})\n')
-            need_rebuild = True
-        if need_rebuild:
+        if _needs_post_install_rebuild(installation, reused, cobalt_installed_tag, log):
             rebuild_gamelib(installation, interactive=not args.noninteractive, launch_after=True)
         shader_status = 'skipped'
         if not args.no_shaders:
@@ -835,13 +1072,7 @@ def install(args):
                 log_path=log,
             )
     if not args.noninteractive:
-        if shader_status in ('cancelled', 'failed'):
-            dialog('--msgbox', tr(
-                'Instalación completa. La preparación anticipada de shaders se omitió o canceló (se compilarán al jugar). Añadí Engage-Recomp.sh a Steam como juego externo. ',
-                'Installation complete. Offline shader preparation was skipped or cancelled (shaders will compile on demand). Add Engage-Recomp.sh to Steam as a non-Steam game. ') + str(installation.root))
-        else:
-            dialog('--msgbox', tr('Instalación completa. Añadí Engage-Recomp.sh a Steam como juego externo. ',
-                'Installation complete. Add Engage-Recomp.sh to Steam as a non-Steam game. ') + str(installation.root))
+        _finish_install_message(installation.root, shader_status, updated=False)
 
 
 def _atomic_copy(src: Path, dst: Path):
@@ -942,7 +1173,7 @@ def _run_rebuild_worker(installation: Installation):
 
     # 2) If Cobalt is active, probe its runtime hooks/inline hooks/patches so one rebuild covers everything.
     if modlib_out is not None and has_cobalt_mod(mods_dir):
-        if 0x40bc00 not in compiled_hooks(extracted / 'engagegame.so'):
+        if not reusable_gamelib(extracted / 'engagegame.so') or 0x40bc00 not in compiled_hooks(extracted / 'engagegame.so'):
             # Bootstrap il2cpp_init hook (single chunk) so Cobalt runs during headless probe.
             boot_out = build(
                 BUNDLE,

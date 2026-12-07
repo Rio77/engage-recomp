@@ -1,5 +1,6 @@
 """Tests for Cobalt modlib discovery, coverage detection, build_modlib, and 1-click rebuild flow."""
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 import json
 import os
@@ -343,7 +344,13 @@ class CobaltModlibTests(unittest.TestCase):
             self.assertEqual(installed, mods / 'Cobalt')
             self.assertTrue((installed / 'atmosphere/contents/0100A6301214E000/exefs/subsdk9').is_file())
             self.assertTrue((installed / 'engage/cobalt/cache.lut').is_file())
+            self.assertTrue((installed / app.COBALT_META_FILE).is_file())
+            self.assertEqual(app.installed_cobalt_tag(installed), 'v1.31.0')
             self.assertFalse((installed / 'atmosphere/contents/0100A6301214E000/exefs/main.npdm').exists())
+
+            # Modifying subsdk9 invalidates the recorded metadata tag
+            (installed / 'atmosphere/contents/0100A6301214E000/exefs/subsdk9').write_bytes(_fake_nso(0xCD))
+            self.assertIsNone(app.installed_cobalt_tag(installed))
 
         # Untrusted host must be rejected
         bad_json = json.dumps({
@@ -353,6 +360,67 @@ class CobaltModlibTests(unittest.TestCase):
         with mock.patch.object(app.urllib.request, 'urlopen', return_value=_FakeResp(bad_json, app.COBALT_RELEASE_API)):
             with self.assertRaises(ValueError):
                 app.fetch_cobalt_release_url()
+
+    def test_choose_cobalt_skips_prompt_when_up_to_date_or_offline_and_prompts_on_update(self):
+        import hashlib
+        import io
+        import urllib.error
+
+        class _FakeResp(io.BytesIO):
+            def __init__(self, payload: bytes, url: str):
+                super().__init__(payload)
+                self._url = url
+            def geturl(self):
+                return self._url
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                self.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mods = Path(tmp) / 'mods'
+            subsdk = mods / 'Cobalt/atmosphere/contents/0100A6301214E000/exefs/subsdk9'
+            subsdk.parent.mkdir(parents=True)
+            subsdk_bytes = _fake_nso(0xAA)
+            subsdk.write_bytes(subsdk_bytes)
+            subsdk_hash = hashlib.sha256(subsdk_bytes).hexdigest()
+
+            # 1) Known pre-0.3.11 subsdk9 hash (without .cobalt-release.json) matching latest tag skips dialog
+            latest_v131 = json.dumps({
+                'tag_name': 'v1.31.0',
+                'assets': [{'name': 'release.zip', 'browser_download_url': 'https://github.com/Raytwo/Cobalt/releases/download/v1.31.0/release.zip'}],
+            }).encode('utf-8')
+            with mock.patch.dict(app.KNOWN_COBALT_SUBSDK9_TAGS, {subsdk_hash: 'v1.31.0'}, clear=True), \
+                 mock.patch.object(app.urllib.request, 'urlopen', return_value=_FakeResp(latest_v131, app.COBALT_RELEASE_API)), \
+                 mock.patch.object(app, 'dialog', side_effect=AssertionError('must not prompt when already on v1.31.0')):
+                self.assertFalse(app.choose_cobalt(mods))
+
+            # 2) Matching .cobalt-release.json tag skips dialog
+            (mods / 'Cobalt' / app.COBALT_META_FILE).write_text(
+                json.dumps({'tag': 'v1.31.0', 'subsdk9_sha256': subsdk_hash}),
+                encoding='utf-8',
+            )
+            with mock.patch.object(app.urllib.request, 'urlopen', return_value=_FakeResp(latest_v131, app.COBALT_RELEASE_API)), \
+                 mock.patch.object(app, 'dialog', side_effect=AssertionError('must not prompt when metadata matches latest')):
+                self.assertFalse(app.choose_cobalt(mods))
+
+            # 3) Newer release on GitHub prompts with both current and latest versions
+            latest_v132 = json.dumps({
+                'tag_name': 'v1.32.0',
+                'assets': [{'name': 'release.zip', 'browser_download_url': 'https://github.com/Raytwo/Cobalt/releases/download/v1.32.0/release.zip'}],
+            }).encode('utf-8')
+            with mock.patch.object(app.urllib.request, 'urlopen', return_value=_FakeResp(latest_v132, app.COBALT_RELEASE_API)), \
+                 mock.patch.object(app, 'dialog', return_value=SimpleNamespace(returncode=0)) as mock_dialog:
+                self.assertTrue(app.choose_cobalt(mods))
+            mock_dialog.assert_called_once()
+            prompt_text = mock_dialog.call_args.args[1]
+            self.assertIn('v1.31.0', prompt_text)
+            self.assertIn('v1.32.0', prompt_text)
+
+            # 4) Network failure keeps existing Cobalt silently without prompting
+            with mock.patch.object(app.urllib.request, 'urlopen', side_effect=urllib.error.URLError('offline')), \
+                 mock.patch.object(app, 'dialog', side_effect=AssertionError('must not prompt when offline')):
+                self.assertFalse(app.choose_cobalt(mods))
 
 
 if __name__ == '__main__':

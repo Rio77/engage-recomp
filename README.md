@@ -5,7 +5,7 @@
 # Engage Recomp
 
 Experimental native Linux recompilation of **Fire Emblem Engage 2.0.0**, aimed
-at Steam Deck. Version **0.3.10** uses static ARM64-to-C translation and a Vulkan
+at Steam Deck. Version **0.3.11** uses static ARM64-to-C translation and a Vulkan
 runtime derived from [FE3H Recomp](https://gitlab.com/onerag90/fe3h-recomp) and
 [LASRecomp](https://github.com/peiikai/LASRecomp).
 
@@ -13,7 +13,15 @@ runtime derived from [FE3H Recomp](https://gitlab.com/onerag90/fe3h-recomp) and
 applied to the base game.** Update-only files are insufficient. No game files,
 recompiled game library, saves, mods, or shader cache are distributed.
 
-## What's new in 0.3.10
+## What's new in 0.3.11
+
+- **Automatic in-place updates:** when running the installer against an existing Engage Recomp folder, it now automatically detects the existing installation and updates it in place — no need to select your ExeFS/RomFS dump again or copy ~17 GiB of game files again.
+- **Smart DLC detection:** during an in-place update, the installer checks which official Fire Emblem Engage DLCs (`0100A6301214F001` Expansion Pass Waves 1–4 and `0100A6301214F002` Order of Heroes Item Set) are already installed, automatically skips the DLC prompt when all are present, and only offers to add missing DLCs (merging them cleanly into `extracted/dlc/` without touching existing files).
+- **Smart Cobalt version detection:** records the installed Cobalt release (`tag` + `subsdk9` SHA-256, and recognizes pre-existing `v1.31.0` installs), checks `Raytwo/Cobalt` on GitHub before asking, and only prompts to update when a newer release is available (skipping the prompt automatically when already up to date or offline).
+- **Steam shortcut display name:** generated launchers (`Engage-Recomp.desktop` and desktop app registration) now use **`Fire Emblem: Engage Recomp`** as the display name while keeping `Engage-Recomp.sh` intact for existing shortcuts.
+- **Instant upgrades when codegen matches:** `engagegame.so` (and `engagemods.so`) are only rebuilt when `GAMELIB_ID`, mods/patches, or Cobalt require it, keeping updates from `0.3.10` virtually instant while still upgrading `0.3.9` and earlier seamlessly.
+
+### Previous (0.3.10)
 
 - **Stutter-free Somniel exploration:** pre-warmed `DEVICE_LOCAL` VMA texture pool for decoded ASTC images (auto-sized by VRAM: `3456 MiB` on `>= 6 GiB` devices such as Steam Deck, `1536 MiB` on `>= 4 GiB`; `ENGAGE_VMA_TEX_POOL_MB`), eliminating mid-walk `vkAllocateMemory` stalls across Somniel and battle-to-Somniel reloads, alongside faster Vulkan descriptor-set, dynamic-state, and texture-view hot paths.
 - **Higher 3D combat FPS (Divine Paralogues & heavy battles):** ARM64-to-C codegen improvements (`engage-035-perf-v8`) with inline `FPCR.FZ` scalar/SIMD fast paths, localized `NZCV` flags, and register-only SIMD loops, combined with runtime CPU optimizations (64 KB 2-way `rt_dispatch` cache, native `libm` HLE math, TLS `pthread_getspecific` cache, zero-frame leaf `guest_mem_validate_range`, AVX 128-bit `engage_ldxp`, and targeted thread pause polling).
@@ -45,8 +53,8 @@ recompiled game library, saves, mods, or shader cache are distributed.
    compiles the game library locally. Progress details go to `installation.log`; cancellation
    leaves the current installation usable (and cancelling during shader prep leaves the compiled game playable with on-demand fallback). Keep ample free space for your dump,
    generated sources, compiler objects, shader caches and the recovery copy on upgrades.
-4. Add `Engage-Recomp.sh` in the installation folder to Steam as a non-Steam
-   game. It runs natively: **do not enable Proton**. Use the supplied PNG for
+4. Add `Engage-Recomp.desktop` (or `Engage-Recomp.sh`) in the installation folder to Steam as a non-Steam
+   game (using `Engage-Recomp.desktop` registers it directly as **Fire Emblem: Engage Recomp**). It runs natively: **do not enable Proton**. Use the supplied PNG for
    Steam artwork if desired. Choose 30 or 60 FPS while playing in **F1 → Video → Frame rate**.
    You can also re-run offline shader preparation anytime after an AppImage or GPU driver update via
    `Engage-Recomp-<ver>.AppImage --prepare-shaders --root ~/Games/Engage-Recomp` (or pass `--no-shaders` during installation to skip it).
@@ -86,13 +94,17 @@ loads can be slow. See [VALIDATION.md](VALIDATION.md) and [CHANGES.md](CHANGES.m
 ## Data, updates and recovery
 
 Saves and configuration live in the chosen installation root, separately from
-`extracted`. The installer stages a replacement before switching it into place.
-Previous extracted data remains in `.recovery`; failed builds remain under
+`extracted`. When you run the installer against an existing installation without
+new ExeFS/RomFS flags, it detects the existing game files and updates the runtime,
+launchers, and shaders in place without re-copying ~17 GiB of game data (and
+only prompts for DLC if any official add-ons are missing). Fresh installs and
+full ExeFS/RomFS reinstalls stage a replacement before switching it into place
+and preserve the previous `extracted` data in `.recovery`; failed builds remain under
 `.installer-work` for diagnosis. Do not delete these while installing or playing.
-For an update, run the new installer and select the same installation folder
-(when `GAMELIB_ID` matches, the compiled game library is reused in minutes).
-Rerun the installer to recover an interrupted activation. Back up your saves
-before changing versions. No automatic update or cloud synchronization is installed.
+When updating across versions whose `GAMELIB_ID` matches, the compiled game
+library is reused immediately. Rerun the installer to recover an interrupted
+activation. Back up your saves before changing versions. No automatic update or
+cloud synchronization is installed.
 
 ## Build and licenses
 

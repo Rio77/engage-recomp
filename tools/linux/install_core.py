@@ -216,7 +216,7 @@ class Installation:
         if staged.is_symlink() or not staged.is_dir() or not staged.resolve().is_relative_to(work.resolve()):
             raise InstallError('The prepared game files are missing.')
         app = self.root / 'apps' / (app_hash + '.AppImage')
-        if not re.fullmatch('[0-9a-f]{64}', app_hash) or app.is_symlink() or digest(app) != app_hash:
+        if not re.fullmatch('[0-9a-f]{64}', app_hash) or app.is_symlink() or not app.is_file() or digest(app) != app_hash:
             raise InstallError('The prepared application could not be verified.')
         # User mods are separate from the original files and are retained on reinstall.
         if (current / 'mods').exists():
@@ -266,6 +266,26 @@ class Installation:
         self.journal.unlink()
         sync_dir(self.root)
         return backup if backup.exists() else None
+
+    def commit_in_place(self, app_hash, version):
+        """Update current.json atomically while reusing existing extracted/ in place."""
+        if self.journal.exists():
+            raise InstallError('Recover the previous installation first.')
+        current = self.root / 'extracted'
+        if current.is_symlink() or not current.is_dir():
+            raise InstallError('The installed game files are missing.')
+        app = self.root / 'apps' / (app_hash + '.AppImage')
+        if not re.fullmatch('[0-9a-f]{64}', app_hash) or app.is_symlink() or not app.is_file() or digest(app) != app_hash:
+            raise InstallError('The prepared application could not be verified.')
+        manifest = self.root / 'current.json'
+        previous = json.loads(manifest.read_text(encoding='utf-8')) if manifest.exists() else None
+        token = (previous or {}).get('token')
+        if not isinstance(token, str) or not re.fullmatch('[0-9a-f]{32}', token):
+            token = uuid.uuid4().hex
+        entry = {'format': 1, 'token': token, 'app_sha256': app_hash, 'version': version}
+        atomic_json(manifest, entry)
+        sync_dir(self.root)
+        return entry
 
     def recover(self):
         if not self.journal.exists():

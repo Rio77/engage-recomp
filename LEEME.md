@@ -1,10 +1,18 @@
-# Engage Recomp 0.3.10
+# Engage Recomp 0.3.11
 
 Port nativo experimental de Fire Emblem Engage 2.0.0 para Linux y Steam Deck.
 Necesitás tus propios archivos **ExeFS y RomFS del juego base con la actualización
 2.0.0 aplicada**. El instalador no descarga ni incluye el juego.
 
-## Novedades en 0.3.10
+## Novedades en 0.3.11
+
+- **Actualización automática sin volver a copiar el juego:** al ejecutar el instalador sobre una carpeta existente de Engage Recomp, detecta automáticamente la instalación previa y actualiza en el lugar, sin pedir de nuevo tus carpetas ExeFS/RomFS ni volver a copiar ~17 GiB de archivos.
+- **Detección inteligente de DLC:** durante una actualización automática, el instalador revisa qué DLC oficiales de Fire Emblem Engage ya están instalados (`0100A6301214F001` Pase de Expansión Oleadas 1–4 y `0100A6301214F002` Set de la Orden de Héroes); si ya tenés todos, omite la pregunta directamente, y solo ofrece instalar nuevos si falta alguno (fusionándolos en `extracted/dlc/` sin tocar los archivos existentes).
+- **Detección inteligente de versión de Cobalt:** guarda la versión instalada de Cobalt (`tag` + SHA-256 de `subsdk9`, reconociendo también instalaciones previas de `v1.31.0`), consulta `Raytwo/Cobalt` antes de preguntar y solo ofrece actualizar si hay una versión más nueva (omitiendo la pregunta si ya estás al día o sin conexión).
+- **Nombre del acceso directo en Steam:** los lanzadores `.desktop` generados (`Engage-Recomp.desktop` y el registro del escritorio) ahora muestran el nombre **`Fire Emblem: Engage Recomp`**, manteniendo `Engage-Recomp.sh` sin cambios para no romper accesos directos anteriores.
+- **Actualización instantánea si coincide el codegen:** `engagegame.so` (y `engagemods.so`) solo se recompilan si cambia `GAMELIB_ID`, los parches/mods o Cobalt, por lo que actualizar desde la `0.3.10` es casi instantáneo y actualizar desde `0.3.9` o anteriores sigue siendo automático.
+
+### Anterior (0.3.10)
 
 - **Exploración fluida sin tirones en Somniel:** nuevo pool VMA pre-calentado en `DEVICE_LOCAL` para texturas ASTC decodificadas (auto-escalado según VRAM: `3456 MiB` en equipos `>= 6 GiB` como Steam Deck, `1536 MiB` en `>= 4 GiB`; `ENGAGE_VMA_TEX_POOL_MB`), eliminando los bloqueos de `vkAllocateMemory` al recorrer Somniel o volver tras un combate, junto con optimizaciones en los caminos calientes de descriptores, estado dinámico y vistas de texturas Vulkan.
 - **Más FPS en combates 3D exigentes (Anexo Divino y batallas pesadas):** mejoras en la generación ARM64-a-C (`engage-035-perf-v8`) con rutas rápidas en línea para `FPCR.FZ` escalar/SIMD, localización de flags `NZCV` y bucles SIMD en registros, sumadas a optimizaciones de CPU en el runtime (caché `rt_dispatch` de 64 KB de 2 vías, HLE nativo de `libm`, caché TLS para `pthread_getspecific`, ruta hoja sin marco en `guest_mem_validate_range`, `engage_ldxp` de 128 bits con AVX y polling selectivo de pausas).
@@ -36,8 +44,8 @@ Necesitás tus propios archivos **ExeFS y RomFS del juego base con la actualizac
    No se admiten contenedores NSP/XCI/NCA cifrados.
 3. Esperá la generación, la compilación local y la preparación de shaders.
    El detalle queda en `installation.log`. No requiere Podman ni instalar paquetes en SteamOS.
-4. Añadí `Engage-Recomp.sh`, dentro de la instalación, como juego externo a Steam.
-   **No actives Proton**. Elegí 30 o 60 FPS mientras jugás desde
+4. Añadí `Engage-Recomp.desktop` (o `Engage-Recomp.sh`), dentro de la instalación, como juego externo a Steam
+   (con `.desktop` se registra directamente como **Fire Emblem: Engage Recomp**). **No actives Proton**. Elegí 30 o 60 FPS mientras jugás desde
    **F1 → Video → Frame rate**. La elección se conserva al cerrar.
 
 La AppImage también se puede ejecutar directamente, dándole permiso de ejecución.
@@ -46,11 +54,13 @@ El kit usa extracción automática para no depender de FUSE. Se necesitan Python
 
 ## Actualización, mods y respaldos
 
-Para actualizar, ejecutá el instalador nuevo y elegí la misma carpeta (cuando
-coincide `GAMELIB_ID`, se reutiliza la librería compilada en pocos minutos).
-Las partidas y la configuración quedan en la carpeta elegida. La instalación
-prepara el reemplazo aparte y conserva la anterior en `.recovery`. No borres
-`save` ni tu respaldo.
+Al ejecutar el instalador nuevo sobre una carpeta ya instalada, detecta
+automáticamente tus archivos de juego y actualiza en el lugar sin pedir otra vez
+ExeFS/RomFS ni volver a copiar el juego (y solo pregunta por DLC si falta alguno
+oficial; cuando coincide `GAMELIB_ID`, reutiliza `engagegame.so` al instante).
+Las partidas y la configuración quedan en la carpeta elegida. En instalaciones
+nuevas o reinstalaciones completas con `--exefs`/`--romfs`, prepara el reemplazo
+aparte y conserva la anterior en `.recovery`. No borres `save` ni tu respaldo.
 
 **Mods, Cobalt y cheats (experimental):** poné cada mod (carpeta o `.zip` de Cobalt)
 dentro de `~/Games/Engage-Recomp/mods/`: mods RomFS (`romfs/` o `Data/`), parches

@@ -1,5 +1,21 @@
 # Engage Recomp
 
+## 0.3.11
+
+**English**
+
+- **Automatic in-place update installer (`install_core.py`, `app.py`)**: added `Installation.commit_in_place` and `_update_in_place` so running the installer against an existing Engage Recomp folder without `--exefs`/`--romfs` automatically reuses existing ExeFS/RomFS and game files without re-prompting for dumps or copying ~17 GiB of data, updates launchers/caches/shaders, and only triggers `_needs_post_install_rebuild` when `GAMELIB_ID`, active code patches, `--force`, or Cobalt setup requires recompiling `engagegame.so`/`engagemods.so`.
+- **Smart official DLC detection (`app.py`)**: added `KNOWN_ENGAGE_DLCS` (`0100A6301214F001` Expansion Pass Waves 1–4 and `0100A6301214F002` Order of Heroes Item Set), `installed_dlc_ids`, `missing_known_dlcs`, and `merge_dlc_in_place` so updates skip the DLC prompt when all official DLCs are already installed and cleanly merge only missing DLCs when requested.
+- **Smart Cobalt version detection & Steam shortcut name (`app.py`, `package_engage.sh`)**: added `.cobalt-release.json` metadata tracking + `KNOWN_COBALT_SUBSDK9_TAGS` (`v1.31.0`) and `installed_cobalt_tag` so `choose_cobalt` checks `Raytwo/Cobalt` latest tag and skips the prompt when already up to date or offline; updated `LAUNCHER_DISPLAY_NAME` and `.desktop` entries to `Fire Emblem: Engage Recomp`.
+- **Unit tests (`tools/linux/test_in_place_update.py`, `test_cobalt_build.py`)**: added unit tests covering in-place commit, automatic update detection, missing vs. complete DLC handling, `merge_dlc_in_place`, conditional rebuild gating, Cobalt release version checking, and `.desktop` launcher display naming.
+
+**Español**
+
+- **Instalador con actualización automática en el lugar (`install_core.py`, `app.py`)**: añade `Installation.commit_in_place` y `_update_in_place` para que, al ejecutar el instalador sobre una carpeta existente de Engage Recomp sin `--exefs`/`--romfs`, reutilice automáticamente ExeFS/RomFS y los archivos del juego sin pedir nuevamente las rutas ni copiar ~17 GiB, actualizando lanzadores, caché y shaders y recompilando `engagegame.so`/`engagemods.so` mediante `_needs_post_install_rebuild` solo cuando cambia `GAMELIB_ID`, los parches activos, `--force` o Cobalt.
+- **Detección inteligente de DLC oficiales (`app.py`)**: añade `KNOWN_ENGAGE_DLCS` (`0100A6301214F001` Pase de Expansión Oleadas 1–4 y `0100A6301214F002` Set de la Orden de Héroes), `installed_dlc_ids`, `missing_known_dlcs` y `merge_dlc_in_place` para omitir el aviso de DLC cuando ya están todos instalados y fusionar limpiamente solo los faltantes si el usuario los agrega.
+- **Detección inteligente de Cobalt y nombre en Steam (`app.py`, `package_engage.sh`)**: añade `.cobalt-release.json`, `KNOWN_COBALT_SUBSDK9_TAGS` (`v1.31.0`) e `installed_cobalt_tag` para consultar la última versión en `Raytwo/Cobalt` antes de preguntar y omitir el aviso si Cobalt ya está al día o sin conexión; actualiza `LAUNCHER_DISPLAY_NAME` y los `.desktop` a `Fire Emblem: Engage Recomp`.
+- **Pruebas unitarias (`tools/linux/test_in_place_update.py`, `test_cobalt_build.py`)**: añade pruebas que validan el commit en el lugar, la detección automática de actualizaciones, los casos con DLC completo/faltante, `merge_dlc_in_place`, la condición de recompilación, la verificación de versión de Cobalt y el nombre del lanzador `.desktop`.
+
 ## 0.3.10
 
 **English**
