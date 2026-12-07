@@ -47,6 +47,7 @@ void guest_mem_test_clear(void);
 
 // Validates [addr, addr + size) against levels 1-3 without dereferencing addr.
 GuestMemStatus guest_mem_validate_range(uint64_t addr, size_t size, size_t align, uint32_t req_perm);
+uint64_t guest_mem_seq(void);
 
 // Safe checked read/write wrappers (never dereference addr unless validation returns GMEM_OK).
 GuestMemStatus guest_mem_read_checked(uint64_t addr, void *dst, size_t size, size_t align);

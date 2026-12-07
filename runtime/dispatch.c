@@ -166,7 +166,8 @@ static void build_table_index(FnTable *ft) {
     ft->npages = npages;
 }
 
-static unsigned g_dcache_mask = (1u << 13) - 1u;  // default 8192 slots = 128 KB (ENGAGE_DCACHE_BITS)
+static unsigned g_dcache_mask = (1u << 11) - 1u;  // default 2048 2-way sets = 4096 entries = 64 KB (ENGAGE_DCACHE_BITS)
+static int g_dcache_2way = 1;                     // A/B toggle: ENGAGE_DCACHE_2WAY=0 -> legacy 1-way direct-mapped
 
 // The mods' modules loaded this boot (runtime/modlib.c): a table each, kept for the next boots (the library stays).
 static void add_mod_tables(void) {
@@ -186,12 +187,21 @@ static void add_mod_tables(void) {
 void dispatch_init(void) {  // (after gamelib_load)
     static bool built;
     if (built) { add_mod_tables(); return; }
+    const char *tw_env = getenv("ENGAGE_DCACHE_2WAY");
+    g_dcache_2way = (!tw_env || atoi(tw_env) != 0) ? 1 : 0;
     const char *bits_env = getenv("ENGAGE_DCACHE_BITS");
     if (bits_env && bits_env[0]) {
         int b = atoi(bits_env);
-        if (b < 10) b = 10;
-        if (b > 15) b = 15;
+        if (g_dcache_2way) {
+            if (b < 8) b = 8;
+            if (b > 13) b = 13;
+        } else {
+            if (b < 10) b = 10;
+            if (b > 13) b = 13;
+        }
         g_dcache_mask = (1u << b) - 1u;
+    } else {
+        g_dcache_mask = g_dcache_2way ? ((1u << 11) - 1u) : ((1u << 13) - 1u);
     }
     const GameLibTables *g = gamelib_tables();
     uint64_t nm = *g->main_count, ns = *g->sdk_count;
@@ -228,13 +238,27 @@ GuestFn dispatch_lookup(uint64_t addr) {
     return NULL;
 }
 
-// Direct-mapped thread-local cache in front of the O(1) module index
-#define DCACHE_MAX 32768
-typedef struct { uint64_t addr; GuestFn fn; } DcacheEntry;
-static __thread DcacheEntry dcache[DCACHE_MAX];
+// 2-way set-associative thread-local cache in front of the O(1) module index.
+// Each 32-byte set packs both ways into half a 64-byte cache line (zero extra cache-line fetches for way 1).
+#define DCACHE_MAX 8192
+typedef struct __attribute__((aligned(32))) {
+    uint64_t addr0, addr1;
+    GuestFn fn0, fn1;
+} DcacheSet;
+static __thread DcacheSet dcache[DCACHE_MAX];
 
 static inline unsigned dcache_slot(uint64_t pc) {
-    return (unsigned)((pc >> 2) ^ (pc >> 17)) & g_dcache_mask;
+    return (unsigned)((pc >> 2) ^ (pc >> 14)) & g_dcache_mask;
+}
+
+static inline void dcache_insert(unsigned h, uint64_t pc, GuestFn f) {
+    DcacheSet *s = &dcache[h];
+    if (g_dcache_2way && s->addr0 && s->addr0 != pc) {
+        s->fn1 = s->fn0;
+        s->addr1 = s->addr0;
+    }
+    s->fn0 = f;
+    s->addr0 = pc;
 }
 
 static inline bool hle_dcache_on(void) {
@@ -248,7 +272,7 @@ static inline bool hle_dcache_on(void) {
 
 // Every thread's cache, so a hook (runtime/hle/skyline.c) can make them all forget the address it redirects.
 #define MAX_DCACHES 1024
-static DcacheEntry *dcaches[MAX_DCACHES];
+static DcacheSet *dcaches[MAX_DCACHES];
 static int ndcaches;
 static bool dcaches_overflow;
 static pthread_mutex_t dcaches_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -277,9 +301,12 @@ static void dcache_register(void) {
 void dispatch_forget(uint64_t pc) {
     unsigned h = dcache_slot(pc);
     pthread_mutex_lock(&dcaches_lock);
-    for (int i = 0; i < ndcaches; i++)
-        if (__atomic_load_n(&dcaches[i][h].addr, __ATOMIC_RELAXED) == pc)
-            __atomic_store_n(&dcaches[i][h].addr, 0, __ATOMIC_RELAXED);
+    for (int i = 0; i < ndcaches; i++) {
+        if (__atomic_load_n(&dcaches[i][h].addr0, __ATOMIC_RELAXED) == pc)
+            __atomic_store_n(&dcaches[i][h].addr0, 0, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&dcaches[i][h].addr1, __ATOMIC_RELAXED) == pc)
+            __atomic_store_n(&dcaches[i][h].addr1, 0, __ATOMIC_RELAXED);
+    }
     if (dcaches_overflow) LOG("[dispatch] too many threads: %llx may still run unhooked\n", (unsigned long long)pc);
     pthread_mutex_unlock(&dcaches_lock);
 }
@@ -311,8 +338,7 @@ __attribute__((noinline)) static GuestFn dispatch_slow(Cpu *c) {
     unsigned h = dcache_slot(pc);
     if (__builtin_expect(!dcache_known, 0)) dcache_register();
     if (__builtin_expect(skyline_hook_count() != 0, 0) && skyline_hooked(pc)) {
-        dcache[h].addr = pc;
-        dcache[h].fn = hook_enter;
+        dcache_insert(h, pc, hook_enter);
         return hook_enter;
     }
     if (pc >= HLE_BASE && pc < HLE_BASE + HLE_SIZE) {
@@ -320,10 +346,7 @@ __attribute__((noinline)) static GuestFn dispatch_slow(Cpu *c) {
         int i = (int)((pc - HLE_BASE) / 16);
         if (i < hle_count) {
             if (hle_slots[i].fn) {
-                if (hle_dcache_on()) {
-                    dcache[h].addr = pc;
-                    dcache[h].fn = hle_slots[i].fn;
-                }
+                if (hle_dcache_on()) dcache_insert(h, pc, hle_slots[i].fn);
                 return hle_slots[i].fn;
             }
             unimpl_pc = pc;
@@ -332,10 +355,7 @@ __attribute__((noinline)) static GuestFn dispatch_slow(Cpu *c) {
     }
     for (int i = 0; i < override_count; i++) {
         if (overrides[i].addr == pc) {
-            if (hle_dcache_on()) {
-                dcache[h].addr = pc;
-                dcache[h].fn = overrides[i].fn;
-            }
+            if (hle_dcache_on()) dcache_insert(h, pc, overrides[i].fn);
             return overrides[i].fn;
         }
     }
@@ -345,25 +365,35 @@ __attribute__((noinline)) static GuestFn dispatch_slow(Cpu *c) {
         const char *s = loader_symbol_at(c->x[30], &off);
         FATAL("no function at %llx (lr=%llx %s+%llx)\n", pc, c->x[30], s ? s : "?", off);
     }
-    dcache[h].addr = pc;
-    dcache[h].fn = f;
+    dcache_insert(h, pc, f);
     return f;
 }
 
 // A cache miss / an HLE call: looked up, then tail-called. Kept out of rt_dispatch so the cached path needs no stack
 // frame: with the lookup inlined, every guest indirect call saved and restored registers on the way through (it was
 // 17% of the game thread's samples in Mabe on an M-series Mac, with the macOS TLS call).
-__attribute__((noinline)) static void dispatch_miss(Cpu *c) {
+__attribute__((noinline, cold)) static void dispatch_miss(Cpu *c) {
     GuestFn f = dispatch_slow(c);
     __attribute__((musttail)) return f(c);
 }
 
+__attribute__((noinline, cold)) static void dispatch_unwind_and_go(Cpu *c) {
+    rt_unwind_point();
+    __attribute__((musttail)) return dispatch_miss(c);
+}
+
 // Always tail-calls, so chains of indirect jumps don't grow the host stack.
 void rt_dispatch(Cpu *c) {
-    if (__builtin_expect(g_rt_unwind != 0, 0)) rt_unwind_point();
-    unsigned h = dcache_slot(c->pc);
-    if (__builtin_expect(dcache[h].addr == c->pc, 1)) {
-        GuestFn f = dcache[h].fn;
+    if (__builtin_expect(g_rt_unwind != 0, 0))
+        __attribute__((musttail)) return dispatch_unwind_and_go(c);
+    uint64_t pc = c->pc;
+    unsigned h = dcache_slot(pc);
+    if (__builtin_expect(dcache[h].addr0 == pc, 1)) {
+        GuestFn f = dcache[h].fn0;
+        __attribute__((musttail)) return f(c);
+    }
+    if (g_dcache_2way && __builtin_expect(dcache[h].addr1 == pc, 1)) {
+        GuestFn f = dcache[h].fn1;
         __attribute__((musttail)) return f(c);
     }
     __attribute__((musttail)) return dispatch_miss(c);

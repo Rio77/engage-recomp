@@ -384,10 +384,16 @@ test-cobalt:
 
 test-libc-hle:
 	@mkdir -p $(B)/nvn-tests
-	$(CC) -O2 -g -fno-strict-aliasing -Wall -Wextra -Iruntime $(OSFLAGS) tools/test_libc_hle.c runtime/hle/libc_fast.c runtime/guest_mem.c -Wl,--gc-sections -pthread -o $(B)/nvn-tests/test_libc_hle
+	$(CC) -O2 -g -fno-strict-aliasing -Wall -Wextra -Iruntime $(OSFLAGS) tools/test_libc_hle.c runtime/hle/libc_fast.c runtime/guest_mem.c -Wl,--gc-sections -pthread -lm -o $(B)/nvn-tests/test_libc_hle
 	$(B)/nvn-tests/test_libc_hle
 	ENGAGE_HLE_LIBC=0 TEST_EXPECT_LIBC_OFF=1 $(B)/nvn-tests/test_libc_hle
 	ENGAGE_HLE_TLS=0 TEST_EXPECT_TLS_OFF=1 $(B)/nvn-tests/test_libc_hle
+	ENGAGE_HLE_MATH=0 TEST_EXPECT_MATH_OFF=1 $(B)/nvn-tests/test_libc_hle
+
+test-simd-fp-fz:
+	@mkdir -p $(B)/nvn-tests
+	$(CC) -O2 -g -march=x86-64-v3 -fno-strict-aliasing -Wall -Iruntime $(OSFLAGS) tools/test_simd_fp_fz.c -lm -o $(B)/nvn-tests/test_simd_fp_fz
+	$(B)/nvn-tests/test_simd_fp_fz
 
 # (the code generator's contract with the runtime: the guest half is built like generated code)
 test-guest-abi:

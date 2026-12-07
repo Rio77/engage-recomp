@@ -214,6 +214,67 @@ static inline uint32_t logic32(CPU_REF, uint32_t r) { c->nzcv = MKFLAGS(r >> 31,
 ADC_IMPL(64, )
 ADC_IMPL(32, )
 
+// ---- local-variable flags (used by gen.py localize_nzcv to eliminate dead NZCV bit-packing across calls/returns)
+#define FLAG_NL(nz) (((nz) >> 31) & 1)
+#define FLAG_ZL(nz) (((nz) >> 30) & 1)
+#define FLAG_CL(nz) (((nz) >> 29) & 1)
+#define FLAG_VL(nz) (((nz) >> 28) & 1)
+#define COND_EQ_L(nz) (FLAG_ZL(nz))
+#define COND_NE_L(nz) (!FLAG_ZL(nz))
+#define COND_CS_L(nz) (FLAG_CL(nz))
+#define COND_CC_L(nz) (!FLAG_CL(nz))
+#define COND_MI_L(nz) (FLAG_NL(nz))
+#define COND_PL_L(nz) (!FLAG_NL(nz))
+#define COND_VS_L(nz) (FLAG_VL(nz))
+#define COND_VC_L(nz) (!FLAG_VL(nz))
+#define COND_HI_L(nz) (FLAG_CL(nz) && !FLAG_ZL(nz))
+#define COND_LS_L(nz) (!(FLAG_CL(nz) && !FLAG_ZL(nz)))
+#define COND_GE_L(nz) (FLAG_NL(nz) == FLAG_VL(nz))
+#define COND_LT_L(nz) (FLAG_NL(nz) != FLAG_VL(nz))
+#define COND_GT_L(nz) (!FLAG_ZL(nz) && FLAG_NL(nz) == FLAG_VL(nz))
+#define COND_LE_L(nz) (!(!FLAG_ZL(nz) && FLAG_NL(nz) == FLAG_VL(nz)))
+
+static inline uint64_t adds64_l(uint64_t *nz, uint64_t a, uint64_t b) {
+    uint64_t r = a + b;
+    *nz = MKFLAGS(r >> 63, r == 0, r < a, ((a ^ r) & (b ^ r)) >> 63);
+    return r;
+}
+static inline uint64_t subs64_l(uint64_t *nz, uint64_t a, uint64_t b) {
+    uint64_t r = a - b;
+    *nz = MKFLAGS(r >> 63, r == 0, a >= b, ((a ^ b) & (a ^ r)) >> 63);
+    return r;
+}
+static inline uint32_t adds32_l(uint64_t *nz, uint32_t a, uint32_t b) {
+    uint32_t r = a + b;
+    *nz = MKFLAGS(r >> 31, r == 0, r < a, ((a ^ r) & (b ^ r)) >> 31);
+    return r;
+}
+static inline uint32_t subs32_l(uint64_t *nz, uint32_t a, uint32_t b) {
+    uint32_t r = a - b;
+    *nz = MKFLAGS(r >> 31, r == 0, a >= b, ((a ^ b) & (a ^ r)) >> 31);
+    return r;
+}
+static inline uint64_t logic64_l(uint64_t *nz, uint64_t r) { *nz = MKFLAGS(r >> 63, r == 0, 0, 0); return r; }
+static inline uint32_t logic32_l(uint64_t *nz, uint32_t r) { *nz = MKFLAGS(r >> 31, r == 0, 0, 0); return r; }
+#define ADC_IMPL_L(N)                                                                       \
+    static inline uint##N##_t adc##N##_l(uint64_t nz, uint##N##_t a, uint##N##_t b) {       \
+        return a + b + (uint##N##_t)FLAG_CL(nz);                                            \
+    }                                                                                       \
+    static inline uint##N##_t sbc##N##_l(uint64_t nz, uint##N##_t a, uint##N##_t b) {       \
+        return a - b - 1 + (uint##N##_t)FLAG_CL(nz);                                        \
+    }                                                                                       \
+    static inline uint##N##_t adcs##N##_l(uint64_t *nz, uint##N##_t a, uint##N##_t b) {     \
+        uint##N##_t cin = FLAG_CL(*nz), r = a + b + cin;                                    \
+        int carry = cin ? r <= a : r < a;                                                   \
+        *nz = MKFLAGS(r >> (N - 1), r == 0, carry, ((a ^ r) & (b ^ r)) >> (N - 1));         \
+        return r;                                                                           \
+    }                                                                                       \
+    static inline uint##N##_t sbcs##N##_l(uint64_t *nz, uint##N##_t a, uint##N##_t b) {     \
+        return adcs##N##_l(nz, a, (uint##N##_t)~b);                                         \
+    }
+ADC_IMPL_L(64)
+ADC_IMPL_L(32)
+
 // ---- bit ops
 #define ROR64(v, r) ((uint64_t)(v) >> ((r) & 63) | (uint64_t)(v) << ((64 - ((r) & 63)) & 63))
 #define ROR32(v, r) ((uint32_t)(v) >> ((r) & 31) | (uint32_t)(v) << ((32 - ((r) & 31)) & 31))

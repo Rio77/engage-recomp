@@ -237,6 +237,11 @@ static TexLayout g_tunic_layout;  // (the game's tunic texture: its levels' plac
 static bool g_tunic_layout_ok;
 bool texpatch_is_item_cursor(int id) { return id >= 0 && id < g_nrefs && g_refs[id].role == R_ITEM_CURSOR; }
 
+int texpatch_known_count(void) {
+    pthread_once(&g_once, load_refs);
+    return g_nrefs;
+}
+
 int texpatch_identify(const NvnTexture *t) {
     pthread_once(&g_once, load_refs);
     if (!t->addr || t->depth > 1) return -1;

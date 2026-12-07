@@ -427,7 +427,62 @@ static void create_image(NvnTexture *t, TexBackend *b) {
                             .samples = (VkSampleCountFlagBits)samples, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage,
                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
-    VkResult r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL);
+    bool astc_gtt = false;
+    if (b->astc_bw && !depthfmt && samples == 1 && !(t->flags & 4)) {
+        // Static decoded RGBA8 ASTC textures exceed Steam Deck's 1 GiB physical VRAM carveout (~1.7 GiB in Somniel),
+        // even though RADV reports a 6 GiB synthetic DEVICE_LOCAL heap. Keep dedicated VRAM for render targets/depth
+        // and place decoded ASTC images in shared GTT on integrated GPUs (same physical LPDDR5).
+        // Optional GTT placement for decoded RGBA8 ASTC textures on iGPUs.
+        // A/B benchmark on Steam Deck LCD showed VMA budget + 64 MiB blocks on DEVICE_LOCAL beats GTT
+        // (0 walk hitches >=50ms, 2 >=33ms vs 8 with cached GTT), so default=0 (keep toggle for A/B).
+        // A/B toggle: ENGAGE_ASTC_GTT_PREFER=0 (default: DEVICE_LOCAL), 1 (cached GTT on iGPU), 2 (AUTO), 3 (WC GTT).
+        static int astc_gtt_mode = -1;
+        if (astc_gtt_mode < 0) {
+            const char *e = getenv("ENGAGE_ASTC_GTT_PREFER");
+            astc_gtt_mode = e ? atoi(e) : 0;
+        }
+        bool igpu = (g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        if (astc_gtt_mode == 1) {
+            if (igpu) {
+                ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+                ai.preferredFlags = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+                astc_gtt = true;
+            } else {
+                ai.usage = VMA_MEMORY_USAGE_AUTO;
+            }
+        } else if (astc_gtt_mode == 2) {
+            ai.usage = VMA_MEMORY_USAGE_AUTO;
+        } else if (astc_gtt_mode == 3) {
+            ai.usage = igpu ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST : VMA_MEMORY_USAGE_AUTO;
+            astc_gtt = igpu;
+        }
+    }
+    if (g_vk.tex_pool && b->astc_bw && !depthfmt && samples == 1 && !astc_gtt && !(t->flags & 4))
+        ai.pool = g_vk.tex_pool;
+    VmaAllocationInfo ainfo = {0};
+    extern uint64_t prof_up_ns, prof_vma_img_ns, prof_vma_img_cnt;
+    uint64_t vma_t0 = prof_up_ns != ~0ull ? SDL_GetTicksNS() : 0;
+    VkResult r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, &ainfo);
+    if (r != VK_SUCCESS && ai.pool != VK_NULL_HANDLE) {
+        ai.pool = VK_NULL_HANDLE;
+        r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, &ainfo);
+    }
+    if (prof_up_ns != ~0ull) {
+        prof_vma_img_ns += SDL_GetTicksNS() - vma_t0;
+        prof_vma_img_cnt++;
+    }
+    if (r == VK_SUCCESS && b->astc_bw) {
+        static bool logged_astc_mem;
+        if (!logged_astc_mem) {
+            logged_astc_mem = true;
+            VkMemoryPropertyFlags mf = 0;
+            vmaGetMemoryTypeProperties(g_vk.vma, ainfo.memoryType, &mf);
+            LOG("[vk] astc image mem: type %u (%s%s%s) prefer_host=%d\n", ainfo.memoryType,
+                (mf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ? "device-local " : "system-gtt ",
+                (mf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ? "host-visible " : "",
+                (mf & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? "cached" : "", astc_gtt ? 1 : 0);
+        }
+    }
     if (r != VK_SUCCESS) {
         LOG("[vk] image creation failed (%d): nvn fmt %#x %ux%ux%u target %u\n", r, t->format, t->width, t->height, t->depth, t->target);
         ci.format = vf = VK_FORMAT_R8G8B8A8_UNORM;
@@ -1400,10 +1455,24 @@ static ViewEnt view_tab[VIEW_TAB];
 // Views may still be referenced by submitted or pending work: destroyed once that has completed.
 void vk_views_forget(TexBackend *b) { views_forget(b); }
 uint32_t vk_view_gen;  // bumped whenever a cached view may be destroyed (exec.c's per-frame texture memo)
+static bool view_gen_precise_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("ENGAGE_VIEW_GEN_PRECISE");
+        on = (!e || atoi(e) != 0) ? 1 : 0;
+    }
+    return on != 0;
+}
 static void views_forget(TexBackend *b) {
-    vk_view_gen++;
+    bool removed = false;
     for (int i = 0; i < VIEW_TAB; i++)
-        if (view_tab[i].b == b) { defer((Dead){.view = view_tab[i].view}); view_tab[i].b = NULL; view_tab[i].view = VK_NULL_HANDLE; }
+        if (view_tab[i].b == b) {
+            defer((Dead){.view = view_tab[i].view});
+            view_tab[i].b = NULL;
+            view_tab[i].view = VK_NULL_HANDLE;
+            removed = true;
+        }
+    if (removed || !view_gen_precise_on()) vk_view_gen++;
 }
 
 VkImageView vk_image_view(TexBackend *b, VkImageViewType type, VkFormat fmt, uint32_t lv0, uint32_t nlv, uint32_t ly0,

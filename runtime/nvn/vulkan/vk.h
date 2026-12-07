@@ -33,11 +33,14 @@ typedef struct {
     VkQueue queue, present_queue;
     uint32_t qfam, present_qfam;
     VmaAllocator vma;
+    VmaPool tex_pool;          // optional pre-warmed DEVICE_LOCAL pool for static decoded ASTC textures
+    uint32_t tex_pool_type;
     VkPhysicalDeviceProperties props;
     VkPipelineCache pcache;
     VkSemaphore timeline;      // value = last completed submission number
     VkCommandPool pool;        // render thread only
-    bool custom_border, divisor, host_import, placed_heap;
+    bool custom_border, divisor, host_import, placed_heap, mem_budget;
+    uint64_t device_local_bytes;  // total DEVICE_LOCAL heap bytes (UMA carveout detection)
     // VK_EXT_depth_bias_control: depth bias in 24-bit units on the float depth that stands in for DEPTH24 (exec.c)
     bool bias_unorm, bias_exact;
     bool storage_images;  // shaderStorageImageWriteWithoutFormat: compute shaders can store to images (SUST)

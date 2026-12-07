@@ -11,7 +11,7 @@ import re
 import sys
 import time
 
-GAMELIB_ID = 'engage-035-perf-v6'
+GAMELIB_ID = 'engage-035-perf-v8'
 
 # cheats.py / modpatch.py: beside this file in the AppImage, in tools/ in a source checkout
 for _dir in (Path(__file__).resolve().parent, Path(__file__).resolve().parents[1]):

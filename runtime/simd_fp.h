@@ -23,14 +23,14 @@ SI T FN(fz)(CPU_REF, T x) { return __builtin_expect(c->fpcr & FPCR_FZ, 0) ? FN(f
 SI T FN(neg)(T x) { return FN(fv)(FN(fb)(x) ^ SGN); }
 
 // FPProcessNaN(s): first signalling NaN (quietened), else first quiet NaN, else (invalid op) default NaN
-SN T FN(nan1)(CPU_REF, T a) {
+SN __attribute__((cold, const)) T FN(nan1)(uint32_t fpcr, T a) {
     U x = FN(fb)(a);
-    if (!(c->fpcr & FPCR_DN) && FN(isnan)(x)) return FN(fv)(x | QB);
+    if (!(fpcr & FPCR_DN) && FN(isnan)(x)) return FN(fv)(x | QB);
     return FN(fv)(DNAN);
 }
-SN T FN(nan2)(CPU_REF, T a, T b) {
+SN __attribute__((cold, const)) T FN(nan2)(uint32_t fpcr, T a, T b) {
     U x = FN(fb)(a), y = FN(fb)(b);
-    if (!(c->fpcr & FPCR_DN)) {
+    if (!(fpcr & FPCR_DN)) {
         if (FN(issnan)(x)) return FN(fv)(x | QB);
         if (FN(issnan)(y)) return FN(fv)(y | QB);
         if (FN(isnan)(x)) return a;
@@ -38,9 +38,9 @@ SN T FN(nan2)(CPU_REF, T a, T b) {
     }
     return FN(fv)(DNAN);
 }
-SN T FN(nan3)(CPU_REF, T a, T b, T d) {
+SN __attribute__((cold, const)) T FN(nan3)(uint32_t fpcr, T a, T b, T d) {
     U x = FN(fb)(a), y = FN(fb)(b), z = FN(fb)(d);
-    if (!(c->fpcr & FPCR_DN)) {
+    if (!(fpcr & FPCR_DN)) {
         if (FN(issnan)(x)) return FN(fv)(x | QB);
         if (FN(issnan)(y)) return FN(fv)(y | QB);
         if (FN(issnan)(z)) return FN(fv)(z | QB);
@@ -74,16 +74,16 @@ SN T FN(rsqrts)(T a, T b) {
 }
 
 // ARM result for a lane flagged by FBAD (operands already flushed).
-SN T FN(fix)(CPU_REF, int op, T a, T b, T d) {
+SN __attribute__((cold, const)) T FN(fix)(uint32_t fpcr, int op, T a, T b, T d) {
     U x = FN(fb)(a), y = FN(fb)(b), z = FN(fb)(d);
     int nan = FN(isnan)(x) || FN(isnan)(y);
     switch (op) {
-    case FOP_SQRT: return FN(nan1)(c, a); // NaN in, or negative -> default NaN
+    case FOP_SQRT: return FN(nan1)(fpcr, a); // NaN in, or negative -> default NaN
     case FOP_MADD:
         if (FN(isnan)(x) || FN(isnan)(y) || FN(isnan)(z)) {
             if (FN(isqnan)(x) && ((FN(isinf)(y) && FN(iszero)(z)) || (FN(iszero)(y) && FN(isinf)(z))))
                 return FN(fv)(DNAN);
-            return FN(nan3)(c, a, b, d);
+            return FN(nan3)(fpcr, a, b, d);
         }
         return FN(fv)(DNAN);
     case FOP_MULX:
@@ -98,21 +98,21 @@ SN T FN(fix)(CPU_REF, int op, T a, T b, T d) {
             return FN(rsqrts)(a, b);
         }
         break;
-    case FOP_NMUL: return FN(neg)(FN(nan2)(c, a, b));
-    case FOP_ABD: return FN(fv)(FN(fb)(FN(nan2)(c, a, b)) & ~SGN);
+    case FOP_NMUL: return FN(neg)(FN(nan2)(fpcr, a, b));
+    case FOP_ABD: return FN(fv)(FN(fb)(FN(nan2)(fpcr, a, b)) & ~SGN);
     }
-    return FN(nan2)(c, a, b);
+    return FN(nan2)(fpcr, a, b);
 }
 
 // FMAX/FMIN/FMAXNM/FMINNM (operands already flushed)
-SI T FN(minmax)(CPU_REF, int op, T a, T b) {
+SI T FN(minmax)(uint32_t fpcr, int op, T a, T b) {
     U x = FN(fb)(a), y = FN(fb)(b);
     if (__builtin_expect(FN(isnan)(x) || FN(isnan)(y), 0)) {
         if (op == FOP_MAXNM || op == FOP_MINNM) {
             if (FN(isqnan)(x) && !FN(isnan)(y)) return b;
             if (FN(isqnan)(y) && !FN(isnan)(x)) return a;
         }
-        return FN(nan2)(c, a, b);
+        return FN(nan2)(fpcr, a, b);
     }
     if (op == FOP_MAX || op == FOP_MAXNM) return a == b ? FN(fv)(x & y) : a > b ? a : b;
     return a == b ? FN(fv)(x | y) : a < b ? a : b;
@@ -121,17 +121,16 @@ SI T FN(minmax)(CPU_REF, int op, T a, T b) {
 
 // FPCR.FZ / RMode path: flush inputs, round in the FPCR mode, flush tiny results (tininess is detected
 // before rounding on ARM: a result rounded up to the smallest normal is recomputed toward zero).
-SN T FN(slow)(CPU_REF, int op, T a, T b, T d) {
+SN __attribute__((cold)) T FN(slow)(uint32_t fpcr, int op, T a, T b, T d) {
 #pragma STDC FENV_ACCESS ON
-    uint64_t fpcr = c->fpcr;
     if (fpcr & FPCR_FZ) a = FN(flush)(a), b = FN(flush)(b), d = FN(flush)(d);
-    if (FMINMAX(op)) return FN(minmax)(c, op, a, b);
+    if (FMINMAX(op)) return FN(minmax)(fpcr, op, a, b);
     int old = fegetround();
     fesetround(simd_fe_mode(fpcr));
     volatile T va = a, vb = b, vd = d;
     volatile T vr = op == FOP_RSQRTS ? FN(rsqrts)(va, vb) : FCALC(op, va, vb, vd, K);
     T r = vr;
-    if (FBAD(op, r)) vr = FN(fix)(c, op, a, b, d), r = vr;
+    if (FBAD(op, r)) vr = FN(fix)(fpcr, op, a, b, d), r = vr;
     if ((fpcr & FPCR_FZ) && (FN(fb)(r) & ~SGN) <= MINN && !FN(iszero)(FN(fb)(r))) {
         if ((FN(fb)(r) & ~SGN) == MINN) {
             fesetround(FE_TOWARDZERO);
@@ -146,39 +145,108 @@ SN T FN(slow)(CPU_REF, int op, T a, T b, T d) {
 }
 
 // Scalar FP op (constant op folds the selection).
+// Fast path for FPCR.FZ=1 with default RMode=0 (round-to-nearest): flush inputs in registers and compute natively
+// without fegetround/fesetround or volatile spills; strictly-subnormal results flush inline, NaN uses fix(),
+// and only exact |r| == MINN (pre-rounding tininess boundary) falls back to slow().
 SI T FN(op)(CPU_REF, int op, T a, T b, T d) {
-    if (__builtin_expect(c->fpcr & FPCR_SLOW, 0)) return FN(slow)(c, op, a, b, d);
-    if (FMINMAX(op)) return FN(minmax)(c, op, a, b);
+    uint32_t fpcr = (uint32_t)c->fpcr;
+    if (__builtin_expect(fpcr & FPCR_SLOW, 0)) {
+#ifndef ENGAGE_NO_FZ_FAST
+        if (__builtin_expect((fpcr & FPCR_RM) == 0, 1)) {
+            a = FN(flush)(a);
+            if (op != FOP_SQRT) b = FN(flush)(b);
+            if (op == FOP_MADD) d = FN(flush)(d);
+            if (FMINMAX(op)) return FN(minmax)(fpcr, op, a, b);
+            T r = FCALC(op, a, b, d, K);
+            U ru = FN(fb)(r), rmag = ru & ~SGN;
+            if (__builtin_expect(FBAD(op, r) || (rmag != 0 && rmag <= MINN), 0)) {
+                if (rmag != 0 && rmag < MINN) return FN(fv)(ru & SGN);
+                if (rmag == MINN) return FN(slow)(fpcr, op, a, b, d);
+                return FN(fix)(fpcr, op, a, b, d);
+            }
+            return r;
+        }
+#endif
+        return FN(slow)(fpcr, op, a, b, d);
+    }
+    if (FMINMAX(op)) return FN(minmax)(fpcr, op, a, b);
     T r = FCALC(op, a, b, d, K);
-    if (__builtin_expect(FBAD(op, r), 0)) r = FN(fix)(c, op, a, b, d);
+    if (__builtin_expect(FBAD(op, r), 0)) r = FN(fix)(fpcr, op, a, b, d);
     return r;
 }
 
-SN VT FN(vslow)(CPU_REF, int op, VT a, VT b, VT d) {
+SN __attribute__((cold)) VT FN(vslow)(uint32_t fpcr, int op, VT a, VT b, VT d) {
     VT r;
-    for (int i = 0; i < NL; i++) r[i] = FN(op)(c, op, a[i], b[i], d[i]);
+    for (int i = 0; i < NL; i++) r[i] = FN(slow)(fpcr, op, a[i], b[i], d[i]);
     return r;
 }
 
 SI VTU FN(vsel)(VTS m, VTU x, VTU y) { return (x & (VTU)m) | (y & ~(VTU)m); }
 
+SI VT FN(vflush)(VT a) {
+    VTU u = (VTU)a, mag = u & ~((VTU){} + SGN);
+    VTS den = (mag != 0) & ((u & EXPM) == 0);
+    return (VT)FN(vsel)(den, u & SGN, u);
+}
+
 // NaN lanes of a two-operand op, as nan2() picks them: a, else b, else the default NaN (invalid operation). Signalling
 // operands and FPCR.DN take the lane-by-lane path. Games keep junk in unused lanes: this is not rare everywhere.
-SN VT FN(vnan)(CPU_REF, int op, VT a, VT b, VT r) {
+SN __attribute__((cold, const)) VT FN(vnan)(uint32_t fpcr, int op, VT a, VT b, VT r) {
     VTU x = (VTU)a, y = (VTU)b, q = (VTU){} + QB;
     VTS xn = a != a, yn = b != b;
-    if (__builtin_expect((c->fpcr & FPCR_DN) || __builtin_reduce_or((xn & ((x & q) == 0)) | (yn & ((y & q) == 0))), 0))
-        return FN(vslow)(c, op, a, b, a);
+    if (__builtin_expect((fpcr & FPCR_DN) || __builtin_reduce_or((xn & ((x & q) == 0)) | (yn & ((y & q) == 0))), 0))
+        return FN(vslow)(fpcr, op, a, b, a);
     VTU n = FN(vsel)(xn, x, FN(vsel)(yn, y, (VTU){} + DNAN));
     return (VT)FN(vsel)(r != r, n, (VTU)r);
 }
 
-// Vector FP op: native lanes, any NaN (or FPCR.FZ/RMode) reruns all lanes through the scalar path.
+// Vector FP op: native SIMD lanes for both standard FPCR and FPCR.FZ=1 with RMode=0 (Unity job workers/skinning);
+// strictly-subnormal lanes flush inline, unused-lane NaNs in ADD/SUB/MUL/DIV use vnan(), and only exact |r| == MINN
+// or non-default RMode fall back to vslow().
 SI VT FN(vop)(CPU_REF, int op, VT a, VT b, VT d) {
-    if (__builtin_expect(c->fpcr & FPCR_SLOW, 0)) return FN(vslow)(c, op, a, b, d);
+    uint32_t fpcr = (uint32_t)c->fpcr;
+    if (__builtin_expect(fpcr & FPCR_SLOW, 0)) {
+#ifndef ENGAGE_NO_FZ_FAST
+        if (__builtin_expect((fpcr & FPCR_RM) == 0, 1)) {
+            a = FN(vflush)(a);
+            if (op != FOP_SQRT) b = FN(vflush)(b);
+            if (op == FOP_MADD) d = FN(vflush)(d);
+            VT r;
+            if (FMINMAX(op)) {
+                if (__builtin_expect(__builtin_reduce_or((a != a) | (b != b)) != 0, 0)) return FN(vslow)(fpcr, op, a, b, d);
+                VTU x = (VTU)a, y = (VTU)b;
+                if (op == FOP_MAX || op == FOP_MAXNM)
+                    r = (VT)FN(vsel)(a > b, x, FN(vsel)(a == b, x & y, y));
+                else
+                    r = (VT)FN(vsel)(a < b, x, FN(vsel)(a == b, x | y, y));
+                return r;
+            }
+            r = FCALC(op, a, b, d, VK);
+            VTU ru = (VTU)r, rmag = ru & ~((VTU){} + SGN);
+            VTS tiny = (rmag != 0) & (rmag <= ((VTU){} + MINN));
+            VTS bad = FBAD(op, r);
+            if (__builtin_expect(__builtin_reduce_or(bad | tiny) != 0, 0)) {
+                VTS subn = (rmag != 0) & (rmag < ((VTU){} + MINN));
+                if (__builtin_reduce_or(subn) != 0)
+                    r = (VT)FN(vsel)(subn, ru & SGN, ru);
+                VTS border = (rmag == ((VTU){} + MINN));
+                if (__builtin_expect(__builtin_reduce_or(border) == 0, 1)) {
+                    if (__builtin_reduce_or(bad) == 0) return r;
+#ifndef ENGAGE_NO_VNAN
+                    if (op == FOP_ADD || op == FOP_SUB || op == FOP_MUL || op == FOP_DIV)
+                        return FN(vnan)(fpcr, op, a, b, r);
+#endif
+                }
+                return FN(vslow)(fpcr, op, a, b, d);
+            }
+            return r;
+        }
+#endif
+        return FN(vslow)(fpcr, op, a, b, d);
+    }
     VT r;
     if (FMINMAX(op)) {
-        if (__builtin_expect(__builtin_reduce_or((a != a) | (b != b)) != 0, 0)) return FN(vslow)(c, op, a, b, d);
+        if (__builtin_expect(__builtin_reduce_or((a != a) | (b != b)) != 0, 0)) return FN(vslow)(fpcr, op, a, b, d);
         VTU x = (VTU)a, y = (VTU)b;
         if (op == FOP_MAX || op == FOP_MAXNM)
             r = (VT)FN(vsel)(a > b, x, FN(vsel)(a == b, x & y, y));
@@ -189,19 +257,15 @@ SI VT FN(vop)(CPU_REF, int op, VT a, VT b, VT d) {
     r = FCALC(op, a, b, d, VK);
     if (__builtin_expect(__builtin_reduce_or(FBAD(op, r)) != 0, 0)) {
 #ifndef ENGAGE_NO_VNAN  // (to compare)
-        if (op == FOP_ADD || op == FOP_SUB || op == FOP_MUL || op == FOP_DIV) return FN(vnan)(c, op, a, b, r);
+        if (op == FOP_ADD || op == FOP_SUB || op == FOP_MUL || op == FOP_DIV) return FN(vnan)(fpcr, op, a, b, r);
 #endif
-        return FN(vslow)(c, op, a, b, d);
+        return FN(vslow)(fpcr, op, a, b, d);
     }
     return r;
 }
 
 SI VT FN(vfz)(CPU_REF, VT a) {
-    if (__builtin_expect(c->fpcr & FPCR_FZ, 0)) {
-        VTU u = (VTU)a, mag = u & ~((VTU){} + SGN);
-        VTS den = (mag != 0) & ((u & EXPM) == 0);
-        a = (VT)FN(vsel)(den, u & SGN, u);
-    }
+    if (__builtin_expect(c->fpcr & FPCR_FZ, 0)) a = FN(vflush)(a);
     return a;
 }
 
@@ -236,7 +300,7 @@ SI T FN(frint)(CPU_REF, T x, int rm) {
     x = FN(fz)(c, x);
     if (rm >= 5) rm = (int)((c->fpcr >> 22) & 3);
     T r = FN(rnd)(x, rm);
-    if (__builtin_expect(r != r, 0)) r = FN(nan1)(c, x);
+    if (__builtin_expect(r != r, 0)) r = FN(nan1)((uint32_t)c->fpcr, x);
     return r;
 }
 SI VT FN(vfrint)(CPU_REF, VT x, int rm) {
@@ -250,9 +314,11 @@ SI VT FN(vfrint)(CPU_REF, VT x, int rm) {
     case 3: r = __builtin_elementwise_trunc(x); break;
     default: r = __builtin_elementwise_round(x); break;
     }
-    if (__builtin_expect(__builtin_reduce_or(r != r) != 0, 0))
+    if (__builtin_expect(__builtin_reduce_or(r != r) != 0, 0)) {
+        uint32_t fpcr = (uint32_t)c->fpcr;
         for (int i = 0; i < NL; i++)
-            if (r[i] != r[i]) r[i] = FN(nan1)(c, x[i]);
+            if (r[i] != r[i]) r[i] = FN(nan1)(fpcr, x[i]);
+    }
     return r;
 }
 
@@ -273,10 +339,10 @@ SI uint64_t FN(toint)(CPU_REF, T x, int rm, int fbits, int ib, int uns) {
 }
 
 // ---- integer -> FP (SCVTF/UCVTF, fixed point), rounded in the FPCR mode
-SN T FN(fromint_slow)(CPU_REF, uint64_t v, int ib, int uns, int fbits) {
+SN __attribute__((cold)) T FN(fromint_slow)(uint32_t fpcr, uint64_t v, int ib, int uns, int fbits) {
 #pragma STDC FENV_ACCESS ON
     int old = fegetround();
-    fesetround(simd_fe_mode(c->fpcr));
+    fesetround(simd_fe_mode(fpcr));
     volatile uint64_t vv = v;
     volatile T r;
     if (uns) r = ib == 32 ? (T)(uint32_t)vv : (T)vv;
@@ -287,7 +353,8 @@ SN T FN(fromint_slow)(CPU_REF, uint64_t v, int ib, int uns, int fbits) {
     return x;
 }
 SI T FN(fromint)(CPU_REF, uint64_t v, int ib, int uns, int fbits) {
-    if (__builtin_expect(c->fpcr & FPCR_RM, 0)) return FN(fromint_slow)(c, v, ib, uns, fbits);
+    uint32_t fpcr = (uint32_t)c->fpcr;
+    if (__builtin_expect(fpcr & FPCR_RM, 0)) return FN(fromint_slow)(fpcr, v, ib, uns, fbits);
     T r;
     if (uns) r = ib == 32 ? (T)(uint32_t)v : (T)v;
     else r = ib == 32 ? (T)(int32_t)v : (T)(int64_t)v;
@@ -298,7 +365,7 @@ SI T FN(fromint)(CPU_REF, uint64_t v, int ib, int uns, int fbits) {
 // ---- reciprocal estimates (bit-exact ARMv8.0 pseudocode)
 SI T FN(recpe)(CPU_REF, T a) {
     U x = FN(fb)(FN(fz)(c, a)), s = x & SGN;
-    if (FN(isnan)(x)) return FN(nan1)(c, a);
+    if (FN(isnan)(x)) return FN(nan1)((uint32_t)c->fpcr, a);
     if (FN(isinf)(x)) return FN(fv)(s);
     if (FN(iszero)(x)) return FN(fv)(s | EXPM);
     U mag = x & ~SGN;
@@ -324,7 +391,7 @@ SI T FN(recpe)(CPU_REF, T a) {
 }
 SI T FN(rsqrte)(CPU_REF, T a) {
     U x = FN(fb)(FN(fz)(c, a)), s = x & SGN;
-    if (FN(isnan)(x)) return FN(nan1)(c, a);
+    if (FN(isnan)(x)) return FN(nan1)((uint32_t)c->fpcr, a);
     if (FN(iszero)(x)) return FN(fv)(s | EXPM);
     if (s) return FN(fv)(DNAN);
     if (FN(isinf)(x)) return K(0);
@@ -341,7 +408,7 @@ SI T FN(rsqrte)(CPU_REF, T a) {
 }
 SI T FN(recpx)(CPU_REF, T a) {
     U x = FN(fb)(FN(fz)(c, a)), s = x & SGN;
-    if (FN(isnan)(x)) return FN(nan1)(c, a);
+    if (FN(isnan)(x)) return FN(nan1)((uint32_t)c->fpcr, a);
     if (!(x & EXPM)) return FN(fv)(s | (EXPM - MINN));
     return FN(fv)(s | (~x & EXPM));
 }

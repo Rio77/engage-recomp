@@ -1,10 +1,17 @@
-# Engage Recomp 0.3.9
+# Engage Recomp 0.3.10
 
 Port nativo experimental de Fire Emblem Engage 2.0.0 para Linux y Steam Deck.
 Necesitás tus propios archivos **ExeFS y RomFS del juego base con la actualización
 2.0.0 aplicada**. El instalador no descarga ni incluye el juego.
 
-## Novedades en 0.3.9
+## Novedades en 0.3.10
+
+- **Exploración fluida sin tirones en Somniel:** nuevo pool VMA pre-calentado en `DEVICE_LOCAL` para texturas ASTC decodificadas (auto-escalado según VRAM: `3456 MiB` en equipos `>= 6 GiB` como Steam Deck, `1536 MiB` en `>= 4 GiB`; `ENGAGE_VMA_TEX_POOL_MB`), eliminando los bloqueos de `vkAllocateMemory` al recorrer Somniel o volver tras un combate, junto con optimizaciones en los caminos calientes de descriptores, estado dinámico y vistas de texturas Vulkan.
+- **Más FPS en combates 3D exigentes (Anexo Divino y batallas pesadas):** mejoras en la generación ARM64-a-C (`engage-035-perf-v8`) con rutas rápidas en línea para `FPCR.FZ` escalar/SIMD, localización de flags `NZCV` y bucles SIMD en registros, sumadas a optimizaciones de CPU en el runtime (caché `rt_dispatch` de 64 KB de 2 vías, HLE nativo de `libm`, caché TLS para `pthread_getspecific`, ruta hoja sin marco en `guest_mem_validate_range`, `engage_ldxp` de 128 bits con AVX y polling selectivo de pausas).
+- **Corrección de trajes de Somniel con Cobalt:** conserva los bits negados de `ConditionFlags` tanto en el formato original (`512 B`) como en el ampliado de Cobalt (`1024 B`), evitando poses de T al iniciar combates con unidades montadas como Alfred incluso con Cobalt activo.
+- *Nota de actualización:* al actualizar desde `0.3.9` o anterior se recompila automáticamente `engagegame.so` (y `engagemods.so` si usás Cobalt) para activar las mejoras de `engage-035-perf-v8`, conservando partidas, Amiibo, mods, cheats, caché de shaders y ajustes.
+
+### Anterior (0.3.9)
 
 - **Gran reducción de tirones (stutters):** decodificación de texturas ASTC LDR por GPU (compute shader), copias de buffers asíncronas en GPU (`vkCmdCopyBuffer`) con promoción de lecturas repetidas y cooldown de *copy hazard*, limpieza diferida de alias NVN, barreras exactas de post-proceso, hashing de 8 bytes para pipelines, menor ruido de logs de audio en Cobalt y caché TLS multi-región para accesos de memoria.
 - **Corrección de trajes de Somniel en batalla:** conserva los bits de clase/montura al usar trajes de Somniel en combate para que personajes montados como Alfred no aparezcan brevemente en pose de T al iniciar la batalla.

@@ -3,6 +3,8 @@
 // A/B toggles:
 //   ENGAGE_HLE_LIBC=0 : disable memory/string fast-paths
 //   ENGAGE_HLE_TLS=0  : disable nn::os / pthread TLS fast-paths
+//   ENGAGE_HLE_MATH=0 : disable native libm fast-paths (powf, sinf, cosf, ...)
+#include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -19,6 +21,28 @@ bool heaps_contains_range(uint64_t addr, size_t size);
 static int libc_flag = -1;
 static int tls_flag = -1;
 static int nnos_tls_flag = -1;
+static int math_flag = -1;
+static int tls_cache_flag = -1;
+
+static inline bool tls_cache_enabled(void) {
+    int v = __atomic_load_n(&tls_cache_flag, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = getenv("ENGAGE_HLE_TLS_CACHE");
+        v = (!e || atoi(e) != 0) ? 1 : 0;
+        __atomic_store_n(&tls_cache_flag, v, __ATOMIC_RELAXED);
+    }
+    return v != 0;
+}
+
+static inline bool math_enabled(void) {
+    int v = __atomic_load_n(&math_flag, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = getenv("ENGAGE_HLE_MATH");
+        v = (!e || atoi(e) != 0) ? 1 : 0;
+        __atomic_store_n(&math_flag, v, __ATOMIC_RELAXED);
+    }
+    return v != 0;
+}
 
 static inline bool libc_enabled(void) {
     int v = __atomic_load_n(&libc_flag, __ATOMIC_RELAXED);
@@ -79,9 +103,20 @@ static bool is_pthread_tls_name(const char *name) {
     return !strcmp(name, "pthread_getspecific") || !strcmp(name, "__nnmusl_GetTlsValue");
 }
 
+static bool is_math_name(const char *name) {
+    static const char *const math_names[] = {
+        "powf", "pow", "expf", "exp", "exp2f", "exp2", "logf", "log", "log2f", "log2",
+        "log10f", "log10", "sinf", "sin", "cosf", "cos", "tanf", "tan", "asinf", "asin",
+        "acosf", "acos", "atanf", "atan", "atan2f", "atan2", "fmodf", "fmod", "modff", NULL
+    };
+    for (int i = 0; math_names[i]; i++)
+        if (!strcmp(name, math_names[i])) return true;
+    return false;
+}
+
 bool hle_libc_fast_owns(const char *name) {
     if (!name) return false;
-    return is_libc_name(name) || is_pthread_tls_name(name) || is_nnos_tls_name(name);
+    return is_libc_name(name) || is_pthread_tls_name(name) || is_nnos_tls_name(name) || is_math_name(name);
 }
 
 bool hle_libc_fast_allow(const char *name) {
@@ -89,6 +124,7 @@ bool hle_libc_fast_allow(const char *name) {
     if (is_libc_name(name)) return libc_enabled();
     if (is_pthread_tls_name(name)) return tls_enabled();
     if (is_nnos_tls_name(name)) return tls_enabled() && nnos_tls_enabled();
+    if (is_math_name(name)) return math_enabled();
     return true;
 }
 
@@ -100,15 +136,32 @@ enum {
     SYM_GET_TLS_VALUE, SYM_NNOS_TLS_VALUE,
     SYM_PTHREAD_GETSPEC, SYM_NNMUSL_GET_TLS,
     SYM_TLS_SLOT_VAR, SYM_TSD_KEYS_VAR,
+    SYM_POWF, SYM_POW, SYM_EXPF, SYM_EXP, SYM_EXP2F, SYM_EXP2, SYM_LOGF, SYM_LOG,
+    SYM_LOG2F, SYM_LOG2, SYM_LOG10F, SYM_LOG10, SYM_SINF, SYM_SIN, SYM_COSF, SYM_COS,
+    SYM_TANF, SYM_TAN, SYM_ASINF, SYM_ASIN, SYM_ACOSF, SYM_ACOS, SYM_ATANF, SYM_ATAN,
+    SYM_ATAN2F, SYM_ATAN2, SYM_FMODF, SYM_FMOD, SYM_MODFF,
     SYM_COUNT
 };
 static _Atomic uint64_t g_sym_cache[SYM_COUNT];
 static _Atomic bool g_tls_globals_ok;
+static _Atomic uint64_t g_libc_reset_gen = 1;
+
+typedef struct {
+    uint64_t gmem_seq;
+    uint64_t reset_gen;
+    uint64_t tpidrro;
+    uint64_t thread;
+    uint64_t pdata_ptr;
+    uint64_t pdata;
+    uint64_t tsd_keys_var;
+} TlsPthreadCache;
+static _Thread_local TlsPthreadCache g_tls_pt_cache;
 
 RT_ON_RESET(libc_fast_reset) {
     for (int i = 0; i < SYM_COUNT; i++)
         atomic_store_explicit(&g_sym_cache[i], 0, memory_order_relaxed);
     atomic_store_explicit(&g_tls_globals_ok, false, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_libc_reset_gen, 1, memory_order_release);
 }
 
 static uint64_t sym_addr(int slot, const char *name) {
@@ -395,6 +448,28 @@ void hle_fast_pthread_getspecific(Cpu *c, int sym_slot, const char *sym_name) {
         c->x[0] = 0;
         return;
     }
+    uint64_t cur_seq = guest_mem_seq();
+    uint64_t cur_gen = atomic_load_explicit(&g_libc_reset_gen, memory_order_relaxed);
+    if (__builtin_expect(tls_cache_enabled() && g_tls_pt_cache.pdata != 0 &&
+                         g_tls_pt_cache.tpidrro == c->tpidrro &&
+                         g_tls_pt_cache.gmem_seq == cur_seq &&
+                         g_tls_pt_cache.reset_gen == cur_gen &&
+                         (cur_seq & 1u) == 0, 1)) {
+        if (__builtin_expect(*(const uint64_t *)(uintptr_t)(g_tls_pt_cache.tpidrro + 0x1f8u) == g_tls_pt_cache.thread &&
+                             *(const uint64_t *)(uintptr_t)g_tls_pt_cache.pdata_ptr == g_tls_pt_cache.pdata, 1)) {
+            uint64_t entry_addr = g_tls_pt_cache.pdata + 0xd0u + (uint64_t)key * 16u;
+            uint64_t val = *(const uint64_t *)(uintptr_t)entry_addr;
+            uint64_t seq = *(const uint64_t *)(uintptr_t)(entry_addr + 8u);
+            if (!(seq & 1ull)) {
+                c->x[0] = 0;
+                return;
+            }
+            uint64_t expected_seq = *(const uint64_t *)(uintptr_t)(g_tls_pt_cache.tsd_keys_var + (uint64_t)key * 16u + 8u);
+            c->x[0] = (seq == expected_seq) ? val : 0;
+            return;
+        }
+        g_tls_pt_cache.pdata = 0;
+    }
     uint64_t tls_slot_var = sym_addr(SYM_TLS_SLOT_VAR, "__pthread_info_tlsSlot");
     uint64_t tsd_keys_var = sym_addr(SYM_TSD_KEYS_VAR, "__nnmusl_tsd_keys");
     if (__builtin_expect(!tls_slot_var || !tsd_keys_var, 0)) {
@@ -434,6 +509,19 @@ void hle_fast_pthread_getspecific(Cpu *c, int sym_slot, const char *sym_name) {
         fallback_guest(c, sym_slot, sym_name);
         return;
     }
+    if (tls_cache_enabled() && (cur_seq & 1u) == 0 &&
+        guest_mem_seq() == cur_seq &&
+        range_ok(pdata + 0xd0u, 128u * 16u, GMEM_PERM_R)) {
+        g_tls_pt_cache = (TlsPthreadCache){
+            .gmem_seq = cur_seq,
+            .reset_gen = cur_gen,
+            .tpidrro = c->tpidrro,
+            .thread = thread,
+            .pdata_ptr = pdata_ptr,
+            .pdata = pdata,
+            .tsd_keys_var = tsd_keys_var,
+        };
+    }
     uint64_t val = *(const uint64_t *)(uintptr_t)entry_addr;
     uint64_t seq = *(const uint64_t *)(uintptr_t)(entry_addr + 8u);
     if (!(seq & 1ull)) {
@@ -451,3 +539,108 @@ HLE_FUNC("pthread_getspecific", hle_pthread_getspecific) {
 HLE_FUNC("__nnmusl_GetTlsValue", hle_nnmusl_get_tls) {
     hle_fast_pthread_getspecific(c, SYM_NNMUSL_GET_TLS, "__nnmusl_GetTlsValue");
 }
+
+// ------------------------------------------------------------------ native libm HLE (ENGAGE_HLE_MATH)
+// Respects ARM64 FPCR.FZ (bit 24) and falls back cleanly to guest code on non-default FPCR.RMode (bits 23:22).
+#define LIBC_FPCR_FZ (1u << 24)
+#define LIBC_FPCR_RM (3u << 22)
+
+static inline float hle_f32_get(const Cpu *c, int reg) {
+    uint32_t u = (uint32_t)c->v[reg];
+    if ((c->fpcr & LIBC_FPCR_FZ) && (u & 0x7fffffffu) < 0x00800000u) u &= 0x80000000u;
+    float f;
+    memcpy(&f, &u, sizeof f);
+    return f;
+}
+static inline void hle_f32_put(Cpu *c, float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof u);
+    if ((c->fpcr & LIBC_FPCR_FZ) && (u & 0x7fffffffu) < 0x00800000u) u &= 0x80000000u;
+    c->v[0] = (__uint128_t)u;
+}
+static inline double hle_f64_get(const Cpu *c, int reg) {
+    uint64_t u = (uint64_t)c->v[reg];
+    if ((c->fpcr & LIBC_FPCR_FZ) && (u & 0x7fffffffffffffffull) < 0x0010000000000000ull) u &= 0x8000000000000000ull;
+    double d;
+    memcpy(&d, &u, sizeof d);
+    return d;
+}
+static inline void hle_f64_put(Cpu *c, double d) {
+    uint64_t u;
+    memcpy(&u, &d, sizeof u);
+    if ((c->fpcr & LIBC_FPCR_FZ) && (u & 0x7fffffffffffffffull) < 0x0010000000000000ull) u &= 0x8000000000000000ull;
+    c->v[0] = (__uint128_t)u;
+}
+
+#define DEF_HLE_F32_1(NAME, SYM, CFN) \
+    void hle_fast_##NAME(Cpu *c) { \
+        if (__builtin_expect((c->fpcr & LIBC_FPCR_RM) != 0, 0)) { fallback_guest(c, SYM, #NAME); return; } \
+        hle_f32_put(c, CFN(hle_f32_get(c, 0))); \
+    } \
+    HLE_FUNC(#NAME, hle_math_##NAME) { hle_fast_##NAME(c); }
+
+#define DEF_HLE_F32_2(NAME, SYM, CFN) \
+    void hle_fast_##NAME(Cpu *c) { \
+        if (__builtin_expect((c->fpcr & LIBC_FPCR_RM) != 0, 0)) { fallback_guest(c, SYM, #NAME); return; } \
+        hle_f32_put(c, CFN(hle_f32_get(c, 0), hle_f32_get(c, 1))); \
+    } \
+    HLE_FUNC(#NAME, hle_math_##NAME) { hle_fast_##NAME(c); }
+
+#define DEF_HLE_F64_1(NAME, SYM, CFN) \
+    void hle_fast_##NAME(Cpu *c) { \
+        if (__builtin_expect((c->fpcr & LIBC_FPCR_RM) != 0, 0)) { fallback_guest(c, SYM, #NAME); return; } \
+        hle_f64_put(c, CFN(hle_f64_get(c, 0))); \
+    } \
+    HLE_FUNC(#NAME, hle_math_##NAME) { hle_fast_##NAME(c); }
+
+#define DEF_HLE_F64_2(NAME, SYM, CFN) \
+    void hle_fast_##NAME(Cpu *c) { \
+        if (__builtin_expect((c->fpcr & LIBC_FPCR_RM) != 0, 0)) { fallback_guest(c, SYM, #NAME); return; } \
+        hle_f64_put(c, CFN(hle_f64_get(c, 0), hle_f64_get(c, 1))); \
+    } \
+    HLE_FUNC(#NAME, hle_math_##NAME) { hle_fast_##NAME(c); }
+
+DEF_HLE_F32_2(powf,   SYM_POWF,   powf)
+DEF_HLE_F64_2(pow,    SYM_POW,    pow)
+DEF_HLE_F32_1(expf,   SYM_EXPF,   expf)
+DEF_HLE_F64_1(exp,    SYM_EXP,    exp)
+DEF_HLE_F32_1(exp2f,  SYM_EXP2F,  exp2f)
+DEF_HLE_F64_1(exp2,   SYM_EXP2,   exp2)
+DEF_HLE_F32_1(logf,   SYM_LOGF,   logf)
+DEF_HLE_F64_1(log,    SYM_LOG,    log)
+DEF_HLE_F32_1(log2f,  SYM_LOG2F,  log2f)
+DEF_HLE_F64_1(log2,   SYM_LOG2,   log2)
+DEF_HLE_F32_1(log10f, SYM_LOG10F, log10f)
+DEF_HLE_F64_1(log10,  SYM_LOG10,  log10)
+DEF_HLE_F32_1(sinf,   SYM_SINF,   sinf)
+DEF_HLE_F64_1(sin,    SYM_SIN,    sin)
+DEF_HLE_F32_1(cosf,   SYM_COSF,   cosf)
+DEF_HLE_F64_1(cos,    SYM_COS,    cos)
+DEF_HLE_F32_1(tanf,   SYM_TANF,   tanf)
+DEF_HLE_F64_1(tan,    SYM_TAN,    tan)
+DEF_HLE_F32_1(asinf,  SYM_ASINF,  asinf)
+DEF_HLE_F64_1(asin,   SYM_ASIN,   asin)
+DEF_HLE_F32_1(acosf,  SYM_ACOSF,  acosf)
+DEF_HLE_F64_1(acos,   SYM_ACOS,   acos)
+DEF_HLE_F32_1(atanf,  SYM_ATANF,  atanf)
+DEF_HLE_F64_1(atan,   SYM_ATAN,   atan)
+DEF_HLE_F32_2(atan2f, SYM_ATAN2F, atan2f)
+DEF_HLE_F64_2(atan2,  SYM_ATAN2,  atan2)
+DEF_HLE_F32_2(fmodf,  SYM_FMODF,  fmodf)
+DEF_HLE_F64_2(fmod,   SYM_FMOD,   fmod)
+
+void hle_fast_modff(Cpu *c) {
+    uint64_t iptr = c->x[0];
+    if (__builtin_expect((c->fpcr & LIBC_FPCR_RM) != 0 || !range_ok(iptr, 4, GMEM_PERM_RW), 0)) {
+        fallback_guest(c, SYM_MODFF, "modff");
+        return;
+    }
+    float ip = 0.0f;
+    float frac = modff(hle_f32_get(c, 0), &ip);
+    uint32_t iu;
+    memcpy(&iu, &ip, sizeof iu);
+    if ((c->fpcr & LIBC_FPCR_FZ) && (iu & 0x7fffffffu) < 0x00800000u) iu &= 0x80000000u;
+    memcpy((void *)(uintptr_t)iptr, &iu, 4);
+    hle_f32_put(c, frac);
+}
+HLE_FUNC("modff", hle_math_modff) { hle_fast_modff(c); }

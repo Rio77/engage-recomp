@@ -263,10 +263,10 @@ SI double simd_s2d(CPU_REF, float x) {
     }
     return (double)fv_s(u);
 }
-SN float simd_d2s_slow(CPU_REF, double x) {
+SN __attribute__((cold)) float simd_d2s_slow(uint32_t fpcr, double x) {
 #pragma STDC FENV_ACCESS ON
     int old = fegetround();
-    fesetround(simd_fe_mode(c->fpcr));
+    fesetround(simd_fe_mode(fpcr));
     volatile double vx = x;
     volatile float r = (float)vx;
     fesetround(old);
@@ -274,14 +274,18 @@ SN float simd_d2s_slow(CPU_REF, double x) {
 }
 SI float simd_d2s(CPU_REF, double x) {
     uint64_t u = fb_d(fz_d(c, x));
+    uint32_t fpcr = (uint32_t)c->fpcr;
     if (isnan_d(u)) {
-        if (c->fpcr & FPCR_DN) return fv_s(0x7fc00000u);
+        if (fpcr & FPCR_DN) return fv_s(0x7fc00000u);
         return fv_s((uint32_t)(u >> 63) << 31 | 0x7fc00000u | (uint32_t)((u >> 29) & 0x3fffff));
     }
     x = fv_d(u);
-    if (__builtin_expect(c->fpcr & FPCR_SLOW, 0)) {
-        if ((c->fpcr & FPCR_FZ) && __builtin_fabs(x) < 0x1p-126 && x != 0) return fv_s((uint32_t)(u >> 63) << 31);
-        return simd_d2s_slow(c, x);
+    if (__builtin_expect(fpcr & FPCR_SLOW, 0)) {
+        if ((fpcr & FPCR_FZ) && __builtin_fabs(x) < 0x1p-126 && x != 0) return fv_s((uint32_t)(u >> 63) << 31);
+#ifndef ENGAGE_NO_FZ_FAST
+        if (__builtin_expect((fpcr & FPCR_RM) == 0, 1)) return (float)x;
+#endif
+        return simd_d2s_slow(fpcr, x);
     }
     return (float)x;
 }

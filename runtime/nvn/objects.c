@@ -975,11 +975,20 @@ NVN(nvnBufferInitialize) {
     uint64_t pool = G(uint64_t, A(1), 8), off = G(uint64_t, A(1), 0x10);
     NvnPool *p = HOST(NvnPool, pool);
     if (!p) { RET(0); return; }
+    uint64_t bsize = G(uint64_t, A(1), 0x18);
     G(uint64_t, A(0), 0) = p->storage + off;
     G(uint64_t, A(0), 8) = pool;
     G(uint64_t, A(0), 0x10) = off;
-    G(uint64_t, A(0), 0x18) = G(uint64_t, A(1), 0x18);
+    G(uint64_t, A(0), 0x18) = bsize;
     G(uint64_t, A(0), 0x20) = alloc_debug_id();
+#ifndef __APPLE__
+    {
+        // Only hint background USERPTR import for GPU-accessible pools (skip CPU-only staging pools with GPU_NO_ACCESS=0x08).
+        extern void vk_alias_pool_preimport_hint(uint64_t addr, uint64_t size) __attribute__((weak));
+        if (vk_alias_pool_preimport_hint && bsize && !(p->flags & 0x08u) && (p->flags & 0x30u))
+            vk_alias_pool_preimport_hint(p->storage + off, bsize);
+    }
+#endif
     RET(1);
 }
 static uint64_t buf_read_u64(uint64_t guest, uint64_t off) {

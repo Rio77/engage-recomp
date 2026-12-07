@@ -5,7 +5,7 @@
 # Engage Recomp
 
 Experimental native Linux recompilation of **Fire Emblem Engage 2.0.0**, aimed
-at Steam Deck. Version **0.3.9** uses static ARM64-to-C translation and a Vulkan
+at Steam Deck. Version **0.3.10** uses static ARM64-to-C translation and a Vulkan
 runtime derived from [FE3H Recomp](https://gitlab.com/onerag90/fe3h-recomp) and
 [LASRecomp](https://github.com/peiikai/LASRecomp).
 
@@ -13,7 +13,14 @@ runtime derived from [FE3H Recomp](https://gitlab.com/onerag90/fe3h-recomp) and
 applied to the base game.** Update-only files are insufficient. No game files,
 recompiled game library, saves, mods, or shader cache are distributed.
 
-## What's new in 0.3.9
+## What's new in 0.3.10
+
+- **Stutter-free Somniel exploration:** pre-warmed `DEVICE_LOCAL` VMA texture pool for decoded ASTC images (auto-sized by VRAM: `3456 MiB` on `>= 6 GiB` devices such as Steam Deck, `1536 MiB` on `>= 4 GiB`; `ENGAGE_VMA_TEX_POOL_MB`), eliminating mid-walk `vkAllocateMemory` stalls across Somniel and battle-to-Somniel reloads, alongside faster Vulkan descriptor-set, dynamic-state, and texture-view hot paths.
+- **Higher 3D combat FPS (Divine Paralogues & heavy battles):** ARM64-to-C codegen improvements (`engage-035-perf-v8`) with inline `FPCR.FZ` scalar/SIMD fast paths, localized `NZCV` flags, and register-only SIMD loops, combined with runtime CPU optimizations (64 KB 2-way `rt_dispatch` cache, native `libm` HLE math, TLS `pthread_getspecific` cache, zero-frame leaf `guest_mem_validate_range`, AVX 128-bit `engage_ldxp`, and targeted thread pause polling).
+- **Somniel outfits + Cobalt fix:** preserves negated `ConditionFlags` bits for both vanilla (`512 B`) and Cobalt (`1024 B`) bitsets so mounted/unique units such as Alfred never T-pose at battle start even with Cobalt enabled.
+- *Upgrade note:* updating from `0.3.9` or earlier automatically recompiles `engagegame.so` (and `engagemods.so` if Cobalt is enabled) for the new `engage-035-perf-v8` codegen while preserving saves, Amiibo, mods, cheats, shaders, and settings.
+
+### Previous (0.3.9)
 
 - **Major stutter & hitch reduction:** GPU compute ASTC LDR texture decoding, async GPU buffer copies (`vkCmdCopyBuffer`) with repeated-readback promotion and copy-hazard cooldown, deferred `ALIAS` unregistration, exact post-process barriers, faster 8-byte pipeline hashing, reduced Cobalt per-sound logging, and faster TLS memory-region lookup.
 - **Somniel outfits in battle fix:** preserves mount/class animation bits when applying Somniel outfits in combat so mounted/unique characters such as Alfred no longer briefly T-pose on their mount at battle start.

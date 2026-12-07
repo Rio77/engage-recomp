@@ -9,6 +9,8 @@
 
 #define TEXPATCH_UNKNOWN (-2)  // (backend's cached id before the first identification)
 
+// Number of known patchable textures loaded from the game's UI archives (0 in Engage).
+int texpatch_known_count(void);
 // Which of the known textures `t` is (by its contents: the user's own game files are read once to know them), or -1.
 int texpatch_identify(const NvnTexture *t);
 // Known texture `id` is the empty bottle's item icon (1), its 3D model's colour map (2), the fairy's model map (3:

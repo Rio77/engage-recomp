@@ -42,10 +42,42 @@ typedef struct {
 } TlsCache;
 
 #define GMEM_TLS_MAX 32
+#define GMEM_DIR_SLOTS 64
 static _Thread_local TlsCache g_tls_cache[GMEM_TLS_MAX];
+static _Thread_local TlsCache g_tls_dir[GMEM_DIR_SLOTS];
 static _Thread_local int g_tls_last;
+static _Thread_local int g_tls_last2 = -1;
+static _Thread_local int g_tls_used;
+static _Thread_local uint64_t g_tls_seq;
 static _Thread_local uint32_t g_tls_rr;
 static _Thread_local int g_tls_slots_tls = -1;
+static _Thread_local int g_tls_mru2_tls = -1;
+static _Thread_local int g_tls_dir_tls = -1;
+static _Thread_local int g_tls_leaf_tls = -1;  // 1 = leaf fast path enabled, 0 = disabled (ENGAGE_GMEM_LEAF=0)
+
+static inline bool gmem_dir_cache_on(void) {
+    if (__builtin_expect(g_tls_dir_tls < 0, 0)) {
+        const char *e = getenv("ENGAGE_GMEM_DIR_CACHE");
+        g_tls_dir_tls = (!e || atoi(e) != 0) ? 1 : 0;
+    }
+    if (__builtin_expect(g_tls_leaf_tls < 0, 0)) {
+        const char *el = getenv("ENGAGE_GMEM_LEAF");
+        g_tls_leaf_tls = (!el || atoi(el) != 0) ? 1 : 0;
+    }
+    return g_tls_dir_tls != 0;
+}
+
+static inline uint32_t gmem_dir_idx(uint64_t addr) {
+    return (uint32_t)((addr >> 20) ^ (addr >> 26)) & (GMEM_DIR_SLOTS - 1);
+}
+
+static inline bool gmem_mru2_on(void) {
+    if (__builtin_expect(g_tls_mru2_tls < 0, 0)) {
+        const char *e = getenv("ENGAGE_GMEM_MRU2");
+        g_tls_mru2_tls = (!e || atoi(e) != 0) ? 1 : 0;
+    }
+    return g_tls_mru2_tls != 0;
+}
 
 static inline int gmem_tls_slots(void) {
     if (__builtin_expect(g_tls_slots_tls < 0, 0)) {
@@ -134,22 +166,52 @@ static GuestMemStatus validate_against_snapshot(uint64_t addr, size_t size, uint
         uint64_t s1 = atomic_load_explicit(&g_seq, memory_order_acquire);
         if (s1 & 1u) continue;  // writer active; retry
 
-        // Fast-path: TLS associative region cache (MRU slot checked first)
+        // Ultra-fast O(1) direct-mapped 1 MiB-bucket TLS cache (covers stack + heap + non-adjacent 16 MiB alias pools)
+        bool dir_en = gmem_dir_cache_on();
+        uint32_t dslot = dir_en ? gmem_dir_idx(addr) : 0;
+        if (dir_en) {
+            TlsCache *dc = &g_tls_dir[dslot];
+            if (__builtin_expect(dc->seq == s1 && dc->mode == mode &&
+                                 addr >= dc->lo && end <= dc->hi &&
+                                 (dc->perm & req_perm) == req_perm, 1)) {
+                return GMEM_OK;
+            }
+        }
+
+        // Fast-path: TLS associative region cache (2-entry MRU checked first for memcpy dst/src ping-pong)
+        bool mru2_en = gmem_mru2_on();
         int mru = g_tls_last;
         if (mru >= 0 && mru < nslots) {
             TlsCache *tc = &g_tls_cache[mru];
             if (tc->seq == s1 && tc->mode == mode &&
                 addr >= tc->lo && end <= tc->hi &&
                 (tc->perm & req_perm) == req_perm) {
+                if (dir_en) g_tls_dir[dslot] = *tc;
                 return GMEM_OK;
             }
         }
-        for (int i = 0; i < nslots; i++) {
-            if (i == mru) continue;
+        int mru2 = mru2_en ? g_tls_last2 : -1;
+        if (mru2 >= 0 && mru2 < nslots && mru2 != mru) {
+            TlsCache *tc = &g_tls_cache[mru2];
+            if (tc->seq == s1 && tc->mode == mode &&
+                addr >= tc->lo && end <= tc->hi &&
+                (tc->perm & req_perm) == req_perm) {
+                if (dir_en) g_tls_dir[dslot] = *tc;
+                g_tls_last2 = mru;
+                g_tls_last = mru2;
+                return GMEM_OK;
+            }
+        }
+        int lim = (mru2_en && g_tls_seq == s1) ? g_tls_used : nslots;
+        if (lim > nslots) lim = nslots;
+        for (int i = 0; i < lim; i++) {
+            if (i == mru || i == mru2) continue;
             TlsCache *tc = &g_tls_cache[i];
             if (tc->seq == s1 && tc->mode == mode &&
                 addr >= tc->lo && end <= tc->hi &&
                 (tc->perm & req_perm) == req_perm) {
+                if (dir_en) g_tls_dir[dslot] = *tc;
+                g_tls_last2 = mru;
                 g_tls_last = i;
                 return GMEM_OK;
             }
@@ -223,20 +285,34 @@ static GuestMemStatus validate_against_snapshot(uint64_t addr, size_t size, uint
         uint64_t s2 = atomic_load_explicit(&g_seq, memory_order_acquire);
         if (s1 == s2) {
             if (res == GMEM_OK && hit_hi > hit_lo) {
+                if (g_tls_seq != s1) {
+                    g_tls_seq = s1;
+                    g_tls_used = 0;
+                    g_tls_last = 0;
+                    g_tls_last2 = -1;
+                }
                 int slot = -1;
-                for (int i = 0; i < nslots; i++) {
+                int lim = g_tls_used < nslots ? g_tls_used : nslots;
+                for (int i = 0; i < lim; i++) {
                     if (g_tls_cache[i].seq != s1 || g_tls_cache[i].mode != mode ||
                         (g_tls_cache[i].lo == hit_lo && g_tls_cache[i].hi == hit_hi)) {
                         slot = i;
                         break;
                     }
                 }
-                if (slot < 0) slot = (int)(g_tls_rr++ % (uint32_t)nslots);
+                if (slot < 0) {
+                    if (g_tls_used < nslots) slot = g_tls_used++;
+                    else slot = (int)(g_tls_rr++ % (uint32_t)nslots);
+                } else if (slot >= g_tls_used) {
+                    g_tls_used = slot + 1;
+                }
                 g_tls_cache[slot].seq = s1;
                 g_tls_cache[slot].mode = mode;
                 g_tls_cache[slot].lo = hit_lo;
                 g_tls_cache[slot].hi = hit_hi;
                 g_tls_cache[slot].perm = hit_perm;
+                if (dir_en) g_tls_dir[dslot] = g_tls_cache[slot];
+                if (g_tls_last != slot) g_tls_last2 = g_tls_last;
                 g_tls_last = slot;
             }
             return res;
@@ -294,16 +370,37 @@ static GuestMemStatus probe_readable_pages(uint64_t addr, size_t size) {
 }
 #endif
 
-GuestMemStatus guest_mem_validate_range(uint64_t addr, size_t size, size_t align, uint32_t req_perm) {
-    if (!addr) return GMEM_NULL;
-    if (!size || addr > UINT64_MAX - (uint64_t)size) return GMEM_OVERFLOW;
-    if (align > 1 && (addr & ((uint64_t)align - 1u)) != 0) return GMEM_MISALIGNED;
+uint64_t guest_mem_seq(void) {
+    return atomic_load_explicit(&g_seq, memory_order_acquire);
+}
 
-    int mode = atomic_load_explicit(&g_mode, memory_order_acquire);
+static __attribute__((noinline, cold)) GuestMemStatus guest_mem_validate_slow(uint64_t addr, size_t size,
+                                                                              uint32_t req_perm, int mode) {
     if (mode != GMEM_MODE_PROBE) {
         return validate_against_snapshot(addr, size, req_perm, mode);
     }
     return probe_readable_pages(addr, size);
+}
+
+GuestMemStatus guest_mem_validate_range(uint64_t addr, size_t size, size_t align, uint32_t req_perm) {
+    if (__builtin_expect(!addr, 0)) return GMEM_NULL;
+    if (__builtin_expect(!size || addr > UINT64_MAX - (uint64_t)size, 0)) return GMEM_OVERFLOW;
+    if (__builtin_expect(align > 1 && (addr & ((uint64_t)align - 1u)) != 0, 0)) return GMEM_MISALIGNED;
+
+    int mode = atomic_load_explicit(&g_mode, memory_order_acquire);
+    if (__builtin_expect(mode != GMEM_MODE_PROBE && g_tls_dir_tls > 0 && g_tls_leaf_tls > 0, 1)) {
+        uint64_t s1 = atomic_load_explicit(&g_seq, memory_order_acquire);
+        if (__builtin_expect((s1 & 1u) == 0, 1)) {
+            uint64_t end = addr + (uint64_t)size;
+            TlsCache *dc = &g_tls_dir[gmem_dir_idx(addr)];
+            if (__builtin_expect(dc->seq == s1 && dc->mode == mode &&
+                                 addr >= dc->lo && end <= dc->hi &&
+                                 (dc->perm & req_perm) == req_perm, 1)) {
+                return GMEM_OK;
+            }
+        }
+    }
+    return guest_mem_validate_slow(addr, size, req_perm, mode);
 }
 
 GuestMemStatus guest_mem_read_checked(uint64_t addr, void *dst, size_t size, size_t align) {

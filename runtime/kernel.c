@@ -126,18 +126,31 @@ void fnprof_set_pause_active(bool active) __attribute__((weak));
 static KThread *g_threads;      // every thread of this boot (g_klock)
 static uint8_t g_poll_flag;     // what every guest thread's Cpu.poll_flag is (g_klock)
 
+static bool pause_poll_targeted_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("ENGAGE_PAUSE_POLL_TARGETED");
+        on = (!e || atoi(e) != 0) ? 1 : 0;
+    }
+    return on != 0;
+}
+
 // Caller holds g_klock. thread_new copies the state under it too: a thread started during a pause or a profile polls
 // from its first function. (The first call comes from a constructor, before any thread.)
 void kernel_set_poll_flag(bool on) {
     g_poll_flag = on;
-    for (KThread *t = g_threads; t; t = t->anext)
-        __atomic_store_n(&t->cpu.poll_flag, g_poll_flag, __ATOMIC_SEQ_CST);
+    bool targeted = pause_poll_targeted_on();
+    for (KThread *t = g_threads; t; t = t->anext) {
+        uint8_t flag = (uint8_t)(g_poll_flag || (targeted && t->pause_requested));
+        __atomic_store_n(&t->cpu.poll_flag, flag, __ATOMIC_SEQ_CST);
+    }
 }
 
 static void pause_count_update(int delta) {
     g_pause_active += delta;
     if (g_pause_active < 0) g_pause_active = 0;
-    if (fnprof_set_pause_active) fnprof_set_pause_active(g_pause_active > 0);
+    if (!pause_poll_targeted_on() && fnprof_set_pause_active)
+        fnprof_set_pause_active(g_pause_active > 0);
 }
 
 static void wait_while_paused(KThread *t) {
@@ -171,6 +184,8 @@ static uint32_t set_thread_activity(uint32_t handle, uint32_t paused) {
             result = R_OK;
             bool was_paused = t->pause_requested != 0;
             t->pause_requested = paused;
+            if (pause_poll_targeted_on())
+                __atomic_store_n(&t->cpu.poll_flag, (uint8_t)(g_poll_flag || t->pause_requested), __ATOMIC_SEQ_CST);
             if (paused && !was_paused) pause_count_update(1);
             else if (!paused && was_paused) pause_count_update(-1);
             if (paused) {
@@ -185,6 +200,8 @@ static uint32_t set_thread_activity(uint32_t handle, uint32_t paused) {
                 if (t->finished || g_rt_unwind) result = R_INVALID_STATE;
                 if (result != R_OK && t->pause_requested) {
                     t->pause_requested = false;
+                    if (pause_poll_targeted_on())
+                        __atomic_store_n(&t->cpu.poll_flag, g_poll_flag, __ATOMIC_SEQ_CST);
                     pause_count_update(-1);
                 }
             }
@@ -304,12 +321,23 @@ static uint32_t physical_memory_impl(uint64_t addr, uint64_t size, bool map) {
     if (!map) {
         // Phase 5A/5B: wait for in-flight GPU work and drop overlapping USERPTR alias imports
         // before discarding backing pages via MADV_DONTNEED (outside region_lock).
+        // When ENGAGE_UNMAP_SYNC_ONLY_IF_IMPORTED=1 (default), vk_alias_pool_unregister_sync synchronizes
+        // only when an imported live/deferred USERPTR buffer actually overlaps [addr, addr+size).
         extern void renderer_sync(void) __attribute__((weak));
         extern void vk_alias_pool_unregister_sync(uint64_t addr, uint64_t size) __attribute__((weak));
         extern void vk_alias_pool_unregister(uint64_t addr, uint64_t size) __attribute__((weak));
-        if (renderer_sync) renderer_sync();
-        if (vk_alias_pool_unregister_sync) vk_alias_pool_unregister_sync(addr, size);
-        else if (vk_alias_pool_unregister) vk_alias_pool_unregister(addr, size);
+        static int sync_only_if_imp = -1;
+        if (sync_only_if_imp < 0) {
+            const char *e = getenv("ENGAGE_UNMAP_SYNC_ONLY_IF_IMPORTED");
+            sync_only_if_imp = (!e || atoi(e) != 0) ? 1 : 0;
+        }
+        if (vk_alias_pool_unregister_sync) {
+            if (!sync_only_if_imp && renderer_sync) renderer_sync();
+            vk_alias_pool_unregister_sync(addr, size);
+        } else {
+            if (renderer_sync) renderer_sync();
+            if (vk_alias_pool_unregister) vk_alias_pool_unregister(addr, size);
+        }
     }
 
     uint64_t end = addr + size;

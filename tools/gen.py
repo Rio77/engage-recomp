@@ -47,15 +47,55 @@ def sanitize(sym):
 
 # Operations of generated code that touch only the Cpu: exact names. Anything else in a loop (a call, an atomic, inline
 # assembly, a helper given an address) keeps the loop's RT_LOOP.
-REGISTER_ONLY = frozenset('''if uint32_t uint64_t int32_t int64_t adds32 adds64 subs32 subs64 logic32 logic64
+REGISTER_ONLY = frozenset('''if uint8_t uint16_t uint32_t uint64_t int8_t int16_t int32_t int64_t int float double u128
+    vf32 vf64 vu32 vs32 vu64 vs64 vu16 vs16 vu8 vs8
+    adds32 adds64 subs32 subs64 logic32 logic64 adc32 adc64 sbc32 sbc64 adcs32 adcs64 sbcs32 sbcs64
+    adds32_l adds64_l subs32_l subs64_l logic32_l logic64_l adc32_l adc64_l sbc32_l sbc64_l adcs32_l adcs64_l sbcs32_l sbcs64_l
     COND_EQ COND_NE COND_CS COND_CC COND_MI COND_PL COND_VS COND_VC COND_HI COND_LS COND_GE COND_LT COND_GT COND_LE
+    COND_EQ_L COND_NE_L COND_CS_L COND_CC_L COND_MI_L COND_PL_L COND_VS_L COND_VC_L COND_HI_L COND_LS_L COND_GE_L COND_LT_L COND_GT_L COND_LE_L
     ROR32 ROR64 clz32 clz64 rbit32 rbit64 udiv32 udiv64 sdiv32 sdiv64 __builtin_bswap32 __builtin_bswap64
-    VREG VQ VW VS32 VS64 VSF32 VSF64 FP_SETS FP_SETD cmp_s cmp_d fp_op_s fp_op_d fp_fma_s fp_fma_d toint_s toint_d
+    VREG VQ VW VS8 VS16 VS32 VS64 VSF32 VSF64 VHI64 FP_SETS FP_SETD SHUF CVT
+    cmp_s cmp_d vcmp_s vcmp_d fp_op_s fp_op_d fp_fma_s fp_fma_d op_s op_d vop_s vop_d
+    toint_s toint_d vtoint_s vtoint_d fromint_s fromint_d vfromint_s vfromint_d
+    frint_s frint_d vfrint_s vfrint_d recpe_s recpe_d rsqrte_s rsqrte_d recpx_s recpx_d
+    vrecpe_s vrecpe_d vrsqrte_s vrsqrte_d simd_s2d simd_d2s simd_d2s_odd simd_s2h simd_d2h simd_dd2h simd_h2s simd_h2d
     SV_FOP_S SV_FOP_D __builtin_elementwise_max __builtin_elementwise_min'''.split())
 _LOOP_JUMP = re.compile(r'RT_LOOP\(\); goto (L_[0-9a-f]+);')
 _ACCESS = re.compile(r'\b(LD|ST)(8|16|32|64|128)\(')
 _LEAVE = re.compile(r'__attribute__\(\(musttail\)\) return \w+\(c\);')
 _CALLED = re.compile(r'\b([A-Za-z_]\w*)\s*\(')
+_NZCV_USE = re.compile(r'c->nzcv|\b(?:adds32|adds64|subs32|subs64|logic32|logic64|adc32|adc64|sbc32|sbc64|adcs32|adcs64|sbcs32|sbcs64)\(c,|\bCOND_(?:EQ|NE|CS|CC|MI|PL|VS|VC|HI|LS|GE|LT|GT|LE)\(c\)')
+_NZCV_WFN = re.compile(r'\b(adds32|adds64|subs32|subs64|logic32|logic64|adcs32|adcs64|sbcs32|sbcs64)\(c,')
+_NZCV_RFN = re.compile(r'\b(adc32|adc64|sbc32|sbc64)\(c,')
+_NZCV_COND = re.compile(r'\b(COND_(?:EQ|NE|CS|CC|MI|PL|VS|VC|HI|LS|GE|LT|GT|LE))\(c\)')
+
+
+def localize_nzcv(out, start):
+    """Keep NZCV in a local uint64_t _nzcv for a non-split function without inline asm / inline hooks / EH pads.
+    Initialized from c->nzcv on entry (dead-eliminated by LLVM when written before read) and written back before any
+    musttail jump outside the function (preserving live NZCV across outlined blocks), while letting LLVM eliminate
+    all dead N,Z,C,V bit-packing before BL/BLR calls and returns (AAPCS64 caller-clobbered).
+    A/B toggle: ENGAGE_LOCAL_NZCV=0 disables this pass."""
+    if os.environ.get('ENGAGE_LOCAL_NZCV') == '0':
+        return
+    body = out[start:]
+    if any('__asm__' in ln or 'skyline_inline_enter' in ln for ln in body):
+        return
+    if not any(_NZCV_USE.search(ln) for ln in body):
+        return
+    out.insert(start, '    uint64_t _nzcv = c->nzcv;')
+    for i in range(start + 1, len(out)):
+        ln = out[i]
+        if 'c->nzcv' in ln:
+            ln = ln.replace('c->nzcv', '_nzcv')
+        if '(c,' in ln:
+            ln = _NZCV_WFN.sub(r'\1_l(&_nzcv,', ln)
+            ln = _NZCV_RFN.sub(r'\1_l(_nzcv,', ln)
+        if 'COND_' in ln:
+            ln = _NZCV_COND.sub(r'\1_L(_nzcv)', ln)
+        if '__attribute__((musttail)) return ' in ln:
+            ln = ln.replace('__attribute__((musttail)) return ', 'c->nzcv = _nzcv; __attribute__((musttail)) return ')
+        out[i] = ln
 
 
 def relax_loops(out, start):
@@ -490,11 +530,14 @@ class Module:
             if entry - self.base in HOOK_POINTS:
                 out.append(f'    {{ uint64_t _h = skyline_enter({hx(entry)}); if (__builtin_expect(_h != 0, 0)) {{ c->pc = _h; __attribute__((musttail)) return rt_dispatch(c); }} }}')
             out.append(f'    FN_ENTER({hx(entry)});')
+            body_start = len(out)
 
             def jump(t):
                 return f'goto L_{t:x};' if entry <= t < end else outside(t)
             last = self.emit_body(entry, end, labels, tables, jump, refs, out)
             finish(last, entry, end, jump, out, 'rt_dispatch')
+            if not resolved_targets:
+                localize_nzcv(out, body_start)
             self._refs = refs
             return out
 

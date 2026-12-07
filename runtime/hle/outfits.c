@@ -14,8 +14,8 @@
 // Unique classes (Alfred, Fogado, Alear, Diamant, Alcryst, Rafal, Nel) carry "!私服" on their earlier class rows
 // (setting BodyAnim, RideDressModel, mount accessories). ConditionFlags.Add("私服") clears the "!私服" bit, which
 // dropped Alfred's Avenir anim layer and left him T-posing on his horse at battle start. When injecting "私服"
-// outside Somniel, we preserve prior negated bits in m_Bits[256..511] so "!私服" class rows run first and the
-// later "私服" outfit rows cleanly override DressModel/crowns on top.
+// outside Somniel, we snapshot m_Bits[0..len) before Add("私服") and OR any cleared bits back afterwards so
+// "!私服" stays active for both vanilla (len=512, +0x800) and Cobalt (len=1024, +0xfff) layouts.
 // A/B: ENGAGE_OUTFITS=0 disables outfits; ENGAGE_OUTFITS_KEEP_CLASS_ANIM=0 restores negated-bit clear;
 //      ENGAGE_OUTFITS_LOG=1 logs each decision.
 #include <stdbool.h>
@@ -56,17 +56,18 @@ static bool outfits_log(void) {
     return on;
 }
 
-// Validate ConditionFlags.m_Bits and return host pointer to the negated half [0x100..0x200).
-static uint8_t *cf_neg_bits_ptr(uint64_t flags) {
+// Validate ConditionFlags.m_Bits and return host pointer + byte length [0..len).
+static uint8_t *cf_bits_ptr(uint64_t flags, uint32_t *out_len) {
     if (!flags || guest_mem_validate_range(flags + CF_BITS_FIELD_OFF, 8, 8, GMEM_PERM_R) != GMEM_OK) return NULL;
     uint64_t bits_arr = *(const uint64_t *)(uintptr_t)(flags + CF_BITS_FIELD_OFF);
     if (!bits_arr || guest_mem_validate_range(bits_arr + IL2CPP_ARRAY_LEN_OFF, 4, 4, GMEM_PERM_R) != GMEM_OK)
         return NULL;
     uint32_t len = *(const uint32_t *)(uintptr_t)(bits_arr + IL2CPP_ARRAY_LEN_OFF);
-    if (len < OUTFITS_BITSET_HALF_BYTES * 2u) return NULL;
-    uint64_t neg_addr = bits_arr + IL2CPP_ARRAY_DATA_OFF + OUTFITS_BITSET_HALF_BYTES;
-    if (guest_mem_validate_range(neg_addr, OUTFITS_BITSET_HALF_BYTES, 1, GMEM_PERM_RW) != GMEM_OK) return NULL;
-    return (uint8_t *)(uintptr_t)neg_addr;
+    if (len < OUTFITS_BITSET_MIN_BYTES || len > OUTFITS_BITSET_MAX_BYTES) return NULL;
+    uint64_t data_addr = bits_arr + IL2CPP_ARRAY_DATA_OFF;
+    if (guest_mem_validate_range(data_addr, len, 1, GMEM_PERM_RW) != GMEM_OK) return NULL;
+    if (out_len) *out_len = len;
+    return (uint8_t *)(uintptr_t)data_addr;
 }
 
 // A string literal's slot holds its encoded index (odd) until the game first uses it, then the String object.
@@ -109,18 +110,28 @@ void rt_outfit_conditions(Cpu *c) {
         if (outfits_log()) LOG("[outfits] unit %llx: casual already set (Somniel)\n", unit);
         return;
     }
-    uint8_t neg_before[OUTFITS_BITSET_HALF_BYTES];
+    uint8_t bits_before[OUTFITS_BITSET_MAX_BYTES];
+    uint32_t bits_len = 0, restored = 0;
     bool preserve = outfits_keep_class_anim_on();
-    uint8_t *neg_ptr = preserve ? cf_neg_bits_ptr(flags) : NULL;
-    if (neg_ptr) memcpy(neg_before, neg_ptr, sizeof neg_before);
+    uint8_t *bits_ptr = preserve ? cf_bits_ptr(flags, &bits_len) : NULL;
+    if (bits_ptr) memcpy(bits_before, bits_ptr, bits_len);
     c->x[0] = flags, c->x[1] = casual, c->x[2] = 0;
     guest_call(c, CF_ADD_KEY);
-    if (neg_ptr) {
-        uint8_t *neg_after = cf_neg_bits_ptr(flags);
-        if (neg_after) outfits_restore_neg_bits(neg_after, neg_before, sizeof neg_before);
-        else neg_ptr = NULL;
+    if (bits_ptr) {
+        uint32_t len_after = 0;
+        uint8_t *bits_after = cf_bits_ptr(flags, &len_after);
+        if (bits_after) {
+            uint32_t n = len_after < bits_len ? len_after : bits_len;
+            restored = outfits_restore_neg_bits(bits_after, bits_before, n);
+        } else {
+            bits_ptr = NULL;
+        }
     }
-    if (outfits_log())
-        LOG("[outfits] unit %llx: outfit -> casual rows on%s\n", unit,
-            neg_ptr ? " (kept !casual class anim)" : "");
+    if (outfits_log()) {
+        if (bits_ptr)
+            LOG("[outfits] unit %llx: outfit -> casual rows on (kept !casual class anim, len=%u restored=%u)\n",
+                unit, bits_len, restored);
+        else
+            LOG("[outfits] unit %llx: outfit -> casual rows on\n", unit);
+    }
 }

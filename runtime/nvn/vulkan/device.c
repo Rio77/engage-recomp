@@ -162,6 +162,23 @@ static bool pick_device_ex(bool headless) {
 
 static void pick_device(void) { pick_device_ex(false); }
 
+static uint64_t g_vma_alloc_cnt, g_vma_alloc_bytes, g_vma_free_cnt;
+uint64_t prof_vma_img_ns, prof_vma_img_cnt;
+static void VKAPI_PTR vma_cb_alloc(VmaAllocator a, uint32_t mem_type, VkDeviceMemory mem, VkDeviceSize size, void *ud) {
+    (void)a; (void)mem_type; (void)mem; (void)ud;
+    __atomic_fetch_add(&g_vma_alloc_cnt, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_vma_alloc_bytes, (uint64_t)size, __ATOMIC_RELAXED);
+}
+static void VKAPI_PTR vma_cb_free(VmaAllocator a, uint32_t mem_type, VkDeviceMemory mem, VkDeviceSize size, void *ud) {
+    (void)a; (void)mem_type; (void)mem; (void)size; (void)ud;
+    __atomic_fetch_add(&g_vma_free_cnt, 1, __ATOMIC_RELAXED);
+}
+void vk_vma_prof_take(uint64_t *allocs, uint64_t *bytes, uint64_t *frees) {
+    *allocs = __atomic_exchange_n(&g_vma_alloc_cnt, 0, __ATOMIC_RELAXED);
+    *bytes = __atomic_exchange_n(&g_vma_alloc_bytes, 0, __ATOMIC_RELAXED);
+    *frees = __atomic_exchange_n(&g_vma_free_cnt, 0, __ATOMIC_RELAXED);
+}
+
 static bool g_fault_ext;
 // After VK_ERROR_DEVICE_LOST: what the driver says faulted (VK_EXT_device_fault), into the log.
 void vk_device_fault_report(void) {
@@ -193,7 +210,7 @@ static bool create_device_ex(bool headless) {
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
-    const char *ext[24];
+    const char *ext[32];
     uint32_t n_ext = 0;
     if (!headless) ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     g_vk.custom_border = has_ext(ep, ne, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
@@ -202,6 +219,12 @@ static bool create_device_ex(bool headless) {
     if (g_vk.divisor) ext[n_ext++] = VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME;
     g_vk.host_import = has_ext(ep, ne, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);  // guest heap as a GPU buffer (exec.c)
     if (g_vk.host_import) ext[n_ext++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+    {
+        const char *eb = getenv("ENGAGE_VMA_BUDGET");
+        bool want_budget = !eb || atoi(eb) != 0;
+        g_vk.mem_budget = want_budget && has_ext(ep, ne, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+        if (g_vk.mem_budget) ext[n_ext++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
+    }
     bool fault = has_ext(ep, ne, VK_EXT_DEVICE_FAULT_EXTENSION_NAME);  // device-lost diagnostics (vk_device_fault_report)
     if (fault) ext[n_ext++] = VK_EXT_DEVICE_FAULT_EXTENSION_NAME;
     bool dbc_ext = has_ext(ep, ne, VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
@@ -377,7 +400,7 @@ static bool create_device_ex(bool headless) {
          .queueCount = 1, .pQueuePriorities = priorities}};
     extern void vkpt_device_exts(VkPhysicalDevice, const VkExtensionProperties *, uint32_t, const char **, uint32_t *, uint32_t,
                                  void **);  // present_timing.c
-    if (!headless) vkpt_device_exts(g_vk.phys, ep, ne, ext, &n_ext, 24, &f.pNext);
+    if (!headless) vkpt_device_exts(g_vk.phys, ep, ne, ext, &n_ext, 32, &f.pNext);
     free(ep);
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = other_family ? 2 : 1,
                              .pQueueCreateInfos = qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
@@ -411,9 +434,87 @@ static bool create_device_ex(bool headless) {
         if (!g_vk.set_vertex_input) g_vk.dyn_vi = false;
     }
 
-    VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.dev, .instance = g_vk.inst,
-                                 .vulkanApiVersion = VK_API_VERSION_1_3};
+    {
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);
+        uint64_t dl = 0;
+        for (uint32_t i = 0; i < mp.memoryHeapCount; i++)
+            if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) dl += mp.memoryHeaps[i].size;
+        g_vk.device_local_bytes = dl;
+    }
+    const char *blk_env = getenv("ENGAGE_VMA_BLOCK_MB");
+    uint32_t block_mb = blk_env ? (uint32_t)atoi(blk_env) : 64u;
+    if (block_mb > 256u) block_mb = 256u;
+    static const VmaDeviceMemoryCallbacks vma_cbs = {.pfnAllocate = vma_cb_alloc, .pfnFree = vma_cb_free};
+    VmaAllocatorCreateInfo ai = {
+        .flags = g_vk.mem_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0,
+        .physicalDevice = g_vk.phys,
+        .device = g_vk.dev,
+        .preferredLargeHeapBlockSize = (VkDeviceSize)block_mb << 20,
+        .pDeviceMemoryCallbacks = &vma_cbs,
+        .instance = g_vk.inst,
+        .vulkanApiVersion = VK_API_VERSION_1_3,
+    };
     VK_CHECK(vmaCreateAllocator(&ai, &g_vk.vma));
+    LOG("[vk] vma: budget=%s block=%uMB device_local=%lluMB integrated=%d\n",
+        g_vk.mem_budget ? "yes" : "no", block_mb,
+        (unsigned long long)(g_vk.device_local_bytes >> 20),
+        g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 1 : 0);
+
+    // Pre-warmed DEVICE_LOCAL VmaPool for static decoded ASTC textures.
+    // Eliminates synchronous vkAllocateMemory() stalls on the Render Worker during Somniel streaming/loads.
+    // Full Somniel exploration allocates ~3.15 GiB of decoded RGBA8 ASTC textures; pre-warming 3456 MiB on >=6 GiB
+    // devices keeps blk+=0 across the entire map and across battle->Somniel reloads (114 textures in 2 ms, 0 hitches).
+    // A/B toggle: ENGAGE_VMA_TEX_POOL_MB=0 (off) or N MiB (default: 3456 on >=6 GiB, 1536 on >=4 GiB, 0 on <4 GiB).
+    const char *pool_env = getenv("ENGAGE_VMA_TEX_POOL_MB");
+    uint64_t dl_mb = g_vk.device_local_bytes >> 20;
+    uint32_t default_pool_mb = dl_mb >= 6000u ? 3456u : (dl_mb >= 4000u ? 1536u : 0u);
+    uint32_t pool_mb = pool_env ? (uint32_t)atoi(pool_env) : default_pool_mb;
+    if (pool_mb > 0 && block_mb > 0) {
+        uint64_t max_safe_mb = (dl_mb * 60u) / 100u;
+        if (max_safe_mb > 3584u) max_safe_mb = 3584u;
+        if (pool_mb > max_safe_mb) pool_mb = (uint32_t)max_safe_mb;
+        uint32_t min_blocks = (pool_mb + block_mb - 1) / block_mb;
+        if (min_blocks > 0) {
+            VkImageCreateInfo sample_ci = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
+                .imageType = VK_IMAGE_TYPE_2D,
+                .format = VK_FORMAT_R8G8B8A8_UNORM,
+                .extent = {256, 256, 1},
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = VK_SAMPLE_COUNT_1_BIT,
+                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                         VK_IMAGE_USAGE_STORAGE_BIT,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            };
+            VmaAllocationCreateInfo sample_ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+            uint32_t mtype = 0;
+            if (vmaFindMemoryTypeIndexForImageInfo(g_vk.vma, &sample_ci, &sample_ai, &mtype) == VK_SUCCESS) {
+                while (min_blocks > 0) {
+                    VmaPoolCreateInfo pci = {
+                        .memoryTypeIndex = mtype,
+                        .blockSize = (VkDeviceSize)block_mb << 20,
+                        .minBlockCount = min_blocks,
+                        .maxBlockCount = 0,
+                    };
+                    uint64_t pt0 = SDL_GetTicksNS();
+                    if (vmaCreatePool(g_vk.vma, &pci, &g_vk.tex_pool) == VK_SUCCESS) {
+                        g_vk.tex_pool_type = mtype;
+                        LOG("[vk] vma tex pool: %uMB (%u x %uMB blocks, memType=%u, prewarm=%.1fms)\n",
+                            min_blocks * block_mb, min_blocks, block_mb, mtype, (SDL_GetTicksNS() - pt0) / 1e6);
+                        break;
+                    }
+                    LOG("[vk] vma tex pool creation failed (%uMB), stepping down\n", min_blocks * block_mb);
+                    g_vk.tex_pool = VK_NULL_HANDLE;
+                    min_blocks = (min_blocks * 3u) / 4u;
+                }
+            }
+        }
+    }
 
     VkSemaphoreTypeCreateInfo st = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
                                     .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 0};
@@ -1033,6 +1134,7 @@ void vk_shutdown_headless(void) {
         if (g_vk.pool) vkDestroyCommandPool(g_vk.dev, g_vk.pool, NULL);
         if (g_vk.timeline) vkDestroySemaphore(g_vk.dev, g_vk.timeline, NULL);
         if (g_vk.pcache) vkDestroyPipelineCache(g_vk.dev, g_vk.pcache, NULL);
+        if (g_vk.tex_pool) vmaDestroyPool(g_vk.vma, g_vk.tex_pool);
         if (g_vk.vma) vmaDestroyAllocator(g_vk.vma);
         vkDestroyDevice(g_vk.dev, NULL);
     }

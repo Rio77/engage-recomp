@@ -27,6 +27,9 @@ void hle_fast_strchr(Cpu *c);
 void hle_fast_get_current_thread(Cpu *c, int sym_slot, const char *sym_name);
 void hle_fast_get_tls_value(Cpu *c, int sym_slot, const char *sym_name);
 void hle_fast_pthread_getspecific(Cpu *c, int sym_slot, const char *sym_name);
+void hle_fast_powf(Cpu *c);
+void hle_fast_sinf(Cpu *c);
+void hle_fast_modff(Cpu *c);
 bool hle_libc_fast_allow(const char *name);
 
 // Test backing store (aligned to 4 KB pages cleanly for page-boundary tests;
@@ -68,6 +71,8 @@ uint64_t loader_find_symbol(const char *name) {
     if (!strcmp(name, "_ZN2nn2os11GetTlsValueENS0_7TlsSlotE")) return 0x2002;
     if (!strcmp(name, "pthread_getspecific")) return 0x2003;
     if (!strcmp(name, "__nnmusl_GetTlsValue")) return 0x2004;
+    if (!strcmp(name, "powf")) return 0x3001;
+    if (!strcmp(name, "modff")) return 0x3002;
     return 0;
 }
 
@@ -299,20 +304,73 @@ int main(void) {
     hle_fast_pthread_getspecific(&c, 13, "pthread_getspecific");
     CHECK(g_fallback_calls == 1 && g_fallback_addr == 0x2003 && c.x[0] == 0xdef);
 
+    // 6. Native libm HLE (powf, sinf, modff, FPCR.FZ flush, FPCR.RM fallback)
+    {
+        float f_a = 2.0f, f_b = 3.5f, f_out = 0.0f;
+        uint32_t ua, ub, uo;
+        memcpy(&ua, &f_a, 4); memcpy(&ub, &f_b, 4);
+        c.fpcr = 0;
+        c.v[0] = ua; c.v[1] = ub;
+        reset_fallbacks(0);
+        hle_fast_powf(&c);
+        CHECK(g_fallback_calls == 0);
+        uo = (uint32_t)c.v[0]; memcpy(&f_out, &uo, 4);
+        CHECK((c.v[0] >> 32) == 0);
+        CHECK(f_out > 11.31f && f_out < 11.32f);
+
+        // FPCR.FZ flushes subnormal input to +0.0 -> powf(0, 2) == 0
+        c.fpcr = 1u << 24;
+        c.v[0] = 1u;  // smallest positive subnormal float
+        f_b = 2.0f; memcpy(&ub, &f_b, 4); c.v[1] = ub;
+        hle_fast_powf(&c);
+        CHECK(g_fallback_calls == 0 && (uint32_t)c.v[0] == 0u);
+
+        // Non-default FPCR.RM must fall back cleanly to guest
+        c.fpcr = 1u << 22;
+        reset_fallbacks(0);
+        hle_fast_powf(&c);
+        CHECK(g_fallback_calls == 1 && g_fallback_addr == 0x3001);
+
+        // modff writes integral part to validated guest pointer, falls back on RO
+        c.fpcr = 0;
+        float f_m = 3.25f; memcpy(&ua, &f_m, 4);
+        c.v[0] = ua; c.x[0] = a0 + 512;
+        reset_fallbacks(0);
+        hle_fast_modff(&c);
+        CHECK(g_fallback_calls == 0);
+        uo = (uint32_t)c.v[0]; memcpy(&f_out, &uo, 4);
+        float ip = 0.0f; memcpy(&ip, g_page_a + 512, 4);
+        CHECK(ip == 3.0f && f_out == 0.25f);
+
+        c.v[0] = ua; c.x[0] = r0;
+        reset_fallbacks(0);
+        hle_fast_modff(&c);
+        CHECK(g_fallback_calls == 1 && g_fallback_addr == 0x3002);
+    }
+
     if (getenv("TEST_EXPECT_LIBC_OFF")) {
         CHECK(hle_libc_fast_allow("memcmp") == false);
         CHECK(hle_libc_fast_allow("strlen") == false);
         CHECK(hle_libc_fast_allow("pthread_getspecific") == true);
+        CHECK(hle_libc_fast_allow("powf") == true);
     } else if (getenv("TEST_EXPECT_TLS_OFF")) {
         CHECK(hle_libc_fast_allow("memcmp") == true);
         CHECK(hle_libc_fast_allow("pthread_getspecific") == false);
         CHECK(hle_libc_fast_allow("__nnmusl_GetTlsValue") == false);
         CHECK(hle_libc_fast_allow("_ZN2nn2os11GetTlsValueENS0_7TlsSlotE") == false);
+        CHECK(hle_libc_fast_allow("powf") == true);
+    } else if (getenv("TEST_EXPECT_MATH_OFF")) {
+        CHECK(hle_libc_fast_allow("memcmp") == true);
+        CHECK(hle_libc_fast_allow("powf") == false);
+        CHECK(hle_libc_fast_allow("sinf") == false);
+        CHECK(hle_libc_fast_allow("modff") == false);
     } else {
         CHECK(hle_libc_fast_allow("memcmp") == true);
         CHECK(hle_libc_fast_allow("pthread_getspecific") == true);
         CHECK(hle_libc_fast_allow("__nnmusl_GetTlsValue") == true);
         CHECK(hle_libc_fast_allow("_ZN2nn2os11GetTlsValueENS0_7TlsSlotE") == false);
+        CHECK(hle_libc_fast_allow("powf") == true);
+        CHECK(hle_libc_fast_allow("modff") == true);
     }
 
     guest_mem_test_clear();

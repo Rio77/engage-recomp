@@ -1,5 +1,19 @@
 # Engage Recomp
 
+## 0.3.10
+
+**English**
+
+- **Stutter-free Somniel exploration (Vulkan VMA pool & render hot paths)**: added a pre-warmed `DEVICE_LOCAL` VMA texture pool for static decoded ASTC textures (`ENGAGE_VMA_TEX_POOL_MB`, auto-sized to `3456 MiB` on `>= 6 GiB` devices such as Steam Deck and `1536 MiB` on `>= 4 GiB`) eliminating mid-walk `vkAllocateMemory` stalls across Somniel and battle-to-Somniel reloads; compacted Vulkan descriptor cache and tightened dynamic-state, empty `texpatch`, and `vk_view_gen` invalidation hot paths (`ENGAGE_VIEW_GEN_PRECISE=1`, `ENGAGE_SKIP_EMPTY_TEXPATCH=1`).
+- **Higher 3D combat FPS (ARM64 codegen `engage-035-perf-v8` & CPU runtime)**: added inline `FPCR.FZ` flush-to-zero scalar/SIMD fast paths and cold `fpcr`-by-value slow helpers (`runtime/simd_fp.h`, `runtime/simd.h`), localized `NZCV` flags across calls (`ENGAGE_LOCAL_NZCV=1`) and expanded register-only SIMD loops (`tools/gen.py`), 64 KB 2-way frame-less `rt_dispatch` cache (`ENGAGE_DCACHE_2WAY=1`), native `libm` HLE (`ENGAGE_HLE_MATH=1`), per-thread TLS `pthread_getspecific` cache (`ENGAGE_HLE_TLS_CACHE=1`), zero-frame leaf `guest_mem_validate_range` (`ENGAGE_GMEM_LEAF=1`), AVX 128-bit `engage_ldxp` (`ENGAGE_FAST_LDXP=1`), and targeted pause polling (`ENGAGE_PAUSE_POLL_TARGETED=1`).
+- **Somniel outfits + Cobalt mount fix**: generalized `ConditionFlags` negated-bit preservation (`runtime/hle/outfits.c`, `outfits_bits.h`) to support both vanilla (`512 B`, `+0x800`) and Cobalt's expanded (`1024 B`, `+0xfff`) bitset layouts so mounted/unique units no longer T-pose on battle entry with Cobalt active.
+
+**Español**
+
+- **Exploración fluida en Somniel sin tirones (pool VMA y rutas Vulkan)**: nuevo pool VMA pre-calentado en `DEVICE_LOCAL` para texturas ASTC decodificadas (`ENGAGE_VMA_TEX_POOL_MB`, auto-ajustado a `3456 MiB` en equipos `>= 6 GiB` como Steam Deck y `1536 MiB` en `>= 4 GiB`) que elimina los bloqueos de `vkAllocateMemory` al recorrer Somniel y al volver de combates; además se compactó la caché de descriptores y se ajustaron las rutas calientes de estado dinámico, `texpatch` vacío e invalidación precisa de vistas (`ENGAGE_VIEW_GEN_PRECISE=1`, `ENGAGE_SKIP_EMPTY_TEXPATCH=1`).
+- **Más FPS en combates 3D (codegen `engage-035-perf-v8` y CPU del runtime)**: rutas rápidas en línea para `FPCR.FZ` escalar/SIMD y helpers fríos con `fpcr` por valor (`runtime/simd_fp.h`, `runtime/simd.h`), localización de flags `NZCV` (`ENGAGE_LOCAL_NZCV=1`) y más bucles SIMD en registros (`tools/gen.py`), caché `rt_dispatch` de 64 KB de 2 vías sin marco (`ENGAGE_DCACHE_2WAY=1`), HLE nativo de `libm` (`ENGAGE_HLE_MATH=1`), caché TLS para `pthread_getspecific` (`ENGAGE_HLE_TLS_CACHE=1`), ruta hoja en `guest_mem_validate_range` (`ENGAGE_GMEM_LEAF=1`), `engage_ldxp` AVX de 128 bits (`ENGAGE_FAST_LDXP=1`) y polling selectivo de pausas (`ENGAGE_PAUSE_POLL_TARGETED=1`).
+- **Corrección de trajes de Somniel con Cobalt**: generaliza la preservación de bits negados de `ConditionFlags` (`runtime/hle/outfits.c`, `outfits_bits.h`) tanto para el layout original (`512 B`, `+0x800`) como para el ampliado por Cobalt (`1024 B`, `+0xfff`), evitando poses de T en unidades montadas o únicas al iniciar combates con Cobalt activo.
+
 ## 0.3.9
 
 **English**
