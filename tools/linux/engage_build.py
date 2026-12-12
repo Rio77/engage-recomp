@@ -1,4 +1,4 @@
-"""Local game-library build inside an extracted or mounted Engage AppImage."""
+"""Build Engage's game and mods libraries using the bundled generator and Zig."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
@@ -11,7 +11,42 @@ import re
 import sys
 import time
 
-GAMELIB_ID = 'engage-035-perf-v8'
+WINDOWS = os.name == 'nt'
+LIB_SUFFIX = '.dll' if WINDOWS else '.so'
+GAME_LIBRARY = 'engagegame' + LIB_SUFFIX
+MOD_LIBRARY = 'engagemods' + LIB_SUFFIX
+
+
+def _run_build_command(command, *, env):
+    options = {}
+    if WINDOWS:
+        options['creationflags'] = subprocess.CREATE_NO_WINDOW
+        try:
+            sys.stdout.fileno()
+        except (AttributeError, OSError, ValueError):
+            pass
+        else:
+            options.update(stdout=sys.stdout, stderr=subprocess.STDOUT)
+    subprocess.run(command, env=env, check=True, **options)
+
+
+def _gamelib_id():
+    if not WINDOWS:
+        return 'engage-035-perf-v8'
+    driver = Path(__file__).resolve()
+    bundled = driver.parent / 'gamelib-src/gamelib.h'
+    if getattr(sys, 'frozen', False):
+        header = Path(sys._MEIPASS) / 'gamelib.h'
+    else:
+        header = bundled if bundled.is_file() else driver.parents[2] / 'runtime/gamelib.h'
+    return re.search(r'^#define GAMELIB_ID "(engage-[^"]+)"$', header.read_text(encoding='utf-8'), re.M)[1]
+
+
+GAMELIB_ID = _gamelib_id()
+
+
+def _sidecar(library: Path, suffix: str) -> Path:
+    return library.with_name(library.name + '.' + suffix)
 
 # cheats.py / modpatch.py: beside this file in the AppImage, in tools/ in a source checkout
 for _dir in (Path(__file__).resolve().parent, Path(__file__).resolve().parents[1]):
@@ -23,7 +58,7 @@ def reusable_gamelib(path: Path, *, allow_symlink: bool = False) -> bool:
     if (not allow_symlink and path.is_symlink()) or not path.is_file():
         return False
     try:
-        return path.with_suffix('.so.id').read_text(encoding='ascii').strip() == GAMELIB_ID
+        return _sidecar(path, 'id').read_text(encoding='ascii').strip() == GAMELIB_ID
     except (OSError, UnicodeError):
         return False
 
@@ -62,7 +97,7 @@ def save_incremental_cache(src_workspace: Path, cache_dir: Path):
             for cfile in main_dir.glob('main_*.c'):
                 if cfile.name != 'main_table.c':
                     cfile.unlink(missing_ok=True)
-        (cache_dir / 'engagegame.so').unlink(missing_ok=True)
+        (cache_dir / GAME_LIBRARY).unlink(missing_ok=True)
         return
     if cache_dir.exists():
         shutil.rmtree(cache_dir)
@@ -86,8 +121,8 @@ def save_incremental_cache(src_workspace: Path, cache_dir: Path):
         shutil.copytree(src_workspace / 'generated/modlib', cache_dir / 'generated/modlib')
     if (src_workspace / 'zig-cache').is_dir():
         shutil.copytree(src_workspace / 'zig-cache', cache_dir / 'zig-cache')
-    for so_name in ('engagegame.so.id', 'engagegame.so.cheats', 'engagegame.so.hooks', 'engagegame.so.inline_hooks',
-                    'engagemods.so.id', 'engagemods.so.manifest'):
+    for so_name in (GAME_LIBRARY + '.id', GAME_LIBRARY + '.cheats', GAME_LIBRARY + '.hooks',
+                    GAME_LIBRARY + '.inline_hooks', MOD_LIBRARY + '.id', MOD_LIBRARY + '.manifest'):
         p = src_workspace / so_name
         if p.is_file():
             shutil.copy2(p, cache_dir / so_name)
@@ -106,7 +141,7 @@ def compiled_variants(library: Path):
     """{(offset, word)} the library was built with (its .so.cheats: cheats' and code mods' instruction variants)."""
     out = set()
     try:
-        for line in library.with_suffix('.so.cheats').read_text(encoding='ascii').splitlines():
+        for line in _sidecar(library, 'cheats').read_text(encoding='ascii').splitlines():
             parts = line.split()
             if len(parts) == 2:
                 out.add((int(parts[0], 16), int(parts[1], 16)))
@@ -119,7 +154,7 @@ def compiled_hooks(library: Path):
     """Set of main offsets covered by .so.hooks (both direct-compiled and verified indirect)."""
     out = set()
     try:
-        for line in library.with_suffix('.so.hooks').read_text(encoding='ascii').splitlines():
+        for line in _sidecar(library, 'hooks').read_text(encoding='ascii').splitlines():
             tok = line.split('#', 1)[0].strip()
             if not tok:
                 continue
@@ -135,7 +170,7 @@ def compiled_inline_hooks(library: Path):
     """Set of main instruction offsets compiled in .so.inline_hooks."""
     out = set()
     try:
-        for line in library.with_suffix('.so.inline_hooks').read_text(encoding='ascii').splitlines():
+        for line in _sidecar(library, 'inline_hooks').read_text(encoding='ascii').splitlines():
             tok = line.split('#', 1)[0].strip()
             if tok:
                 out.add(int(tok, 16))
@@ -160,7 +195,7 @@ def compiled_modlib_ids(mods_lib: Path, *, allow_symlink: bool = False) -> set[s
     if not reusable_gamelib(mods_lib, allow_symlink=allow_symlink):
         return set()
     try:
-        data = json.loads(mods_lib.with_suffix('.so.manifest').read_text(encoding='utf-8'))
+        data = json.loads(_sidecar(mods_lib, 'manifest').read_text(encoding='utf-8'))
         return {m['build_id'] for m in data.get('modules', []) if m.get('build_id')}
     except (OSError, ValueError, KeyError):
         return set()
@@ -197,7 +232,7 @@ def missing_code_patches(library: Path, main: Path, cheats_path: Path | None, mo
         # Check Cobalt (subsdk9) and active .nro plugins against engagemods.so
         try:
             import modlib_gen
-            mods_lib = library.parent / 'engagemods.so'
+            mods_lib = library.parent / MOD_LIBRARY
             have_ids = compiled_modlib_ids(mods_lib, allow_symlink=library.is_symlink())
             cobalt_nso = modlib_gen.find_cobalt_nso(mods_dir)
             if cobalt_nso is not None:
@@ -251,6 +286,17 @@ def missing_code_patches(library: Path, main: Path, cheats_path: Path | None, mo
 
 def verify_library(path):
     """Reject accidentally incomplete guest linkage without external binutils."""
+    if WINDOWS:
+        with path.open('rb') as binary:
+            dos = binary.read(64)
+            if len(dos) == 64 and dos[:2] == b'MZ':
+                binary.seek(struct.unpack_from('<I', dos, 60)[0])
+                pe = binary.read(26)
+                if (len(pe) == 26 and pe[:6] == b'PE\0\0\x64\x86'
+                        and struct.unpack_from('<H', pe, 22)[0] & 0x2000
+                        and pe[24:] == b'\x0b\x02'):
+                    return
+        raise ValueError('Expected an x86-64 PE32+ DLL')
     raw = path.read_bytes()
     if raw[:6] != b'\x7fELF\x02\x01': raise ValueError('Expected little-endian ELF64')
     shoff = struct.unpack_from('<Q', raw, 40)[0]
@@ -270,13 +316,33 @@ def verify_library(path):
 
 
 def _compiler_cmd(bundle: Path, source: Path) -> list[str]:
+    zig = bundle / ('zig/zig.exe' if WINDOWS else 'zig/zig')
     return [
-        str(bundle / 'zig/zig'), 'cc', '-target', 'x86_64-linux-gnu',
+        os.environ.get('ENGAGE_ZIG', str(zig)), 'cc', '-target',
+        'x86_64-windows-gnu' if WINDOWS else 'x86_64-linux-gnu',
         '-O1', '-g0', '-fno-strict-aliasing', '-Wno-return-type', '-Wno-unused-label',
-        '-fvisibility=hidden', '-mcpu=x86_64_v3', '-fPIC', '-momit-leaf-frame-pointer',
+        '-fvisibility=hidden', '-mcpu=x86_64_v3', *([] if WINDOWS else ['-fPIC']), '-momit-leaf-frame-pointer',
         # (the Cpu has more uses than the default 100 in most functions: without this __restrict does nothing there)
         '-mllvm', '-capture-tracking-max-uses-to-explore=2000', '-I' + str(source),
     ]
+
+
+def _link_imports(bundle: Path) -> list[str]:
+    return [str(bundle / 'engage-recomp.dll.a')] if WINDOWS else []
+
+
+def _write_object_response(response: Path, objects: list[Path]) -> None:
+    # Zig expects UTF-8 even on Windows systems with a legacy ANSI code page.
+    arguments = ['"' + str(path).replace('\\', '\\\\').replace('"', '\\"') + '"' for path in objects]
+    response.write_text('\n'.join(arguments), encoding='utf-8', newline='\n')
+
+
+def _windows_build_key(compiler, headers, bundle):
+    inputs = (Path(compiler[0]), bundle / 'engage-recomp.dll.a', *sorted(headers.glob('*.h')))
+    fingerprint = hashlib.sha256('\n'.join([GAMELIB_ID, *compiler[1:-1]]).encode())
+    for path in inputs:
+        fingerprint.update(bytes.fromhex(_sha256_file(path)))
+    return fingerprint.hexdigest()
 
 
 def _pick_workers() -> int:
@@ -297,8 +363,8 @@ def _pick_workers() -> int:
 def _engagegen_cmd(bundle: Path) -> list[str]:
     override = os.environ.get('ENGAGE_GEN_CMD')
     if override:
-        return override.split()
-    return [str(bundle / 'engagegen/engagegen')]
+        return json.loads(override) if override.lstrip().startswith('[') else override.split()
+    return [str(bundle / ('engagegen/engagegen.exe' if WINDOWS else 'engagegen/engagegen'))]
 
 
 def build_modlib(bundle: Path, workspace: Path, mods_path: Path | None) -> Path | None:
@@ -323,26 +389,29 @@ def build_modlib(bundle: Path, workspace: Path, mods_path: Path | None) -> Path 
     if mods_path and mods_path.is_dir():
         cmd += ['--mods', str(mods_path.resolve())]
     t_start = time.monotonic()
-    subprocess.run(cmd, env=environment, check=True)
+    _run_build_command(cmd, env=environment)
     manifest_path = workspace / 'generated/modlib/modlib_manifest.json'
     if not manifest_path.is_file():
         return None
     manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
     modules = manifest.get('modules', [])
-    output = workspace / 'engagemods.so'
+    output = workspace / MOD_LIBRARY
     if not modules:
-        for p in (output, output.with_suffix('.so.id'), output.with_suffix('.so.manifest')):
+        for p in (output, _sidecar(output, 'id'), _sidecar(output, 'manifest')):
             p.unlink(missing_ok=True)
         return None
 
     compiler = _compiler_cmd(bundle, source)
+    object_dir = workspace / 'objects/modlib'
+    if WINDOWS:
+        object_dir /= _windows_build_key(compiler, headers, bundle)[:16]
     objects: list[Path] = []
     jobs: list[tuple[Path, Path, list[str]]] = []
     mod_root = workspace / 'generated/modlib'
     for m in modules:
         c_name = m['c_name']
         c_dir = mod_root / c_name
-        o_dir = workspace / 'objects/modlib' / f"{c_name}_{m['build_id'][:16]}_{m['base']:x}"
+        o_dir = object_dir / f"{c_name}_{m['build_id'][:16]}_{m['base']:x}"
         o_dir.mkdir(parents=True, exist_ok=True)
         for cfile in sorted(c_dir.glob('*.c')):
             ofile = o_dir / cfile.with_suffix('.o').name
@@ -351,7 +420,7 @@ def build_modlib(bundle: Path, workspace: Path, mods_path: Path | None) -> Path 
                 jobs.append((cfile, ofile, []))
 
     entry_c = mod_root / 'modlib_entry.c'
-    entry_o = workspace / 'objects/modlib/modlib_entry.o'
+    entry_o = object_dir / 'modlib_entry.o'
     entry_o.parent.mkdir(parents=True, exist_ok=True)
     objects.append(entry_o)
     jobs.append((entry_c, entry_o, [f'-DGAMELIB_ID="{GAMELIB_ID}"']))
@@ -363,7 +432,7 @@ def build_modlib(bundle: Path, workspace: Path, mods_path: Path | None) -> Path 
         def compile_one(triple):
             cfile, ofile, extra = triple
             tmp = ofile.with_suffix('.o.tmp')
-            subprocess.run(compiler + extra + ['-c', str(cfile), '-o', str(tmp)], env=environment, check=True)
+            _run_build_command(compiler + extra + ['-c', str(cfile), '-o', str(tmp)], env=environment)
             tmp.replace(ofile)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(compile_one, triple) for triple in jobs]
@@ -375,17 +444,35 @@ def build_modlib(bundle: Path, workspace: Path, mods_path: Path | None) -> Path 
                     future.cancel()
                 raise
 
-    temporary = output.with_suffix('.so.tmp')
+    temporary = _sidecar(output, 'tmp')
     response = workspace / 'modlib_objects.rsp'
-    response.write_text('\n'.join('"' + str(p).replace('\\', '\\\\').replace('"', '\\"') + '"' for p in objects))
-    subprocess.run(compiler + ['-shared', '@' + str(response), '-o', str(temporary)], env=environment, check=True)
+    _write_object_response(response, objects)
+    _run_build_command(compiler + ['-shared', '@' + str(response)] + _link_imports(bundle) + ['-o', str(temporary)], env=environment)
     verify_library(temporary)
     temporary.replace(output)
-    output.with_suffix('.so.id').write_text(GAMELIB_ID + '\n')
-    _copy_if_different(manifest_path, output.with_suffix('.so.manifest'))
+    _sidecar(output, 'id').write_text(GAMELIB_ID + '\n')
+    _copy_if_different(manifest_path, _sidecar(output, 'manifest'))
     t_end = time.monotonic()
-    print(f'Built engagemods.so ({len(modules)} module(s)) in {t_end - t_start:.1f}s', flush=True)
+    print(f'Built {output.name} ({len(modules)} module(s)) in {t_end - t_start:.1f}s', flush=True)
     return output
+
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bundle', required=True, type=Path)
+    parser.add_argument('--workspace', required=True, type=Path)
+    parser.add_argument('--exefs', required=True, type=Path)
+    parser.add_argument('--cheats', type=Path)
+    parser.add_argument('--mods', type=Path)
+    parser.add_argument('--cobalt-needs', type=Path)
+    parser.add_argument('--incremental', action='store_true')
+    args = parser.parse_args()
+    build(args.bundle, args.workspace, args.exefs, args.cheats,
+          incremental=args.incremental, mods_path=args.mods, cobalt_needs=args.cobalt_needs)
+    if args.mods is not None:
+        build_modlib(args.bundle, args.workspace, args.mods)
 
 
 def build(bundle: Path, workspace: Path, exefs: Path, cheats_path: Path | None = None,
@@ -405,12 +492,15 @@ def build(bundle: Path, workspace: Path, exefs: Path, cheats_path: Path | None =
         ZIG_LOCAL_CACHE_DIR=str(workspace / 'zig-cache/local'))
     resume = os.environ.get('ENGAGE_GAMELIB_RESUME', '0').strip() not in ('', '0', 'false', 'no')
     compiler = _compiler_cmd(bundle, source)
+    build_key = _windows_build_key(compiler, headers, bundle) if WINDOWS else None
+    if WINDOWS:
+        resume = False
     t_start = time.monotonic()
     probe = workspace / 'compiler-probe.c'
     probe_obj = workspace / 'compiler-probe.o'
     if not (incremental and probe_obj.is_file()):
         probe.write_text('#include "cpu.h"\nint engage_compiler_probe(void) { return sizeof(Cpu)>0; }\n')
-        subprocess.run(compiler + ['-c', str(probe), '-o', str(probe_obj)], env=environment, check=True)
+        _run_build_command(compiler + ['-c', str(probe), '-o', str(probe_obj)], env=environment)
 
     main_sha = _sha256_file(exefs / 'main')
     meta_path = workspace / 'build-meta.json'
@@ -419,8 +509,10 @@ def build(bundle: Path, workspace: Path, exefs: Path, cheats_path: Path | None =
     resume = resume and not meta_path.exists()
     chunks_meta_path = workspace / 'generated/main/main_chunks.json'
     variants_txt = workspace / 'generated/main/cheat_variants.txt'
+    pending_build = workspace / '.gamelib-build-in-progress'
     can_incremental = False
-    if incremental and meta_path.is_file() and chunks_meta_path.is_file() and variants_txt.is_file():
+    if (incremental and not (WINDOWS and pending_build.exists())
+            and meta_path.is_file() and chunks_meta_path.is_file() and variants_txt.is_file()):
         try:
             bmeta = json.loads(meta_path.read_text(encoding='utf-8'))
             cmeta = json.loads(chunks_meta_path.read_text(encoding='utf-8'))
@@ -430,6 +522,7 @@ def build(bundle: Path, workspace: Path, exefs: Path, cheats_path: Path | None =
             can_incremental = (
                 bmeta.get('format') == 1
                 and bmeta.get('gamelib_id') == GAMELIB_ID
+                and bmeta.get('build_key') == build_key
                 and bmeta.get('main_sha256') == main_sha
                 and (workspace / 'generated/main/main_table.c').is_file()
                 and (workspace / 'objects/sdk').is_dir()
@@ -450,11 +543,13 @@ def build(bundle: Path, workspace: Path, exefs: Path, cheats_path: Path | None =
     if cobalt_needs and cobalt_needs.is_file():
         gen_cmd += ['--cobalt-needs', str(cobalt_needs.resolve())]
 
+    if WINDOWS:
+        pending_build.touch()
     dirty_files: list[str] = []
     if can_incremental:
         dirty_marker = workspace / 'dirty_chunks.txt'
         dirty_marker.unlink(missing_ok=True)
-        subprocess.run(gen_cmd + ['--update-cheats'], env=environment, check=True)
+        _run_build_command(gen_cmd + ['--update-cheats'], env=environment)
         if dirty_marker.is_file():
             dirty_files = [ln.strip() for ln in dirty_marker.read_text(encoding='utf-8').splitlines() if ln.strip()]
             dirty_marker.unlink(missing_ok=True)
@@ -463,7 +558,7 @@ def build(bundle: Path, workspace: Path, exefs: Path, cheats_path: Path | None =
 
     if not can_incremental:
         if not (resume and (workspace / 'generated/main').exists() and any((workspace / 'generated/main').glob('*.c'))):
-            subprocess.run(gen_cmd, env=environment, check=True)
+            _run_build_command(gen_cmd, env=environment)
 
     t_gen = time.monotonic()
     objects = []
@@ -518,7 +613,7 @@ def build(bundle: Path, workspace: Path, exefs: Path, cheats_path: Path | None =
             temporary = target.with_suffix('.o.tmp')
             flags = [f'-DGAMELIB_ID="{GAMELIB_ID}"'] if target == entry else []
             print('Compiling ' + file.name, flush=True)
-            subprocess.run(compiler + flags + ['-c', str(file), '-o', str(temporary)], env=environment, check=True)
+            _run_build_command(compiler + flags + ['-c', str(file), '-o', str(temporary)], env=environment)
             temporary.replace(target)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(compile_one, pair) for pair in jobs]
@@ -531,28 +626,27 @@ def build(bundle: Path, workspace: Path, exefs: Path, cheats_path: Path | None =
         print(f'No code-patching cheat changes detected (gen {t_gen - t_start:.1f}s)', flush=True)
 
     t_comp = time.monotonic()
-    output = workspace / 'engagegame.so'
+    output = workspace / GAME_LIBRARY
     if can_incremental and not jobs and existing_so and reusable_gamelib(existing_so):
         output = existing_so
     elif not (can_incremental and not jobs and output.is_file()):
-        temporary = output.with_suffix('.so.tmp')
+        temporary = _sidecar(output, 'tmp')
         response = workspace / 'objects.rsp'
-        # Zig/Clang response files use quoted arguments, including paths with spaces.
-        response.write_text('\n'.join('"' + str(p).replace('\\', '\\\\').replace('"', '\\"') + '"' for p in objects))
-        subprocess.run(compiler + ['-shared', '@' + str(response), '-o', str(temporary)], env=environment, check=True)
+        _write_object_response(response, objects)
+        _run_build_command(compiler + ['-shared', '@' + str(response)] + _link_imports(bundle) + ['-o', str(temporary)], env=environment)
         verify_library(temporary)
         temporary.replace(output)
-    id_target = output.with_suffix('.so.id')
+    id_target = _sidecar(output, 'id')
     if not (output == existing_so and id_target.is_file()):
         id_target.write_text(GAMELIB_ID + '\n')
-    cheats_out = output.with_suffix('.so.cheats')
+    cheats_out = _sidecar(output, 'cheats')
     if variants_txt.is_file():
         _copy_if_different(variants_txt, cheats_out)
     elif not cheats_out.is_file() or cheats_out.read_text() != '':
         cheats_out.write_text('')
-    for src_name, dst_suf in (('hook_points.txt', '.so.hooks'), ('inline_hooks.txt', '.so.inline_hooks')):
+    for src_name, dst_suf in (('hook_points.txt', 'hooks'), ('inline_hooks.txt', 'inline_hooks')):
         src_p = workspace / 'generated/main' / src_name
-        dst_p = output.with_suffix(dst_suf)
+        dst_p = _sidecar(output, dst_suf)
         if src_p.is_file():
             _copy_if_different(src_p, dst_p)
         elif not dst_p.is_file() or dst_p.read_text() != '':
@@ -560,8 +654,15 @@ def build(bundle: Path, workspace: Path, exefs: Path, cheats_path: Path | None =
     meta_path.write_text(json.dumps({
         'format': 1,
         'gamelib_id': GAMELIB_ID,
+        'build_key': build_key,
         'main_sha256': main_sha,
     }, indent=2), encoding='utf-8')
+    if WINDOWS:
+        pending_build.unlink()
     t_end = time.monotonic()
-    print(f'Built engagegame.so in {t_end - t_start:.1f}s (gen {t_gen - t_start:.1f}s, cc {t_comp - t_gen:.1f}s, link {t_end - t_comp:.1f}s)', flush=True)
+    print(f'Built {output.name} in {t_end - t_start:.1f}s (gen {t_gen - t_start:.1f}s, cc {t_comp - t_gen:.1f}s, link {t_end - t_comp:.1f}s)', flush=True)
     return output
+
+
+if __name__ == '__main__':
+    main()

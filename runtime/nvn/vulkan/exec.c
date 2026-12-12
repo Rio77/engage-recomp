@@ -29,6 +29,7 @@
 #include "../output_scale.h"
 #include "../renderer.h"
 #include "../../settings.h"
+#include "../../engage_timing.h"
 
 // Why draws / dispatches are skipped (the stats line breaks stat_skipped down; the first few of each are logged).
 enum { SK_CS_PROG, SK_CS_DEBUG, SK_NO_PROG, SK_PROG, SK_PROG_MIRROR, SK_FS_LIST, SK_POT, SK_TOPO, SK_PIPE, SK_CURSOR, SK_BAD_IB, SK_N };
@@ -175,26 +176,63 @@ static int vk_counter_mode(void) {
 // LARECOMP_PACE=0: off.
 #define PACE_SLOW_NS 20000000ull
 extern __thread uint64_t g_blocked_ns;  // kernel.c: this thread's time blocked in waits / sleeps
+extern __thread uint64_t g_guest_sleep_ns;
+extern __thread uint64_t g_guest_vsync_wait_ns, g_guest_object_wait_ns;
+extern __thread uint64_t g_guest_cond_wait_ns, g_guest_mutex_wait_ns, g_guest_arbiter_wait_ns;
 static bool pace_slow;
 static uint64_t stat_pace_over;
 
-void vk_pace_frame(void) {
+void vk_pace_frame(uint64_t frame) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("LARECOMP_PACE"); on = e && atoi(e) != 0; }
-    static uint64_t last, last_wait;
+    static __thread uint64_t last, last_wait, last_sleep, last_vsync, last_object;
     static uint8_t over[60];
     static int idx, nover, calm;
     static double avg;  // busy ms, moving average (~20 frames)
     uint64_t now = plat_now_ns(), w = g_blocked_ns;
     uint64_t p = now - last, wt = w - last_wait;
+    uint64_t sleep = g_guest_sleep_ns - last_sleep;
+    uint64_t vsync = g_guest_vsync_wait_ns - last_vsync;
+    uint64_t object = g_guest_object_wait_ns - last_object;
     bool first = !last;
     last = now, last_wait = w;
+    last_sleep = g_guest_sleep_ns;
+    last_vsync = g_guest_vsync_wait_ns;
+    last_object = g_guest_object_wait_ns;
     if (first || p > 100000000ull) return;  // (loading, a hitch: not a pace)
     double busy = (p > wt ? p - wt : 0) / 1e6;
     avg = avg ? avg + (busy - avg) * 0.05 : busy;
     static int log = -1;  // LARECOMP_LOG_PACE=1: each frame's period, vsync wait and busy time
     if (log < 0) log = getenv("LARECOMP_LOG_PACE") != NULL;
-    if (log) LOG("[pace] period %.2f blocked %.2f busy %.2f ms\n", p / 1e6, wt / 1e6, busy);
+#ifdef _WIN32
+    static __thread FILE *cpu_trace;
+    static __thread bool cpu_trace_initialized;
+    if (!cpu_trace_initialized) {
+        cpu_trace_initialized = true;
+        const char *path = getenv("ENGAGE_TEST_CPU_LOG");
+        if (path && *path) {
+            cpu_trace = fopen(path, "a");
+            if (cpu_trace) {
+                setvbuf(cpu_trace, NULL, _IOFBF, 32768);
+                fprintf(cpu_trace, "frame,tid,mono_ns,cpu_ns,blocked_ns,sleep_ns,vi_ns,object_ns,cond_total_ns,mutex_total_ns,arbiter_total_ns\n");
+            }
+        }
+    }
+    if (cpu_trace) {
+        extern uint64_t plat_thread_cpu_ns(void);
+        extern uint32_t plat_thread_native_id(void);
+        fprintf(cpu_trace, "%llu,%u,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+            (unsigned long long)frame, plat_thread_native_id(),
+            (unsigned long long)now, (unsigned long long)plat_thread_cpu_ns(),
+            (unsigned long long)wt, (unsigned long long)sleep,
+            (unsigned long long)vsync, (unsigned long long)object,
+            (unsigned long long)g_guest_cond_wait_ns, (unsigned long long)g_guest_mutex_wait_ns,
+            (unsigned long long)g_guest_arbiter_wait_ns);
+        if (frame % 120 == 0) fflush(cpu_trace);
+    }
+#endif
+    if (log) LOG("[pace] frame %llu period %.2f blocked %.2f busy %.2f sleep %.2f vi %.2f object %.2f ms\n",
+                 (unsigned long long)frame, p / 1e6, wt / 1e6, busy, sleep / 1e6, vsync / 1e6, object / 1e6);
     int o = busy > 16.2;
     stat_pace_over += o;
     nover += o - over[idx];
@@ -603,6 +641,7 @@ typedef struct {
     uint64_t token;
     uint64_t epoch;
     NvnTexture *pres_tex;
+    uint64_t pres_guest_ns;
     int pres_crop[4];
     uint32_t pres_w, pres_h;
     bool pres_menu_test;
@@ -692,7 +731,7 @@ static void *vk_work_loop(void *arg) {
             if (!unwinding) {
                 vk_backend_lock();
                 vk_present_worker_exec(item.pres_tex, item.pres_crop, item.pres_w, item.pres_h,
-                                       item.token, item.pres_menu_test);
+                                       item.token, item.pres_guest_ns, item.pres_menu_test);
                 vk_backend_unlock();
             }
             pthread_mutex_lock(&vk_work_mu);
@@ -746,7 +785,7 @@ bool vk_async_enqueue_fence(uint64_t guest, uint64_t token, uint64_t epoch) {
 }
 
 bool vk_async_enqueue_present(NvnTexture *t, const int crop[4], uint32_t tex_w, uint32_t tex_h,
-                              uint64_t frame_idx, bool open_menu_test) {
+                              uint64_t frame_idx, uint64_t guest_ns, bool open_menu_test) {
     if (!vk_async_submit_on() || !present_async_on() || vk_in_worker) return false;
     pthread_once(&vk_work_once, vk_work_init);
     pthread_mutex_lock(&vk_work_mu);
@@ -762,6 +801,7 @@ bool vk_async_enqueue_present(NvnTexture *t, const int crop[4], uint32_t tex_w, 
         .pres_tex = t,
         .pres_w = tex_w,
         .pres_h = tex_h,
+        .pres_guest_ns = guest_ns,
         .pres_menu_test = open_menu_test,
     };
     if (crop) memcpy(item.pres_crop, crop, sizeof item.pres_crop);
@@ -1703,11 +1743,14 @@ static bool wait_built(_Atomic int *state, uint64_t *waited_ns) {
     return s == 1;
 }
 
-void vk_frametime_note_present(uint64_t frame, uint64_t dt_ns) {
+void vk_frametime_note_present(uint64_t frame, uint64_t dt_ns, uint64_t present_ns,
+                               uint64_t acquire_ns, uint64_t queue_present_ns,
+                               uint64_t guest_ns, uint64_t worker_delay_ns) {
     if (__builtin_expect(!ft_enabled(), 1)) return;
     pthread_mutex_lock(&ft_log_lock);
     static int opened;
     static uint64_t prev_draws, prev_passes, prev_flushes, prev_sub_cpu, prev_up, prev_wait;
+    static uint64_t prev_guest_ns;
     if (!opened) {
         opened = 1;
         const char *path = getenv("LARECOMP_FRAMETIME_LOG");
@@ -1715,7 +1758,8 @@ void vk_frametime_note_present(uint64_t frame, uint64_t dt_ns) {
             ft_log_fp = fopen(path, "w");
             if (ft_log_fp) {
                 setvbuf(ft_log_fp, NULL, _IOLBF, 0);
-                fprintf(ft_log_fp, "frame,dt_ms,draws,passes,flushes,submit_cpu_ms,upload_kb,wait_ms,t_mono_ms\n");  // (t: CLOCK_MONOTONIC, as perf -k mono)
+                fprintf(ft_log_fp, "frame,dt_ms,draws,passes,flushes,submit_cpu_ms,upload_kb,wait_ms,t_mono_ms,"
+                                   "present_ms,acquire_ms,queue_present_ms,guest_dt_ms,worker_delay_ms,target_fps\n");
             } else {
                 LOG("[vk] failed to open LARECOMP_FRAMETIME_LOG='%s': %s\n", path, strerror(errno));
             }
@@ -1729,7 +1773,7 @@ void vk_frametime_note_present(uint64_t frame, uint64_t dt_ns) {
         uint64_t u = __atomic_load_n(&cum_upload_bytes, __ATOMIC_RELAXED);
         uint64_t w = __atomic_load_n(&cum_wait, __ATOMIC_RELAXED);
         extern uint64_t plat_now_ns(void);
-        fprintf(ft_log_fp, "%llu,%.3f,%llu,%llu,%llu,%.3f,%.2f,%.3f,%.3f\n",
+        fprintf(ft_log_fp, "%llu,%.3f,%llu,%llu,%llu,%.3f,%.2f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d\n",
                 (unsigned long long)frame,
                 dt_ns / 1e6,
                 (unsigned long long)(d - prev_draws),
@@ -1737,7 +1781,11 @@ void vk_frametime_note_present(uint64_t frame, uint64_t dt_ns) {
                 (unsigned long long)(f - prev_flushes),
                 (sc - prev_sub_cpu) / 1e6,
                 (u - prev_up) / 1024.0,
-                (w - prev_wait) / 1e6, plat_now_ns() / 1e6);
+                (w - prev_wait) / 1e6, plat_now_ns() / 1e6,
+                present_ns / 1e6, acquire_ns / 1e6, queue_present_ns / 1e6,
+                prev_guest_ns && guest_ns > prev_guest_ns ? (guest_ns - prev_guest_ns) / 1e6 : 0.0,
+                worker_delay_ns / 1e6, engage_timing_fps());
+        prev_guest_ns = guest_ns;
         prev_draws = d; prev_passes = p; prev_flushes = f;
         prev_sub_cpu = sc; prev_up = u; prev_wait = w;
     }
@@ -2517,6 +2565,8 @@ static uint64_t xlat_hash(const uint8_t *blob, size_t n, int stage, const Shader
         maxwell_scf && stage == STAGE_COMPUTE, stats, getenv("FE3H_BRANCHLESS_HALF") != NULL,
         fe3h_lighting_scf && stage == STAGE_FRAGMENT, fe3h_ydir_fix};
     for (size_t i = 0; i < sizeof g; i++) { h ^= ((const uint8_t *)g)[i]; h *= 0x100000001B3ull; }
+    const char *descriptors = getenv("ENGAGE_MAXWELL_DESCRIPTOR_FIX");
+    if (descriptors && !strcmp(descriptors, "0")) { h ^= 1; h *= 0x100000001B3ull; }
     for (size_t i = 0; i < sizeof *key; i++) { h ^= ((const uint8_t *)key)[i]; h *= 0x100000001B3ull; }
     for (size_t i = 0; i < n; i++) { h ^= blob[i]; h *= 0x100000001B3ull; }
     return h;

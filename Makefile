@@ -85,7 +85,7 @@ GAMELIB  := $(B)/fe3hgame.so
 GAMELIB_LDFLAGS := -shared -fuse-ld=lld  # (the runtime functions it calls: the app's own, -rdynamic)
 GAMELIB_SHARED := -shared
 else
-EXE      := $(B)/fe3hrecomp.exe
+EXE      := $(B)/engage-recomp.exe
 DEPINC   := $(if $(DEPS),-I$(DEPS)/include)
 OSFLAGS  := -D_FILE_OFFSET_BITS=64 -D_POSIX_THREAD_SAFE_FUNCTIONS -D_CRT_RAND_S -DWIN32_LEAN_AND_MEAN -DNOMINMAX
 GENARCH  ?= -march=x86-64-v3  # AVX2 + FMA for the lifted FP/SIMD code (simd.h); override for older CPUs
@@ -95,14 +95,14 @@ LDFLAGS  := -fuse-ld=lld -Wl,--stack,16777216 $(if $(DEPS),-L$(DEPS)/lib) -lSDL3
             $(if $(RELEASE),-Wl$(comma)--subsystem$(comma)windows)  # release: no console window (log -> fe3hrecomp.log)
 BACKEND_SRC := $(wildcard runtime/nvn/vulkan/*.c) $(wildcard runtime/nvn/vulkan/*.cpp)
 BACKEND_OBJ := $(patsubst runtime/%.cpp,$(B)/rt/%.o,$(patsubst runtime/%.c,$(B)/rt/%.o,$(BACKEND_SRC)))
-BACKEND_OBJ += $(B)/rt/platform/windows_rc.o  # the .exe's icon (Explorer, taskbar)
+BACKEND_OBJ += $(B)/rt/platform/windows_rc.o
 WINDRES  ?= windres
 IMGUI_OBJ += $(B)/imgui/imgui_impl_vulkan.o
 UIFLAGS  := -x c++ $(OSFLAGS)  # the .mm UI sources are plain C++ apart from __APPLE__ blocks
-GAMELIB  := $(B)/fe3hgame.dll
+GAMELIB  := $(B)/engagegame.dll
 # the runtime functions it calls: exported by the .exe, linked through its import library
-LDFLAGS  += -Wl,--export-all-symbols -Wl,--out-implib,$(B)/fe3hrecomp.dll.a
-GAMELIB_LDFLAGS := -shared -fuse-ld=lld $(B)/fe3hrecomp.dll.a
+LDFLAGS  += -Wl,--export-all-symbols -Wl,--out-implib,$(B)/engage-recomp.dll.a
+GAMELIB_LDFLAGS := -shared -fuse-ld=lld $(B)/engage-recomp.dll.a
 GAMELIB_SHARED := -shared  # (+ the import library: runtime/gamebuild.c)
 endif
 
@@ -112,6 +112,9 @@ GAMELIB_SRCS := tools/gen.py tools/cheats.py tools/lifter.py tools/analyze.py to
                 tools/simd_c.py tools/rando/patch_variants.json tools/gamelib_entry.c runtime/hle/hle_symbols.txt \
                 runtime/cpu.h runtime/simd.h runtime/simd_fp.h runtime/gamelib.h
 GAMELIB_ID := $(shell (cat $(GAMELIB_SRCS); echo '$(GENFLAGS)') | (shasum -a 256 2>/dev/null || sha256sum) | cut -c1-16)
+ifeq ($(PLATFORM),windows)
+GAMELIB_ID := $(shell sed -n 's/^#define GAMELIB_ID "\(engage-.*\)"$$/\1/p' runtime/gamelib.h)
+endif
 
 RT_OBJ   := $(patsubst runtime/%.c,$(B)/rt/%.o,$(RT_SRC))
 RTFLAGS  := -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Iruntime -Iruntime/nvn $(DEPINC) $(OSFLAGS)
@@ -205,9 +208,9 @@ gen-objs: $(GEN_OBJ)
 # Runtime objects only (no generated code, no link): quick compile check
 runtime-objs: $(RT_OBJ) $(BACKEND_OBJ) $(UI_OBJ)
 
-$(B)/rt/platform/windows_rc.o: runtime/platform/windows.rc docs/icon/icon.ico
+$(B)/rt/platform/windows_rc.o: runtime/platform/windows.rc runtime/platform/windows.manifest
 	@mkdir -p $(dir $@)
-	$(WINDRES) -I docs/icon -O coff $< -o $@
+	$(WINDRES) -I runtime/platform -O coff $< -o $@
 
 VERSION  := $(shell sed -n 's/^\#define FE3H_VERSION "\(.*\)"/\1/p' runtime/ui/launcher.mm)
 
@@ -227,45 +230,16 @@ app:
 dmg: app
 	tools/make_dmg.sh
 
-# Windows: build/dist/FE3H-Recomp-<version>-windows.zip, top folder "FE3H Recomp/": the exe, what the start screen
-# builds the game code with on the player's machine (make gen-helper,
-# tools/fetch_zig.sh slimmed by tools/zig_slim.sh: its runtime built ahead of time, gamelib-src/, the exe's import library)
-# and the DLLs they load (runs without MSYS2). No game code. The exe is a release build in $(WIN_B):
-# linked against the LGPL FFmpeg from `make deps-windows` (MSYS2's is a GPLv3 build) and without a console window
-# (RELEASE=1: the log goes to fe3hrecomp.log next to the exe, fatal errors show a message box). Its DLLs are looked up
-# with build/deps-win/bin first (the FFmpeg DLL names are the same as MSYS2's GPL ones). vulkan-1.dll is left
-# out: every Vulkan driver installs the loader in System32. Saves, seeds and game files go next to the exe at run time.
-# Needs: Windows 10+ x64, a Vulkan 1.3 driver, an AVX2 CPU (GENARCH x86-64-v3; checked at startup).
-DIST     := build/dist/FE3H Recomp
-WIN_B    := build/win-release
+# Windows distribution with LGPL FFmpeg, Zig and the frozen Engage generator.
+WIN_B := build/windows-lgpl
 deps-windows:
 	tools/build_deps_windows.sh
 dist:
-	@[ -f build/deps-win/lib/libavcodec.dll.a ] || { echo "make deps-windows first (LGPL FFmpeg)"; exit 1; }
-	@[ -f build/gen-venv/.ok ] || { echo "make gen-helper first (the game code generator)"; exit 1; }
-	$(MAKE) build/helper/lasgen/.built  # (again when tools/*.py changed: a release never ships an older generator)
-	@[ -x build/zig/zig.exe ] || { echo "tools/fetch_zig.sh first (the compiler)"; exit 1; }
-	$(MAKE) B=$(WIN_B) DEPS=$(CURDIR)/build/deps-win RELEASE=1 $(WIN_B)/fe3hrecomp.exe
-	! nm $(WIN_B)/fe3hrecomp.exe | grep ' f_70' >/dev/null  # (no game code inside)
-	rm -rf build/dist && mkdir -p "$(DIST)/gamelib-src"
-	cp $(WIN_B)/fe3hrecomp.exe $(WIN_B)/fe3hrecomp.dll.a "$(DIST)/"
-	tools/zig_slim.sh $(strip $(filter-out -Iruntime,$(GENFLAGS)))  # (zig with its runtime built ahead of time)
-	cp -R build/helper/lasgen "$(DIST)/"
-	cp -R build/zig-slim "$(DIST)/zig"
-	cp runtime/cpu.h runtime/simd.h runtime/simd_fp.h runtime/gamelib.h tools/gamelib_entry.c runtime/hle/hle_symbols.txt \
-	    "$(DIST)/gamelib-src/"
-	cp docs/icon/icon_1024.png "$(DIST)/icon.png"
-	cp third_party/fonts/Baloo2/Baloo2-SemiBold.ttf "$(DIST)/"  # (start screen font, OFL)
-	cp third_party/fonts/Baloo2/OFL.txt "$(DIST)/Baloo2-OFL.txt"
-	cp third_party/fonts/EBGaramond/EBGaramond12-Regular.ttf "$(DIST)/"  # (menu and start screen font, OFL)
-	cp third_party/fonts/EBGaramond/OFL.txt "$(DIST)/EBGaramond-OFL.txt"
-	cp README.md LICENSE "$(DIST)/"  # (licenses and source links of the bundled components: README "License")
-	PATH="$(CURDIR)/build/deps-win/bin:$$PATH" ldd $(WIN_B)/fe3hrecomp.exe | awk '(/ucrt64/ || /deps-win/) && !/vulkan-1/ {print $$3}' | sort -u | \
-	    xargs -I{} cp -u {} "$(DIST)/"
-	! ls "$(DIST)" | grep -iE 'x264|x265|xvid|postproc'  # (no GPL codec libraries in the release)
-	cd build/dist && if command -v zip >/dev/null; then zip -qr "FE3H-Recomp-$(VERSION)-windows.zip" "FE3H Recomp"; \
-	    else /c/Windows/System32/tar.exe -a -cf "FE3H-Recomp-$(VERSION)-windows.zip" "FE3H Recomp"; fi
-	@echo "build/dist/FE3H-Recomp-$(VERSION)-windows.zip"
+	@[ -f build/deps-win/lib/libavcodec.dll.a ] || { echo "make deps-windows first"; exit 1; }
+	@[ -n "$(PY)" ] || { echo "Set PY to a Windows Python environment with the packaging dependencies"; exit 1; }
+	@[ -x build/zig/zig.exe ] || { echo "Run tools/fetch_zig.sh first"; exit 1; }
+	$(MAKE) B=$(WIN_B) DEPS=build/deps-win RELEASE=1 $(WIN_B)/engage-recomp.exe
+	powershell.exe -NoProfile -File tools/windows/build-kit.ps1 -Ucrt "$$(cygpath -w /ucrt64)" -Python "$$(cygpath -aw '$(PY)')"
 
 # Seed generator as a standalone helper, so players need no Python: build/helper/rando-gen/ (rando-gen[.exe] +
 # _internal/), frozen by PyInstaller from tools/rando/rando_gen.spec in its own venv (build/rando-venv). Ship the
@@ -335,13 +309,20 @@ NVN_SAN_LD ?= gcc
 NVN_ASAN_FLAGS := -O1 -g -fno-strict-aliasing -ffunction-sections -fdata-sections -fsanitize=address,undefined -fno-sanitize=function -fno-sanitize-recover=all -Iruntime -Iruntime/nvn -Wno-format -DNVN_TEST_PHASE=$(NVN_TEST_PHASE)
 NVN_TSAN_FLAGS := -O1 -g -fno-strict-aliasing -ffunction-sections -fdata-sections -fsanitize=thread -mllvm -tsan-instrument-memintrinsics=false -Iruntime -Iruntime/nvn -Wno-format -DNVN_TEST_PHASE=$(NVN_TEST_PHASE)
 
-test-nvn:
+$(B)/nvn-tests/test_guest_mem: tools/test_guest_mem.c runtime/guest_mem.c $(RT_HDRS)
 	@mkdir -p $(B)/nvn-tests
-	$(CC) $(NVN_TEST_CFLAGS) tools/test_guest_mem.c runtime/guest_mem.c -Wl,--gc-sections -pthread -o $(B)/nvn-tests/test_guest_mem
+	$(CC) $(NVN_TEST_CFLAGS) tools/test_guest_mem.c runtime/guest_mem.c -Wl,--gc-sections -pthread -o $@
+
+.PHONY: test-guest-mem
+test-guest-mem: $(B)/nvn-tests/test_guest_mem
+	$(B)/nvn-tests/test_guest_mem
+
+test-nvn: $(B)/nvn-tests/test_guest_mem
+	@mkdir -p $(B)/nvn-tests
 	$(CC) $(NVN_TEST_CFLAGS) tools/test_nvn_diag.c runtime/nvn/diag.c -Wl,--gc-sections -pthread -o $(B)/nvn-tests/test_nvn_diag
 	$(CC) $(NVN_TEST_CFLAGS) tools/test_nvn_abi.c tools/test_nvn_abi_cmdbuf.c runtime/guest_mem.c runtime/nvn/diag.c runtime/nvn/formats.c runtime/nvn/tegra.c -Wl,--gc-sections -pthread -lm -o $(B)/nvn-tests/test_nvn_abi
 	$(CC) $(NVN_TEST_CFLAGS) tools/test_nvn_lifecycle.c runtime/guest_mem.c runtime/nvn/diag.c runtime/nvn/formats.c runtime/nvn/tegra.c -Wl,--gc-sections -pthread -lm -o $(B)/nvn-tests/test_nvn_lifecycle
-	$(CC) $(NVN_TEST_CFLAGS) tools/test_texture_identity.c runtime/guest_mem.c runtime/nvn/diag.c -Wl,--gc-sections -pthread -lm -o $(B)/nvn-tests/test_texture_identity
+	$(CC) $(NVN_TEST_CFLAGS) tools/test_texture_identity.c runtime/guest_mem.c runtime/nvn/diag.c runtime/nvn/formats.c runtime/nvn/tegra.c -Wl,--gc-sections -pthread -lm -o $(B)/nvn-tests/test_texture_identity
 	$(CC) $(NVN_TEST_CFLAGS) tools/fuzz_nvn_lifecycle.c runtime/guest_mem.c runtime/nvn/diag.c runtime/nvn/formats.c runtime/nvn/tegra.c -Wl,--gc-sections -pthread -lm -o $(B)/nvn-tests/fuzz_nvn_lifecycle
 	$(CC) $(NVN_TEST_CFLAGS) tools/test_nvn_stress_threads.c runtime/guest_mem.c runtime/nvn/diag.c runtime/nvn/formats.c runtime/nvn/tegra.c -Wl,--gc-sections -pthread -lm -o $(B)/nvn-tests/test_nvn_stress_threads
 	$(B)/nvn-tests/test_guest_mem
@@ -448,7 +429,7 @@ test-nvn-sanitizers:
 	$(NVN_SAN_LD) -fsanitize=address,undefined -Wl,--gc-sections $(B)/nvn-san/test_nvn_diag.o $(B)/nvn-san/diag.o -pthread -o $(B)/nvn-san/test_nvn_diag_asan
 	$(NVN_SAN_LD) -fsanitize=address,undefined -Wl,--gc-sections $(B)/nvn-san/test_nvn_abi.o $(B)/nvn-san/test_nvn_abi_cmdbuf.o $(B)/nvn-san/guest_mem.o $(B)/nvn-san/diag.o $(B)/nvn-san/formats.o $(B)/nvn-san/tegra.o -pthread -lm -o $(B)/nvn-san/test_nvn_abi_asan
 	$(NVN_SAN_LD) -fsanitize=address,undefined -Wl,--gc-sections $(B)/nvn-san/test_nvn_lifecycle.o $(B)/nvn-san/guest_mem.o $(B)/nvn-san/diag.o $(B)/nvn-san/formats.o $(B)/nvn-san/tegra.o -pthread -lm -o $(B)/nvn-san/test_nvn_lifecycle_asan
-	$(NVN_SAN_LD) -fsanitize=address,undefined -Wl,--gc-sections $(B)/nvn-san/test_texture_identity.o $(B)/nvn-san/guest_mem.o $(B)/nvn-san/diag.o -pthread -lm -o $(B)/nvn-san/test_texture_identity_asan
+	$(NVN_SAN_LD) -fsanitize=address,undefined -Wl,--gc-sections $(B)/nvn-san/test_texture_identity.o $(B)/nvn-san/guest_mem.o $(B)/nvn-san/diag.o $(B)/nvn-san/formats.o $(B)/nvn-san/tegra.o -pthread -lm -o $(B)/nvn-san/test_texture_identity_asan
 	$(NVN_SAN_LD) -fsanitize=address,undefined -Wl,--gc-sections $(B)/nvn-san/fuzz_nvn_lifecycle.o $(B)/nvn-san/guest_mem.o $(B)/nvn-san/diag.o $(B)/nvn-san/formats.o $(B)/nvn-san/tegra.o -pthread -lm -o $(B)/nvn-san/fuzz_nvn_lifecycle_asan
 	$(CC) $(NVN_TSAN_FLAGS) -c runtime/guest_mem.c -o $(B)/nvn-san/guest_mem_tsan.o
 	$(CC) $(NVN_TSAN_FLAGS) -c runtime/nvn/diag.c -o $(B)/nvn-san/diag_tsan.o

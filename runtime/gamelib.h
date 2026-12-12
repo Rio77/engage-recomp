@@ -4,13 +4,15 @@
 #pragma once
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdint.h>
 
 #include "cpu.h"
 
 #if defined(_WIN32)
-#define GAMELIB_NAME "fe3hgame.dll"
+#define GAMELIB_NAME "engagegame.dll"
 #define GAMELIB_EXPORT __declspec(dllexport)
+#define GAMELIB_ID "engage-035-perf-v8-win1"
 #elif defined(__APPLE__)
 #define GAMELIB_NAME "fe3hgame.dylib"
 #define GAMELIB_EXPORT __attribute__((visibility("default")))
@@ -44,6 +46,8 @@ typedef const GameLibTables *(*GameLibEntry)(void);
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+FILE *gamelib_open_file(const char *path);
 
 // Loads the game code for the game files in game_dir (once; later calls return the first result). Looks at
 // LARECOMP_GAME_LIB, next to the executable (a source checkout's build/), then game_dir. false: why says what's wrong.

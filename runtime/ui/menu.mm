@@ -481,11 +481,24 @@ static void tab_display(void) {
         g_want_fullscreen_apply.store(true);
     }
     opt_toggle("Show FPS", &g_settings.show_fps, false, "Shows the frame rate in the top right corner.");
-    const char *rates[] = {"30 FPS", "60 FPS"};
-    int rate = engage_timing_fps() == 30 ? 0 : 1;
-    if (opt_choice("Frame rate", &rate, rates, 2, 1,
-        "Changes game timing and presentation to 30 or 60 FPS while playing. Saved for the next launch.")) {
-        g_settings.engage_fps = rate == 0 ? 30 : 60;
+    const char *rates[] = {"30 FPS", "60 FPS",
+#ifdef _WIN32
+                           "75 FPS", "120 FPS",
+#endif
+    };
+    const int hz[] = {30, 60,
+#ifdef _WIN32
+                      75, 120,
+#endif
+    };
+    int rate = 1;
+    int active = engage_timing_fps();
+    for (int i = 0; i < IM_ARRAYSIZE(hz); i++) {
+        if (hz[i] == active) rate = i;
+    }
+    if (opt_choice("Frame rate", &rate, rates, IM_ARRAYSIZE(rates), 1,
+        "Changes game timing and presentation while playing. Saved for the next launch.")) {
+        g_settings.engage_fps = hz[rate];
         engage_timing_set_fps(g_settings.engage_fps);
         settings_save();
     }
@@ -1038,6 +1051,11 @@ static void tab_cobalt(bool in_game) {
                          "Off. All Cobalt mods below are inactive. Switch on and Restart to enable Cobalt and its mods.");
             }
             bool on = cmi.on;
+            for (int j = 0; j < nm; j++) {
+                ModPatchInfo companion;
+                if (modpatch_info(j, &companion) && modpatch_is_cobalt_companion(&companion))
+                    on = on && companion.on;
+            }
             if (opt_toggle("Cobalt mod loader", &on, true, cdesc)) {
                 if (!modpatch_set_on(cobalt_idx, on)) ImGui::OpenPopup("##modrename");
                 else modpatch_info(cobalt_idx, &cmi);
@@ -1056,7 +1074,8 @@ static void tab_cobalt(bool in_game) {
     opt_section("Cobalt Mods");
     for (int i = 0; i < nm; i++) {
         ModPatchInfo mi;
-        if (!modpatch_info(i, &mi) || !is_cobalt_entry(mi) || mi.is_cobalt) continue;
+        if (!modpatch_info(i, &mi) || !is_cobalt_entry(mi) || mi.is_cobalt ||
+            (cobalt_idx >= 0 && modpatch_is_cobalt_companion(&mi))) continue;
         shown_cobalt++;
         draw_mod_row(i, mi, cobalt_active, cobalt_compiled, cobalt_missing, cobalt_dimmed, restart, need_cobalt_rb);
     }

@@ -14,6 +14,7 @@
 #include "../../settings.h"
 #include "../../ui/menu.h"
 #include "vk.h"
+#include "../../engage_timing.h"
 #include "../output_scale.h"
 #include "../renderer.h"
 
@@ -717,13 +718,14 @@ static void image_barrier_exact(VkCommandBuffer cb, VkImage img, VkImageLayout f
     vkCmdPipelineBarrier2(cb, &di);
 }
 
-typedef struct { uint32_t image; VkSemaphore acquired; bool ok; } Frame;
+typedef struct { uint32_t image; VkSemaphore acquired; uint64_t present_ns; bool ok; } Frame;
 static Frame cur_frame;
 
 // Acquire the next swapchain image without opening a render pass yet, so post-processing (SMAA / FSR 1)
 // runs directly without an empty swapchain clear+store+load suspend/resume cycle.
 static bool vk_frame_acquire(void) {
     cur_frame.ok = false;
+    cur_frame.present_ns = 0;
     int w = atomic_load_explicit(&g_win_pixel_w, memory_order_relaxed);
     int h = atomic_load_explicit(&g_win_pixel_h, memory_order_relaxed);
     if (!w || !h) return false;  // minimised
@@ -828,7 +830,9 @@ void vk_frame_end(const char *shot_path) {
         vkpt_hold_before_present(VkSwapchainKHR);  // present_timing.c
     vkpt_hold_before_present(g_vk.swapchain);
     vkpt_present_chain(&pi);
+    uint64_t present_start = SDL_GetTicksNS();
     VkResult r = vkQueuePresentKHR(g_vk.present_queue, &pi);
+    cur_frame.present_ns = SDL_GetTicksNS() - present_start;
     vkpt_after_present(g_vk.swapchain);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) recreate_swapchain();
     cur_frame.ok = false;
@@ -890,7 +894,9 @@ void vk_backend_lock(void);
 void vk_backend_unlock(void);
 
 static void present_worker_impl(NvnTexture *t, const int wc[4], uint32_t tex_w, uint32_t tex_h,
-                                uint64_t frame_idx, bool open_menu_test, const char *win_shot_path) {
+                                uint64_t frame_idx, uint64_t guest_ns, bool open_menu_test,
+                                const char *win_shot_path) {
+    uint64_t worker_start = SDL_GetTicksNS();
     g_last_presented = t;
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
@@ -955,14 +961,16 @@ static void present_worker_impl(NvnTexture *t, const int wc[4], uint32_t tex_w, 
         renderer_submit_now();
     }
     extern void vk_prof_frame(uint64_t frame, uint64_t present_ns);
-    vk_prof_frame(frame_idx, SDL_GetTicksNS() - t0);
+    uint64_t present_total_ns = SDL_GetTicksNS() - t0;
+    vk_prof_frame(frame_idx, present_total_ns);
     frames++;
     {
         static uint64_t ft_prev_ns;
         uint64_t ft_now = SDL_GetTicksNS();
         uint64_t ft_dt = ft_prev_ns ? ft_now - ft_prev_ns : 0;
         ft_prev_ns = ft_now;
-        vk_frametime_note_present(frame_idx + 1, ft_dt);
+        vk_frametime_note_present(frame_idx + 1, ft_dt, present_total_ns, nd, cur_frame.present_ns,
+                                  guest_ns, worker_start - guest_ns);
     }
     double now = SDL_GetTicks() / 1000.0;
     static double fps_iv = -1, prev_present, max_gap;
@@ -981,18 +989,29 @@ static void present_worker_impl(NvnTexture *t, const int wc[4], uint32_t tex_w, 
 }
 
 void vk_present_worker_exec(NvnTexture *t, const int crop[4], uint32_t tex_w, uint32_t tex_h,
-                            uint64_t frame_idx, bool open_menu_test) {
-    present_worker_impl(t, crop, tex_w, tex_h, frame_idx, open_menu_test, NULL);
+                            uint64_t frame_idx, uint64_t guest_ns, bool open_menu_test) {
+    present_worker_impl(t, crop, tex_w, tex_h, frame_idx, guest_ns, open_menu_test, NULL);
     if (frame_at_worker_on()) atomic_store_explicit(&g_frame_counter, frame_idx + 1, memory_order_release);
 }
 
 void backend_present(NvnTexture *t) {  // guest thread (or main thread during represent)
     extern void vk_async_drain(void);
+    uint64_t guest_ns = SDL_GetTicksNS();
     uint64_t frame_idx = atomic_load_explicit(&total_frames, memory_order_relaxed);
     uint64_t next_frame = frame_idx + 1;
     static long menu_at = -1;
     if (menu_at < 0) menu_at = getenv("LARECOMP_MENU_AT") ? atol(getenv("LARECOMP_MENU_AT")) : 0;
     bool open_menu_test = menu_at && (long)next_frame == menu_at;
+#ifdef _WIN32
+    // Keep the recorded menu navigation at its original cadence before a test duel.
+    static long test_fps_frame = -1;
+    if (test_fps_frame < 0) {
+        const char *value = getenv("ENGAGE_TEST_FPS_120_AT");
+        test_fps_frame = value ? atol(value) : 0;
+    }
+    if (test_fps_frame > 0 && next_frame == (uint64_t)test_fps_frame)
+        engage_timing_set_fps(120);
+#endif
     static long win_shot = -1;
     if (win_shot < 0) win_shot = getenv("LARECOMP_WINDOW_SHOT") ? atol(getenv("LARECOMP_WINDOW_SHOT")) : 0;
     bool shot = win_shot && (long)next_frame == win_shot;
@@ -1039,11 +1058,12 @@ void backend_present(NvnTexture *t) {  // guest thread (or main thread during re
 
     bool queued = false;
     bool need_sync = shot || need_capture || need_shot_every || need_shot_at || need_debug || need_gpuprof || open_menu_test;
-    if (!need_sync) queued = vk_async_enqueue_present(t, t->window_crop, t->width, t->height, frame_idx, open_menu_test);
+    if (!need_sync) queued = vk_async_enqueue_present(t, t->window_crop, t->width, t->height,
+                                                       frame_idx, guest_ns, open_menu_test);
     if (!queued) {
         vk_async_drain();
         vk_backend_lock();
-        present_worker_impl(t, t->window_crop, t->width, t->height, frame_idx, open_menu_test,
+        present_worker_impl(t, t->window_crop, t->width, t->height, frame_idx, guest_ns, open_menu_test,
                             shot ? "build/window.png" : NULL);
         TexBackend *b = vk_tex(t, true);
         if (shot && getenv("LARECOMP_EXIT_AFTER_SHOT")) { vk_frametime_flush(); fflush(stderr); _exit(0); }
@@ -1083,8 +1103,8 @@ void backend_present(NvnTexture *t) {  // guest thread (or main thread during re
 
     atomic_store_explicit(&total_frames, next_frame, memory_order_release);
     if (!queued || !frame_at_worker_on()) atomic_store_explicit(&g_frame_counter, next_frame, memory_order_release);
-    extern void vk_pace_frame(void);
-    vk_pace_frame();
+    extern void vk_pace_frame(uint64_t frame);
+    vk_pace_frame(next_frame);
     extern void input_frame(uint64_t frame);
     input_frame(next_frame);
     static long slow_ms = -1;

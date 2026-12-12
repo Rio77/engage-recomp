@@ -1,5 +1,6 @@
 // Unit tests for circular NVN diagnostic ring buffer (Phase 3).
 #include "nvn/diag.h"
+#include "../runtime/platform.h"
 
 #include <assert.h>
 #include <stdint.h>

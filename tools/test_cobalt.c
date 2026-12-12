@@ -23,8 +23,16 @@ static void put(const char *path) {
     fclose(f);
 }
 
+static void remove_fixture(char *path) {
+    assert(unlink(path) == 0);
+    for (char *slash = strrchr(path, '/'); slash; slash = strrchr(path, '/')) {
+        *slash = 0;
+        if (rmdir(path) != 0) break;
+    }
+}
+
 int main(void) {
-    char root[] = "/tmp/test_cobalt_XXXXXX";
+    char root[] = "test_cobalt_XXXXXX";
     assert(mkdtemp(root));
     char mods[600], p[1024], found[1024];
     snprintf(mods, sizeof mods, "%s/mods", root);
@@ -89,8 +97,13 @@ int main(void) {
     assert(cobalt_sd_path(root, "/engage/cobalt/cache.lut", mapped, sizeof mapped));
     assert(!strcmp(mapped, lut));
 
-    snprintf(p, sizeof p, "rm -r '%s'", root);
-    assert(system(p) == 0);
+    remove_fixture(lut);
+    snprintf(p, sizeof p, "%s/Cobalt 1.31/atmosphere/contents/0100A6301214E000/exefs/subsdk9", mods);
+    remove_fixture(p);
+    snprintf(p, sizeof p, "%s/.Cobalt/atmosphere/contents/0100A6301214E000/exefs/subsdk9", mods);
+    remove_fixture(p);
+    snprintf(p, sizeof p, "%s/Better Shop/romfs/Data/x.bundle", mods);
+    remove_fixture(p);
     printf("PASS test_cobalt\n");
     return 0;
 }

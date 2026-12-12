@@ -1,0 +1,54 @@
+name: Windows port checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install capstone==5.0.9 unicorn==2.1.4 lz4==4.4.5
+      - run: python tools/test_gen_dispatch.py
+      - run: python -m unittest discover -s tools/linux -p 'test_*.py'
+      - run: python tools/linux/audit_engage.py .
+  windows:
+    runs-on: windows-2025
+    steps:
+      - run: git config --global core.autocrlf input
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make curl unzip
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-sdl3
+            mingw-w64-ucrt-x86_64-vulkan-devel
+            mingw-w64-ucrt-x86_64-vulkan-memory-allocator
+            mingw-w64-ucrt-x86_64-shaderc
+            mingw-w64-ucrt-x86_64-ffmpeg
+      - shell: msys2 {0}
+        run: |
+          set -e
+          make -j4 B=build/windows build/windows/engage-recomp.exe
+          make -j4 B=build/windows test-nvn test-guest-abi test-settings test-nfp test-maxwell-depth-equal test-cobalt test-skyline
+          bash tools/fetch_zig.sh
+      - run: python -m pip install capstone==5.0.9 unicorn==2.1.4 lz4==4.4.5
+      - run: |
+          python tools/test_gen_dispatch.py
+          python -m unittest discover -s tools/windows
+          python tools/linux/audit_engage.py .
+      - env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $env:Path = (Join-Path $env:MSYS2_LOCATION 'ucrt64/bin') + ';' + $env:Path
+          tools/tests/test_windows_libraries.ps1 -Build build/windows -Zig build/zig/zig.exe

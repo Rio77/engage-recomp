@@ -116,6 +116,10 @@ static pthread_cond_t g_nothread_cond = PTHREAD_COND_INITIALIZER;
 // Time this thread spent blocked in the kernel (waits, sleeps): idle, not work. Frame pacing (exec.c vk_pace_frame)
 // takes the presenting thread's: a frame's busy time is its period minus this.
 __thread uint64_t g_blocked_ns;
+__thread uint64_t g_guest_sleep_ns;
+__thread uint64_t g_guest_vsync_wait_ns;
+__thread uint64_t g_guest_object_wait_ns;
+__thread uint64_t g_guest_cond_wait_ns, g_guest_mutex_wait_ns, g_guest_arbiter_wait_ns;
 
 // A suspended thread must have reached a guest boundary or a kernel wait.
 // These rendezvous never asynchronously interrupt a thread holding host locks.
@@ -631,7 +635,14 @@ static uint32_t block_current(int64_t timeout_ns) {
             t->wait_result = R_CANCELLED;
             break;
         }
-        if (!kwait(timeout_ns, &ts)) {
+        WaitKind kind = t->wait_kind;
+        uint64_t before = g_blocked_ns;
+        bool signaled = kwait(timeout_ns, &ts);
+        uint64_t blocked = g_blocked_ns - before;
+        if (kind == WAIT_CONDVAR) g_guest_cond_wait_ns += blocked;
+        else if (kind == WAIT_MUTEX) g_guest_mutex_wait_ns += blocked;
+        else if (kind == WAIT_ARBITER) g_guest_arbiter_wait_ns += blocked;
+        if (!signaled) {
             // A waker can get in just as the time runs out (it holds g_klock until our timed wait reacquires it): then
             // its result stands. Overwriting it with a timeout lost the wake - and a mutex it had handed us, which the
             // caller then tried to take again (FE3H: TimedWaitEvent racing SignalEvent, a deadlock).
@@ -668,6 +679,13 @@ static uint32_t svc_arbitrate_unlock(uint64_t addr) {
     return R_OK;
 }
 
+#ifdef _WIN32
+// Use the same monotonic clock and native thread ID as the frame CPU trace.
+static FILE *cond_trace;
+extern uint32_t plat_thread_native_id(void);
+extern uint64_t plat_thread_cpu_ns(void);
+#endif
+
 static uint32_t svc_wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t tag, int64_t timeout) {
     pthread_mutex_lock(&g_klock);
     KThread *t = t_cur;
@@ -678,7 +696,38 @@ static uint32_t svc_wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t
     // The guest may take the mutex and check the key without a syscall.
     __atomic_store_n(u32p(key), 1, __ATOMIC_SEQ_CST);
     mutex_release(mutex);
+#ifdef _WIN32
+    static bool trace_initialized;
+    if (!trace_initialized) {
+        trace_initialized = true;
+        const char *path = getenv("ENGAGE_TEST_COND_LOG");
+        if (path && *path) cond_trace = fopen(path, "w");
+        if (cond_trace) {
+            setvbuf(cond_trace, NULL, _IOFBF, 65536);
+            fputs("wait_start_ns,signal_ns,wait_end_ns,waiter_tid,signaler_tid,key,waiter_lr,signaler_lr,signaler_entry,result,signaler_cpu_ns,signaler_blocked_ns\n", cond_trace);
+        }
+    }
+    uint64_t began = cond_trace ? plat_now_ns() : 0;
+    t->cond_signal_ns = 0;
+#endif
     uint32_t r = block_current(timeout);
+#ifdef _WIN32
+    if (cond_trace) {
+        uint64_t ended = plat_now_ns();
+        if (ended - began >= 5000000) {
+            bool signaled = t->cond_signal_ns != 0;
+            fprintf(cond_trace, "%llu,%llu,%llu,%u,%u,%llx,%llx,%llx,%llx,%u,%llu,%llu\n",
+                    (unsigned long long)began, (unsigned long long)t->cond_signal_ns,
+                    (unsigned long long)ended, plat_thread_native_id(),
+                    signaled ? t->cond_signaler_tid : 0, (unsigned long long)key,
+                    (unsigned long long)t->cpu.x[30],
+                    (unsigned long long)(signaled ? t->cond_signaler_lr : 0),
+                    (unsigned long long)(signaled ? t->cond_signaler_entry : 0), r,
+                    (unsigned long long)(signaled ? t->cond_signaler_cpu_ns : 0),
+                    (unsigned long long)(signaled ? t->cond_signaler_blocked_ns : 0));
+        }
+    }
+#endif
     // Timed out: return without the mutex, as Horizon does. The caller re-takes it itself
     // (nn::os InternalConditionVariableImplByHorizon::TimedWait calls Enter() on a timeout); taking it here as well made
     // that Enter wait on a mutex its own thread held - a deadlock (FE3H: TimedWaitEvent / WaitTimerEvent).
@@ -705,6 +754,16 @@ static void svc_signal_process_wide_key(uint64_t key, int32_t count) {
             if (t->wait_kind == WAIT_CONDVAR && t->wait_addr == key && (!best || t->prio < best->prio)) best = t;
         if (!best) break;
         woken++;
+#ifdef _WIN32
+        if (cond_trace) {
+            best->cond_signal_ns = plat_now_ns();
+            best->cond_signaler_tid = plat_thread_native_id();
+            best->cond_signaler_lr = t_cur ? t_cur->cpu.x[30] : 0;
+            best->cond_signaler_entry = t_cur ? t_cur->entry : 0;
+            best->cond_signaler_cpu_ns = plat_thread_cpu_ns();
+            best->cond_signaler_blocked_ns = g_blocked_ns;
+        }
+#endif
         // the woken thread must reacquire its mutex
         uint64_t m = best->wait_mutex;
         best->wait_result = R_OK;
@@ -827,7 +886,14 @@ static uint32_t svc_wait_synchronization(uint64_t handles_ptr, int32_t count, in
         t->sync_handles = handles_ptr, t->sync_count = count;
         t->snext = g_syncwaiters;
         g_syncwaiters = t;
+        uint64_t blocked_before = g_blocked_ns;
         bool ok = kwait(timeout < 0 ? -1 : timeout, &ts);
+        uint64_t blocked = g_blocked_ns - blocked_before;
+        extern uint32_t vi_vsync_handle(void);
+        if (count == 1 && hs[0] == vi_vsync_handle())
+            g_guest_vsync_wait_ns += blocked;
+        else
+            g_guest_object_wait_ns += blocked;
         for (KThread **p = &g_syncwaiters; *p; p = &(*p)->snext)
             if (*p == t) { *p = t->snext; break; }
         t->in_sync_wait = false;
@@ -991,11 +1057,27 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
     case 0x0B: {  // SleepThread (in slices of at most 50 ms: a reboot doesn't wait out a long sleep)
         int64_t ns = (int64_t)x[0];
         if (ns <= 0) { sched_yield(); break; }
+#ifdef _WIN32
+        static __thread int use_deadline = -1;
+        if (use_deadline < 0) {
+            const char *value = getenv("ENGAGE_TEST_GUEST_SLEEP_DEADLINE");
+            use_deadline = value && strcmp(value, "1") == 0;
+        }
+#endif
         for (uint64_t end = plat_now_ns() + (uint64_t)ns, now; !g_rt_unwind && (now = plat_now_ns()) < end;) {
             uint64_t d = end - now < 50000000 ? end - now : 50000000;
-            struct timespec ts = {(time_t)(d / 1000000000), (long)(d % 1000000000)};
-            nanosleep(&ts, NULL);
-            g_blocked_ns += plat_now_ns() - now;
+#ifdef _WIN32
+            if (use_deadline) {
+                plat_sleep_until_ns(now + d);
+            } else
+#endif
+            {
+                struct timespec ts = {(time_t)(d / 1000000000), (long)(d % 1000000000)};
+                nanosleep(&ts, NULL);
+            }
+            uint64_t elapsed = plat_now_ns() - now;
+            g_blocked_ns += elapsed;
+            g_guest_sleep_ns += elapsed;
             engage_thread_pause_poll(pc);
         }
         break;

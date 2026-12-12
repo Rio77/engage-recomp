@@ -4,6 +4,19 @@
 static unsigned destroyed;
 void backend_texture_destroyed(NvnTexture *texture) { assert(texture); destroyed++; }
 void rt_fatal_trace(void) { abort(); }
+void backend_init(void) {}
+void backend_execute(uint64_t handle) { (void)handle; }
+void backend_pool_written(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
+void backend_present(NvnTexture *texture) { (void)texture; }
+void engage_present_pace(void) {}
+void engage_timing_apply(Cpu *cpu) { (void)cpu; }
+void nvn_command_finalize(uint64_t handle) { (void)handle; }
+uint64_t plat_now_ns(void) { return 0; }
+uint64_t renderer_fence_seq(void) { return 0; }
+void renderer_flush(void) {}
+void renderer_sync(void) {}
+void renderer_wait_seq(uint64_t seq) { (void)seq; }
+int renderer_wait_seq_timeout(uint64_t seq, uint64_t ns) { (void)seq; (void)ns; return 0; }
 
 int main(void) {
     uint64_t original[16] = {0}, copy[16] = {0};

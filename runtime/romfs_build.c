@@ -22,6 +22,56 @@
 #endif
 
 #define EMPTY 0xFFFFFFFFu
+#ifdef _WIN32
+#define ROMFS_CACHE_VERSION 2u
+#else
+#define ROMFS_CACHE_VERSION 1u
+#endif
+
+#ifdef _WIN32
+// The MinGW dirent implementation is limited to MAX_PATH even when Win32
+// long paths are enabled. Use extended UTF-16 paths for RomFS enumeration and reads.
+static wchar_t *romfs_windows_path(const char *path) {
+    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    if (count <= 0) return NULL;
+    wchar_t *input = calloc((size_t)count, sizeof *input);
+    if (!input) return NULL;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, input, count)) {
+        free(input);
+        return NULL;
+    }
+    DWORD full_length = GetFullPathNameW(input, 0, NULL, NULL);
+    wchar_t *full = full_length ? calloc(full_length, sizeof *full) : NULL;
+    DWORD written = full ? GetFullPathNameW(input, full_length, full, NULL) : 0;
+    free(input);
+    if (!written || written >= full_length) {
+        free(full);
+        return NULL;
+    }
+    if (wcsncmp(full, L"\\\\?\\", 4) == 0) return full;
+    bool unc = full[0] == L'\\' && full[1] == L'\\';
+    const wchar_t *prefix = unc ? L"\\\\?\\UNC\\" : L"\\\\?\\";
+    wchar_t *extended = calloc((size_t)full_length + 8, sizeof *extended);
+    if (extended) {
+        wcscpy(extended, prefix);
+        wcscat(extended, full + (unc ? 2 : 0));
+    }
+    free(full);
+    return extended;
+}
+#endif
+
+int romfs_open_source(const char *path) {
+#ifdef _WIN32
+    wchar_t *wide = romfs_windows_path(path);
+    if (!wide) { errno = EINVAL; return -1; }
+    int fd = _wopen(wide, O_RDONLY | O_BINARY);
+    free(wide);
+    return fd;
+#else
+    return open(path, O_RDONLY);
+#endif
+}
 
 typedef struct Dir Dir;
 typedef struct {
@@ -46,46 +96,67 @@ static int by_name_file(const void *a, const void *b) { return strcmp((*(File *c
 
 static Dir *scan(const char *path, const char *name, Dir *parent, int depth) {
     if (depth > 32) return NULL;
+#ifdef _WIN32
+    size_t pattern_size = strlen(path) + 3;
+    char *pattern = malloc(pattern_size);
+    if (!pattern) return NULL;
+    snprintf(pattern, pattern_size, "%s/*", path);
+    wchar_t *wide = romfs_windows_path(pattern);
+    free(pattern);
+    if (!wide) return NULL;
+    WIN32_FIND_DATAW data;
+    HANDLE search = FindFirstFileW(wide, &data);
+    free(wide);
+    if (search == INVALID_HANDLE_VALUE) return NULL;
+#else
     DIR *d = opendir(path);
     if (!d) return NULL;
+#endif
     Dir *dir = calloc(1, sizeof *dir);
     dir->name = strdup(name), dir->path = strdup(path), dir->parent = parent;
     int cd = 0, cf = 0;
-#if !defined(_WIN32)
+#ifdef _WIN32
+    do {
+        if (data.cFileName[0] == L'.' || (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        char filename[4 * MAX_PATH];
+        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, data.cFileName, -1,
+                                 filename, sizeof filename, NULL, NULL)) continue;
+        bool directory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        uint64_t size = ((uint64_t)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+#else
     int dfd = dirfd(d);
-#endif
     struct dirent *e;
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.') continue;  // (".", "..", and hidden files such as .DS_Store aren't the game's)
         struct stat st;
-#if !defined(_WIN32)
         if (fstatat(dfd, e->d_name, &st, 0) != 0) continue;
         if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) continue;
-        size_t n = strlen(path) + strlen(e->d_name) + 2;
-        char *p = malloc(n);
-        snprintf(p, n, "%s/%s", path, e->d_name);
-#else
-        size_t n = strlen(path) + strlen(e->d_name) + 2;
-        char *p = malloc(n);
-        snprintf(p, n, "%s/%s", path, e->d_name);
-        if (stat(p, &st) != 0) { free(p); continue; }
+        const char *filename = e->d_name;
+        bool directory = S_ISDIR(st.st_mode);
+        uint64_t size = (uint64_t)st.st_size;
 #endif
-        if (S_ISDIR(st.st_mode)) {
-            Dir *c = scan(p, e->d_name, dir, depth + 1);
+        size_t n = strlen(path) + strlen(filename) + 2;
+        char *p = malloc(n);
+        snprintf(p, n, "%s/%s", path, filename);
+        if (directory) {
+            Dir *c = scan(p, filename, dir, depth + 1);
             free(p);
             if (!c) continue;
             if (dir->ndirs == cd) dir->dirs = realloc(dir->dirs, sizeof *dir->dirs * (cd = cd ? cd * 2 : 8));
             dir->dirs[dir->ndirs++] = c;
-        } else if (S_ISREG(st.st_mode)) {
+        } else {
             File *f = calloc(1, sizeof *f);
-            f->name = strdup(e->d_name), f->path = p, f->size = (uint64_t)st.st_size, f->parent = dir;
+            f->name = strdup(filename), f->path = p, f->size = size, f->parent = dir;
             if (dir->nfiles == cf) dir->files = realloc(dir->files, sizeof *dir->files * (cf = cf ? cf * 2 : 16));
             dir->files[dir->nfiles++] = f;
-        } else {
-            free(p);
         }
+#ifdef _WIN32
+    } while (FindNextFileW(search, &data));
+    FindClose(search);
+#else
     }
     closedir(d);
+#endif
     if (dir->ndirs) qsort(dir->dirs, dir->ndirs, sizeof *dir->dirs, by_name_dir);
     if (dir->nfiles) qsort(dir->files, dir->nfiles, sizeof *dir->files, by_name_file);
     return dir;
@@ -309,7 +380,8 @@ static bool try_load_romfs_cache(const char *dir, const char *cache_path, const 
     FILE *f = fopen(cache_path, "rb");
     if (!f) return false;
     RomfsCacheHeader hdr;
-    if (fread(&hdr, sizeof hdr, 1, f) != 1 || memcmp(hdr.magic, "ROMLAYT1", 8) != 0 || hdr.version != 1u) {
+    if (fread(&hdr, sizeof hdr, 1, f) != 1 || memcmp(hdr.magic, "ROMLAYT1", 8) != 0 ||
+        hdr.version != ROMFS_CACHE_VERSION) {
         fclose(f);
         return false;
     }
@@ -377,7 +449,7 @@ static void save_romfs_cache(const char *dir, const char *cache_path, const char
     RomfsCacheHeader hdr;
     memset(&hdr, 0, sizeof hdr);
     memcpy(hdr.magic, "ROMLAYT1", 8);
-    hdr.version = 1u;
+    hdr.version = ROMFS_CACHE_VERSION;
     hdr.nfiles = (uint32_t)in->nfiles;
     hdr.dir_len = (uint32_t)strlen(dir);
     hdr.tables_off = in->tables_off;
@@ -407,7 +479,11 @@ static void save_romfs_cache(const char *dir, const char *cache_path, const char
     fclose(f);
     free(recs);
     free(slab);
+#ifdef _WIN32
+    if (!ok || !MoveFileExA(tmp, cache_path, MOVEFILE_REPLACE_EXISTING)) remove(tmp);
+#else
     if (!ok || rename(tmp, cache_path) != 0) remove(tmp);
+#endif
 }
 
 bool romfs_layout_cached(const char *dir, const char *cache_path, const char *install_id_path,

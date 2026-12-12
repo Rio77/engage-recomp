@@ -9,7 +9,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <time.h>
 
@@ -178,10 +182,17 @@ uint64_t cobalt_fake_rtld(void) {
     if (!tried) {
         tried = true;
         size_t size = COBALT_RTLD_TEXT + COBALT_RTLD_RO + COBALT_RTLD_DATA;
+#ifdef _WIN32
+        void *p = VirtualAlloc((void *)(uintptr_t)COBALT_RTLD_BASE, size,
+                               MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if ((uintptr_t)p != COBALT_RTLD_BASE) {
+            if (p) VirtualFree(p, 0, MEM_RELEASE);
+#else
         void *p = mmap((void *)(uintptr_t)COBALT_RTLD_BASE, size, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
         if (p == MAP_FAILED || (uint64_t)(uintptr_t)p != COBALT_RTLD_BASE) {
             if (p != MAP_FAILED) munmap(p, size);
+#endif
             LOG("[cobalt] no room for the rtld stand-in at %llx: Cobalt will look for the game in the wrong module\n",
                 COBALT_RTLD_BASE);
             return 0;

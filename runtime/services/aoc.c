@@ -115,10 +115,12 @@ static bool dlc_open(Dlc *x) {
             return false;
         }
         x->size = x->lay.size;
+#ifndef _WIN32
         snprintf(bin, sizeof bin, "%s/romfs.bin", x->dir);
         struct stat old;
         if (lstat(bin, &old) == 0 && S_ISREG(old.st_mode) && unlink(bin) == 0)
             LOG("[aoc] removed %s after layout validation\n", bin);
+#endif
     } else {
         snprintf(bin, sizeof bin, "%s/romfs.bin", x->dir);
         x->fd = open(bin, O_RDONLY);
@@ -156,7 +158,7 @@ static bool dlc_read(Dlc *x, uint8_t *dst, uint64_t n, uint64_t off) {
         if (a >= b) continue;
         if (x->last_file != i) {
             if (x->last_fd >= 0) close(x->last_fd);
-            x->last_fd = open(f->path, O_RDONLY);
+            x->last_fd = romfs_open_source(f->path);
             x->last_file = i;
         }
         if (x->last_fd < 0 || pread(x->last_fd, dst + (a - off), b - a, (off_t)(a - f->start)) != (ssize_t)(b - a)) {

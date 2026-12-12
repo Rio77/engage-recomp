@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef _WIN32
+#include <io.h>
 #include <windows.h>
 #undef IN   // (windows.h's empty parameter markers; ipc.h defines its own)
 #undef OUT
@@ -29,6 +30,28 @@
 #define FS_NOT_EMPTY MAKE_RESULT(2, 8)
 
 const char *g_save_dir = "save";
+
+#ifdef _WIN32
+// Cobalt keeps mod archives open. F1 can rename an archive for the next boot
+// while the current session continues reading through its existing handle.
+static int open_cobalt_readonly(const char *path) {
+    wchar_t wide[2100];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 2100)) {
+        errno = EINVAL;
+        return -1;
+    }
+    HANDLE file = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        errno = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ENOENT : EACCES;
+        return -1;
+    }
+    int fd = _open_osfhandle((intptr_t)file, O_RDONLY | O_BINARY);
+    if (fd < 0) CloseHandle(file);
+    return fd;
+}
+#endif
 
 // ------------------------------------------------------------------ the base RomFS image
 // The game reads its data as one raw RomFS image. It's served from the player's romfs/ folder: the header and tables
@@ -62,7 +85,7 @@ static int base_acquire_fd(int i, int *out_fd) {
             slot = k;
         }
     }
-    int fd = open(g_base.files[i].path, O_RDONLY);
+    int fd = romfs_open_source(g_base.files[i].path);
     if (fd <= 0) {
         *out_fd = fd;
         return -1;
@@ -806,7 +829,13 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         char work[2100];
         struct stat sb;
         if (!stat(p, &sb) && pending_of(fs, p, (mode & 2) != 0, work, sizeof work)) snprintf(p, sizeof p, "%s", work);
-        int fd = open(p, (mode & 2) ? O_RDWR : O_RDONLY);
+        int fd;
+#ifdef _WIN32
+        if (!(mode & 2) && !fs->journaled && cobalt_is_loaded())
+            fd = open_cobalt_readonly(p);
+        else
+#endif
+            fd = open(p, (mode & 2) ? O_RDWR : O_RDONLY);
         if (fd < 0) { resp->result = errno_result(); break; }
         HostFile *f = calloc(1, sizeof *f);
         f->fd = fd;

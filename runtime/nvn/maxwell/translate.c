@@ -68,6 +68,8 @@ typedef struct {
     const uint8_t *code;   // first instruction group
     size_t ninsts;         // number of 8-byte words to scan
     const uint8_t *branch_labels;
+    ScfIndirect *indirect;
+    uint32_t image_queries;
     int stage;
     const ShaderKey *key;
     ShaderInfo *info;
@@ -571,8 +573,17 @@ static int tex_slot(Ctx *c, uint32_t index, int type, bool shadow, bool array) {
 }
 
 typedef struct {
-    uint32_t texture, sampler;
+    uint32_t texture, sampler, image;
 } TextureOperand;
+
+static bool image_descriptor_offset(uint32_t byte) {
+    return byte >= 0x120 && byte < 0x160 && (byte - 0x120) % 8 == 0;
+}
+
+static bool descriptor_fix_enabled(void) {
+    const char *enabled = getenv("ENGAGE_MAXWELL_DESCRIPTOR_FIX");
+    return !enabled || strcmp(enabled, "0");
+}
 
 static bool nv_descriptor_word(uint64_t w, uint32_t index_bit, uint32_t offset_bit,
                                unsigned offset_width, TextureOperand *out) {
@@ -585,6 +596,10 @@ static bool nv_descriptor_word(uint64_t w, uint32_t index_bit, uint32_t offset_b
     if ((byte >= 0x168 && byte < 0x568 && (byte - 0x168) % 8 == 0) ||
         (byte >= 0x20 && byte < 0x120 && (byte - 0x20) % 8 == 0)) {
         out->texture = byte;
+        return true;
+    }
+    if (image_descriptor_offset(byte)) {
+        out->image = byte;
         return true;
     }
     return false;
@@ -668,7 +683,7 @@ static bool texture_definition(Ctx *c, uint32_t index, int reg, uint8_t guard, u
         bool ok = op == 0x4c40000000000000ull
             ? nv_descriptor_word(w, 34, 20, 14, &b)
             : resolve_texture_operand(c, index * 8, (int)bits(w, 20, 8), guard, depth - 1, &b);
-        if (!ok || (a.texture && b.texture) || (a.sampler && b.sampler)) return false;
+        if (!ok || a.image || b.image || (a.texture && b.texture) || (a.sampler && b.sampler)) return false;
         out->texture = a.texture | b.texture;
         out->sampler = a.sampler | b.sampler;
         return true;
@@ -715,7 +730,8 @@ static bool texture_block(TextureFlow *flow, int block, uint32_t before) {
             continue;
         TextureOperand value = {0};
         if (!texture_definition(flow->context, i, flow->reg, flow->guard, flow->depth, &value)) return false;
-        if (flow->found && (flow->value.texture != value.texture || flow->value.sampler != value.sampler))
+        if (flow->found && (flow->value.texture != value.texture || flow->value.sampler != value.sampler ||
+                            flow->value.image != value.image))
             return false;
         flow->value = value;
         flow->found = true;
@@ -763,7 +779,8 @@ static bool resolve_texture_operand(Ctx *c, uint32_t pc, int reg, uint8_t guard,
     ScfCfg cfg = {0};
     ScfDom dom = {0};
     char why[160];
-    if (!scf_build_cfg((const uint64_t *)c->code, c->ninsts, &cfg, why, sizeof why))
+    const ScfIndirect *indirect = descriptor_fix_enabled() ? c->indirect : NULL;
+    if (!scf_build_dataflow_cfg((const uint64_t *)c->code, c->ninsts, indirect, &cfg, why, sizeof why))
         return false;
     if (!scf_dominators(&cfg, &dom)) { free(cfg.b); return false; }
     int block = -1;
@@ -1456,7 +1473,11 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         uint32_t mask = (uint32_t)bits(w, 31, 4);
         int slot = tex_slot(c, index, -1, false, false);  // the type comes from a sample, if any
         if (qt == 1 && c->glsl) {  // tsize<slot>() is emitted with the slot's final type
-            if (c->stage != STAGE_VERTEX) {
+            if (c->stage == STAGE_COMPUTE && descriptor_fix_enabled() && image_descriptor_offset(index * 4)) {
+                // The image view covers a single mip. SUST supplies its dimensionality.
+                c->image_queries |= 1u << slot;
+                sp(&c->body, "    { uvec4 q = image_query%d(%s);\n", slot, R(a));
+            } else if (c->stage != STAGE_VERTEX) {
                 c->uses_rscale = true;
                 sp(&c->body, "    { uint lv = %s; uvec4 q = uvec4(uint(floor(float(tsize%d(int(lv)).x) / rscale[%d].x + 0.5f)), "
                    "uint(floor(float(tsize%d(int(lv)).y) / rscale[%d].y + 0.5f)), 1u, uint(textureQueryLevels(t%d)));\n",
@@ -2198,7 +2219,17 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         // in the bound image handles after the textures' (exec.c image_object). GLSL compute only.
         if (!c->glsl || c->stage != STAGE_COMPUTE) { fail(c, "SUST outside a GLSL compute shader at %#x", pc); return; }
         if (bits(w, 52, 1)) { fail(c, "SUST.B at %#x", pc); return; }
-        if (!bits(w, 51, 1)) { fail(c, "SUST with a register handle at %#x", pc); return; }
+        uint32_t index = (uint32_t)bits(w, 36, 13);
+        if (!bits(w, 51, 1)) {
+            TextureOperand descriptor = {0};
+            if (!descriptor_fix_enabled() ||
+                !resolve_texture_operand(c, pc, (int)bits(w, 39, 8), (uint8_t)bits(w, 16, 4), 8, &descriptor) ||
+                !descriptor.image) {
+                fail(c, "unresolved SUST image handle at %#x", pc);
+                return;
+            }
+            index = descriptor.image / 4;
+        }
         int tgt = (int)bits(w, 32, 4), type;
         char co[160];
         switch (tgt) {
@@ -2208,7 +2239,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         case 10: type = TEXTYPE_3D; sprintf(co, "ivec3(int(%s), int(%s), int(%s))", R(a), R(a + 1), R(a + 2)); break;
         default: fail(c, "SUST target %d at %#x", tgt, pc); return;
         }
-        int slot = tex_slot(c, (uint32_t)bits(w, 36, 13), type, false, tgt == 8);
+        int slot = tex_slot(c, index, type, false, tgt == 8);
         if (c->fail) return;
         c->info->tex[slot].is_image = true;
         uint32_t mask = (uint32_t)bits(w, 20, 4);
@@ -2597,8 +2628,11 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     glsl_rewrite(c, &body, c->body.buf ? c->body.buf : "");
     if (info->uses_gmem && (info->cbuf_mask & (1u << GMEM_BUFFER_INDEX))) fail(c, "cbuf %d clashes with gmem", GMEM_BUFFER_INDEX);
     if (info->cbuf_mask >> 18) fail(c, "cbuf index out of range");
-    for (int i = 0; i < info->ntex; i++)
+    for (int i = 0; i < info->ntex; i++) {
         if (info->tex[i].shadow && info->tex[i].type == TEXTYPE_3D) fail(c, "3d shadow texture");
+        if ((c->image_queries & (1u << i)) && !info->tex[i].is_image)
+            fail(c, "image query lacks a storage image type");
+    }
     if (c->fail) { free(body.buf); free(c->body.buf); free(c); return info; }
     int set = stage == STAGE_FRAGMENT ? 1 : 0;
     Str s = {0};
@@ -2646,6 +2680,11 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                                              [TEXTYPE_3D] = "image3D"};
             const char *ty = t->type < (int)(sizeof it / sizeof *it) && it[t->type] ? it[t->type] : "image2D";
             sp(&s, "layout(set = %d, binding = %d) uniform writeonly %s t%d;\n", set, 32 + i, ty, i);
+            if (c->image_queries & (1u << i)) {
+                const char *padding = t->type == TEXTYPE_1D ? ", 1, 1" : t->type == TEXTYPE_2D ? ", 1" : "";
+                sp(&s, "uvec4 image_query%d(uint level) { return level == 0u ? "
+                       "uvec4(imageSize(t%d)%s, 1) : uvec4(0, 0, 0, 1); }\n", i, i, padding);
+            }
             continue;
         }
         sp(&s, "layout(set = %d, binding = %d) uniform %s t%d;\n", set, 32 + i, glsl_sampler_type(t), i);
@@ -2796,20 +2835,23 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
 // are read until one isn't an instruction of this shader (the end of the table; a word past it that still looks like
 // one only adds a harmless case). False: not that shape (the register set some other way, no constants, nothing
 // valid) - the caller labels every instruction as before. LARECOMP_BRX_ALL_LABELS=1: always every instruction.
-static bool brx_table_labels(const uint8_t *code, size_t i, size_t end, const uint8_t *blob, size_t const_offset, uint8_t *label) {
+static bool brx_table_labels(Ctx *c, size_t i, const uint8_t *blob, size_t const_offset, uint8_t *label) {
+    const uint64_t *code = (const uint64_t *)c->code;
+    size_t end = c->ninsts;
     static int all = -1;
     if (all < 0) { const char *e = getenv("LARECOMP_BRX_ALL_LABELS"); all = e && atoi(e) != 0; }
     if (all || const_offset >= 0x10000 || const_offset < 0x80) return false;  // (0x10000: no constants known)
-    uint64_t brx = ((const uint64_t *)code)[i];
+    uint64_t brx = code[i];
     int ra = (int)bits(brx, 8, 8);
     int64_t imm = sbits(brx, 20, 24);
     if (ra == RZ) return false;
     // the instruction that set ra: an LDC from cb1 within the few before, nothing else writing ra (or a branch) between
     int64_t table = -1;
-    for (size_t k = i, seen = 0; k-- > 0 && seen < 32;) {
+    size_t lookback = descriptor_fix_enabled() ? 64 : 32;
+    for (size_t k = i, seen = 0; k-- > 0 && seen < lookback;) {
         if (k % 4 == 0) continue;  // (scheduling words)
         seen++;
-        uint64_t w = ((const uint64_t *)code)[k];
+        uint64_t w = code[k];
         if ((w & 0xfff0000000000000ull) >= 0xe200000000000000ull && (w & 0xfff0000000000000ull) <= 0xe350000000000000ull)
             return false;  // flow control between: not straight-line
         if ((w & 0xfff8000000000000ull) == 0xef90000000000000ull && (int)bits(w, 0, 8) == ra) {  // LDC ra, c[idx][Rx + off]
@@ -2821,21 +2863,35 @@ static bool brx_table_labels(const uint8_t *code, size_t i, size_t end, const ui
     }
     if (table < 0) return false;
     const uint8_t *tab = blob + const_offset + table;
-    uint8_t *mark = calloc(end + 4, 1);
-    int n = 0;
-    for (int k = 0; k < 256; k++) {
+    ScfIndirect *decoded = calloc(1, sizeof *decoded);
+    if (!decoded) return false;
+    for (size_t k = 0; k < sizeof decoded->targets / sizeof decoded->targets[0]; k++) {
         int32_t v;
         memcpy(&v, tab + 4 * k, 4);
         int64_t t = (int64_t)i * 8 + 8 + v + imm;
         if (t < 8 || (t & 7) || (size_t)(t / 8) >= end) break;
         t = norm_target(t);  // (as the BRX itself does at run time)
         if ((size_t)(t / 8) >= end) break;
-        mark[t / 8] = 1;
-        n++;
+        uint32_t target = (uint32_t)(t / 8);
+        bool duplicate = false;
+        for (size_t j = 0; j < decoded->count; j++) duplicate |= decoded->targets[j] == target;
+        if (!duplicate) decoded->targets[decoded->count++] = target;
     }
-    if (n) for (size_t k = 0; k < end; k++) label[k] |= mark[k];
-    free(mark);
-    return n > 0;
+    if (!decoded->count) { free(decoded); return false; }
+    for (size_t j = 0; j < decoded->count; j++) label[decoded->targets[j]] = 1;
+    decoded->at = i;
+    decoded->next = c->indirect;
+    c->indirect = decoded;
+    return true;
+}
+
+static void free_branch_labels(Ctx *c, uint8_t *label) {
+    while (c->indirect) {
+        ScfIndirect *next = c->indirect->next;
+        free(c->indirect);
+        c->indirect = next;
+    }
+    free(label);
 }
 
 // ------------------------------------------------------------------ structured control flow (scf.h)
@@ -3033,7 +3089,7 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
         }
         if ((w & 0xfff0000000000000ull) == 0xe250000000000000ull) {  // BRX: its jump table's targets, else any instruction
             any_branch = true;
-            if (!c->glsl || !brx_table_labels(code, i, end, blob, max_size, label)) memset(label, 1, end);
+            if (!c->glsl || !brx_table_labels(c, i, blob, max_size, label)) memset(label, 1, end);
         }
         if ((w & 0xfff8000000000000ull) == 0xf0a8000000000000ull && i + 1 < end) {  // BAR: the next instruction resumes
             size_t j = i + 1;
@@ -3083,7 +3139,7 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
         bool want = lighting_scf || maxwell_scf_nonly == 0;
         for (int k = 0; k < maxwell_scf_nonly; k++) want |= maxwell_scf_only[k] == info->scf_hash;
         if (want && scf_translate(c, (const uint64_t *)code, end)) {
-            free(label);
+            free_branch_labels(c, label);
             free(st_loop);
             c->st_loop = NULL;
             if (c->fail) { free(c->body.buf); free(c); return info; }
@@ -3110,7 +3166,7 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
         }
         info->num_insts++;
     }
-    free(label);
+    free_branch_labels(c, label);
     free(st_loop);
     c->st_loop = NULL;
     if (c->fail) { free(c->body.buf); free(c); return info; }

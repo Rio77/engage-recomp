@@ -34,6 +34,7 @@ int modpatch_count(void);
 bool modpatch_info(int i, ModPatchInfo *out);
 int modpatch_needs_rebuild(void);  // mods switched on whose code isn't compiled in (applied after a rebuild)
 bool modpatch_set_on(int i, bool on);
+bool modpatch_is_cobalt_companion(const ModPatchInfo *mod);
 
 // RomFS: the applied mods' game files (later mods win), for runtime/services/fs.c. The game's path ("Data/...",
 // no leading slash; matched ignoring case) -> the file to read instead, or NULL.

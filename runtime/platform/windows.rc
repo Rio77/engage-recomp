@@ -1,10 +1,9 @@
-// The .exe's icon (Makefile: windres -I docs/icon). ID 1: Explorer and the taskbar use the first icon resource.
-1 ICON "icon.ico"
+1 24 "windows.manifest"
 
 // What Explorer's Properties and Task Manager call the program
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 0,3,11,0
+PRODUCTVERSION 0,3,11,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -12,10 +11,10 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "FileDescription", "FE3H Recomp"
-            VALUE "ProductName", "FE3H Recomp"
-            VALUE "InternalName", "fe3hrecomp"
-            VALUE "OriginalFilename", "fe3hrecomp.exe"
+            VALUE "FileDescription", "Engage Recomp"
+            VALUE "ProductName", "Engage Recomp"
+            VALUE "InternalName", "engage-recomp"
+            VALUE "OriginalFilename", "engage-recomp.exe"
             VALUE "LegalCopyright", "MIT License: Peiikai, onerag90"
         END
     END

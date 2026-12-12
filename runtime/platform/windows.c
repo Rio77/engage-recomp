@@ -101,6 +101,19 @@ int plat_protect(uint64_t addr, uint64_t size, int prot) {
 // ---- time
 static LARGE_INTEGER qpf;
 
+uint64_t plat_thread_cpu_ns(void) {
+    FILETIME created, exited, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user))
+        return 0;
+    uint64_t kernel_ticks = ((uint64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime;
+    uint64_t user_ticks = ((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime;
+    return (kernel_ticks + user_ticks) * 100;
+}
+
+uint32_t plat_thread_native_id(void) {
+    return GetCurrentThreadId();
+}
+
 uint64_t plat_now_ns(void) {
     if (!qpf.QuadPart) QueryPerformanceFrequency(&qpf);
     LARGE_INTEGER t;
@@ -132,6 +145,12 @@ void plat_sleep_until_ns(uint64_t t) {
 void plat_thread_realtime(uint64_t period_ns) {
     (void)period_ns;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+}
+
+void plat_thread_idle(void) {
+    const char *priority = getenv("ENGAGE_THREAD_PRIO");
+    if (!priority || atoi(priority) != 0)
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
 }
 
 // ---- process

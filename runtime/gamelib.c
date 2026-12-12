@@ -6,6 +6,8 @@
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
+#include <SDL3/SDL_error.h>
+#include <SDL3/SDL_loadso.h>
 #else
 #include <dlfcn.h>
 #endif
@@ -16,11 +18,22 @@
 static const GameLibTables *g_tables;
 static char g_error[256];
 
+FILE *gamelib_open_file(const char *path) {
+#ifdef _WIN32
+    wchar_t wide[1200];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide,
+                             sizeof wide / sizeof *wide)) return NULL;
+    return _wfopen(wide, L"rb");
+#else
+    return fopen(path, "rb");
+#endif
+}
+
 // The library's id file (<library>.id, written next to it by the build): its GAMELIB_ID, read without loading it.
 static bool id_matches(const char *lib) {
     char path[1100], id[128] = {0};
     snprintf(path, sizeof path, "%s.id", lib);
-    FILE *f = fopen(path, "rb");
+    FILE *f = gamelib_open_file(path);
     if (!f) return false;
     size_t n = fread(id, 1, sizeof id - 1, f);
     fclose(f);
@@ -29,7 +42,7 @@ static bool id_matches(const char *lib) {
 }
 
 static bool exists(const char *p) {
-    FILE *f = fopen(p, "rb");
+    FILE *f = gamelib_open_file(p);
     if (f) fclose(f);
     return f != NULL;
 }
@@ -57,19 +70,23 @@ bool gamelib_present(const char *game_dir) {
 
 static const GameLibTables *open_lib(const char *path) {
 #ifdef _WIN32
-    HMODULE h = LoadLibraryA(path);
-    if (!h) { snprintf(g_error, sizeof g_error, "can't load %s (error %lu)", path, GetLastError()); return NULL; }
-    GameLibEntry entry = (GameLibEntry)(void *)GetProcAddress(h, GAMELIB_ENTRY);
+    SDL_SharedObject *h = SDL_LoadObject(path);
+    if (!h) { snprintf(g_error, sizeof g_error, "%s", SDL_GetError()); return NULL; }
+    GameLibEntry entry = (GameLibEntry)SDL_LoadFunction(h, GAMELIB_ENTRY);
 #else
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!h) { snprintf(g_error, sizeof g_error, "%s", dlerror()); return NULL; }
     GameLibEntry entry = (GameLibEntry)dlsym(h, GAMELIB_ENTRY);
 #endif
-    if (!entry) { snprintf(g_error, sizeof g_error, "%s: not game code", path); return NULL; }
-    const GameLibTables *t = entry();
+    const GameLibTables *t = entry ? entry() : NULL;
     if (!t || t->abi != GAMELIB_ABI || !t->id || strcmp(t->id, GAMELIB_ID)) {
         snprintf(g_error, sizeof g_error, "%s was built for another version", path);
-        return NULL;  // (left loaded: nothing of it runs)
+#ifdef _WIN32
+        SDL_UnloadObject(h);
+#else
+        dlclose(h);
+#endif
+        return NULL;
     }
     return t;
 }

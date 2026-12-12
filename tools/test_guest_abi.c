@@ -55,6 +55,9 @@ L_lp:
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 volatile uint64_t g_spin = 1;
 void f_loop(Cpu *), f_gc_caller(Cpu *), f_live(Cpu *), f_store(Cpu *), f_throw(Cpu *);
@@ -142,8 +145,21 @@ static int store_buffering(void) {
     return both_missed;
 }
 
+#ifdef _WIN32
+static void CALLBACK watchdog(PVOID context, BOOLEAN timed_out) {
+    (void)context;
+    (void)timed_out;
+    _Exit(124);
+}
+#endif
+
 int main(void) {
+#ifdef _WIN32
+    HANDLE timer;
+    CHECK(CreateTimerQueueTimer(&timer, NULL, watchdog, NULL, 60000, 0, WT_EXECUTEONLYONCE));
+#else
     alarm(60);
+#endif
     pthread_t t;
     pthread_create(&t, NULL, loop, NULL);
     usleep(50000);

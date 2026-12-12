@@ -3,6 +3,7 @@
 #include <time.h>
 
 #include "../hle.h"
+#include "../engage_timing.h"
 #include "../kernel.h"
 
 static uint32_t vsync_r, vsync_w;
@@ -13,10 +14,12 @@ uint64_t g_native_window;
 
 static void *vsync_thread(void *arg) {
     (void)arg;
-    const uint64_t period = 16666667;
-    plat_thread_realtime(period);
+    plat_thread_realtime((1000000000ull + 30) / 60);
     uint64_t next = plat_now_ns();
+    uint64_t last_sync = next;
     for (;;) {
+        int hz = engage_timing_vi_hz();
+        uint64_t period = (1000000000ull + hz / 2) / hz;
         next += period;
         plat_sleep_until_ns(next);
         uint64_t now = plat_now_ns();
@@ -26,7 +29,11 @@ static void *vsync_thread(void *arg) {
             next = now;  // don't burst-signal to catch up
         }
         extern void time_sync(void);  // services/time.c
-        if (__atomic_add_fetch(&g_vsync_count, 1, __ATOMIC_RELAXED) % 60 == 0) time_sync();
+        __atomic_add_fetch(&g_vsync_count, 1, __ATOMIC_RELAXED);
+        if (now - last_sync >= 1000000000ull) {
+            time_sync();
+            last_sync = now;
+        }
         pthread_mutex_lock(&g_klock);
         kernel_signal(vsync_event);
         pthread_mutex_unlock(&g_klock);

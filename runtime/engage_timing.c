@@ -12,7 +12,7 @@
 static pthread_once_t timing_once = PTHREAD_ONCE_INIT;
 static atomic_int timing_hz, requested_hz;
 static atomic_flag switching = ATOMIC_FLAG_INIT;
-/* Bits of float k = smoothed_dt * 30.0f (0.5f at 60 FPS -> 1.0f at 30 FPS). */
+/* Bits of float k = smoothed_dt * 30.0f. */
 static atomic_uint_least32_t frame_scale_bits = 0x3f000000u; /* 0.5f */
 static uint64_t prev_present_ns;
 static double smooth_dt = 1.0 / 60.0;
@@ -46,12 +46,24 @@ static uint64_t monotonic_ns(void) {
 
 static void timing_init(void) {
     const char *value = getenv("ENGAGE_FPS");
-    if (value && strcmp(value, "30") && strcmp(value, "60"))
-        FATAL("ENGAGE_FPS must be 30 or 60\n");
-    int hz = value ? (!strcmp(value, "30") ? 30 : 60) : (g_settings.engage_fps == 30 ? 30 : 60);
+    int hz = g_settings.engage_fps;
+    if (value) {
+        char *end;
+        long parsed = strtol(value, &end, 10);
+        if (end == value || *end || parsed < 30 || parsed > 120 || !engage_timing_valid_fps((int)parsed)) {
+#ifdef _WIN32
+            FATAL("ENGAGE_FPS must be 30, 60, 75 or 120\n");
+#else
+            FATAL("ENGAGE_FPS must be 30 or 60\n");
+#endif
+        }
+        hz = (int)parsed;
+    }
+    if (!engage_timing_valid_fps(hz)) hz = 60;
     atomic_store(&timing_hz, hz);
     atomic_store(&requested_hz, hz);
-    atomic_store(&frame_scale_bits, float_to_bits(hz == 60 ? 0.5f : 1.0f));
+    smooth_dt = 1.0 / hz;
+    atomic_store(&frame_scale_bits, float_to_bits(30.0f / hz));
     LOG("[engage-timing] %d Hz (live switching enabled, dynamic dt=%s)\n",
         hz, dynamic_timing_on() ? "on" : "off");
 }
@@ -59,9 +71,14 @@ int engage_timing_fps(void) {
     pthread_once(&timing_once, timing_init);
     return atomic_load(&requested_hz);
 }
+int engage_timing_vi_hz(void) {
+    pthread_once(&timing_once, timing_init);
+    int hz = atomic_load(&timing_hz);
+    return hz > 60 ? hz : 60;
+}
 void engage_timing_set_fps(int hz) {
     pthread_once(&timing_once, timing_init);
-    if (hz == 30 || hz == 60) atomic_store(&requested_hz, hz);
+    if (engage_timing_valid_fps(hz)) atomic_store(&requested_hz, hz);
 }
 void engage_timing_apply_dt(Cpu *c, double dt_seconds) {
     pthread_once(&timing_once, timing_init);
@@ -73,38 +90,39 @@ void engage_timing_apply_dt(Cpu *c, double dt_seconds) {
         cur = atomic_load(&requested_hz);
         atomic_store(&timing_hz, cur);
         Cpu tmp = *c;
-        tmp.x[0] = cur == 60 ? 1 : 2;
+        tmp.x[0] = cur == 30 ? 2 : 1;
         guest_call(&tmp, MAIN_BASE + 0x32f92c0);
-        smooth_dt = cur == 60 ? (1.0 / 60.0) : (1.0 / 30.0);
-        atomic_store(&frame_scale_bits, float_to_bits(cur == 60 ? 0.5f : 1.0f));
+        smooth_dt = 1.0 / cur;
+        atomic_store(&frame_scale_bits, float_to_bits(30.0f / cur));
         LOG("[engage-timing] applied %d Hz from guest presentation\n", cur);
         atomic_flag_clear(&switching);
         return;
     }
-    if (cur != 60 || !dynamic_timing_on()) {
-        atomic_store(&frame_scale_bits, float_to_bits(cur == 60 ? 0.5f : 1.0f));
+    if (cur == 30 || !dynamic_timing_on()) {
+        atomic_store(&frame_scale_bits, float_to_bits(30.0f / cur));
         return;
     }
     // Ignore pause/menu/load jumps (> 100 ms) so unpausing doesn't overshoot.
-    double clamped = (dt_seconds <= 0.0 || dt_seconds > 0.100) ? (1.0 / 60.0) : dt_seconds;
+    double clamped = (dt_seconds <= 0.0 || dt_seconds > 0.100) ? (1.0 / cur) : dt_seconds;
     smooth_dt += 0.35 * (clamped - smooth_dt);
     float k = (float)(smooth_dt * 30.0);
-    if (k < 0.25f) k = 0.25f;
+    float min_scale = 15.0f / (cur > 60 ? cur : 60);
+    if (k < min_scale) k = min_scale;
     if (k > 1.25f) k = 1.25f;
     atomic_store_explicit(&frame_scale_bits, float_to_bits(k), memory_order_relaxed);
 }
 void engage_timing_apply(Cpu *c) {
     uint64_t now = monotonic_ns();
-    double dt = prev_present_ns ? (double)(now - prev_present_ns) / 1e9 : (1.0 / 60.0);
+    double dt = prev_present_ns ? (double)(now - prev_present_ns) / 1e9 : 0.0;
     prev_present_ns = now;
     engage_timing_apply_dt(c, dt);
 }
 void engage_timing_site(Cpu *c, uint64_t offset) {
     pthread_once(&timing_once, timing_init);
     int hz = atomic_load(&timing_hz);
-    if (offset == 0x32f92d4) { c->x[19] = hz == 60 ? 1 : 2; return; }
-    if (hz != 60) return;
-    float k = dynamic_timing_on() ? bits_to_float(atomic_load_explicit(&frame_scale_bits, memory_order_relaxed)) : 0.5f;
+    if (offset == 0x32f92d4) { c->x[19] = hz == 30 ? 2 : 1; return; }
+    if (hz == 30) return;
+    float k = dynamic_timing_on() ? bits_to_float(atomic_load_explicit(&frame_scale_bits, memory_order_relaxed)) : 30.0f / hz;
     float value;
     memcpy(&value, &c->v[0], sizeof value);
     value *= (offset == 0x2a5e8d0 || offset == 0x2a5e930) ? (k * k) : k;

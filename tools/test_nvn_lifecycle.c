@@ -9,7 +9,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <process.h>
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 #include <unistd.h>
 
 #include "../runtime/nvn/objects.c"
@@ -132,6 +137,41 @@ static void child_get_width_strict(void *arg) {
     (void)call1(hle_nvnTextureGetWidth, (uintptr_t)arg);
 }
 
+#ifdef _WIN32
+static int nvn_windows_case(const char *mode, uint64_t address) {
+    char exe[1024], number[32];
+    DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
+    if (!n || n >= sizeof exe) return -999;
+    snprintf(number, sizeof number, "%llu", (unsigned long long)address);
+    return (int)_spawnl(_P_WAIT, exe, exe, mode, number, (char *)NULL);
+}
+
+static int nvn_windows_child(const char *mode, uint64_t address) {
+    if (!strcmp(mode, "finalize-null")) child_finalize_null(NULL);
+    else if (!strcmp(mode, "present-null")) child_present_null_tex(NULL);
+    else if (!strcmp(mode, "levels")) child_get_levels_addr(&address);
+    else if (!strcmp(mode, "corrupt-unityfs")) child_corrupt_unityfs_strict(NULL);
+    else if (!strcmp(mode, "sampler-copy")) child_sampler_copy_double_finalize(NULL);
+    else if (!strcmp(mode, "no-access")) {
+        void *page = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        assert(page);
+        address = (uintptr_t)page;
+        child_get_levels_addr(&address);
+        assert(VirtualFree(page, 0, MEM_RELEASE));
+    } else if (!strcmp(mode, "width-finalized")) {
+        static uint8_t storage[65536];
+        uint64_t pool[32] = {0}, texture[16] = {0};
+        init_pool(pool, storage, sizeof storage);
+        init_tex2d(texture, pool, 32, 32, 3, 0, 1, 0);
+        call1(hle_nvnTextureFinalize, (uintptr_t)texture);
+        child_get_width_strict(texture);
+    } else {
+        return 2;
+    }
+    return 0;
+}
+#endif
+
 static void t01_zeroed_guest_texture(void) {
     uint64_t zero[16] = {0};
     unsigned before = atomic_load(&g_destroyed);
@@ -143,32 +183,49 @@ static void t01_zeroed_guest_texture(void) {
 
 static void t02_null_pointers(void) {
     NVN_CHECK(call1(hle_nvnTextureGetLevels, 0) == 0, "T02 GetLevels(NULL) returns 0 without crash");
+#ifdef _WIN32
+    int rc_fin = nvn_windows_case("finalize-null", 0);
+    int rc_pres = nvn_windows_case("present-null", 0);
+#else
     int rc_fin = nvn_run_isolated(child_finalize_null, NULL);
-    NVN_XFAIL_UNTIL(3, rc_fin == 0, "T02 nvnTextureFinalize(NULL) is a safe no-op (no SIGSEGV)");
     int rc_pres = nvn_run_isolated(child_present_null_tex, NULL);
+#endif
+    NVN_XFAIL_UNTIL(3, rc_fin == 0, "T02 nvnTextureFinalize(NULL) is a safe no-op (no SIGSEGV)");
     NVN_XFAIL_UNTIL(4, rc_pres == 0 || rc_pres == 99, "T02 nvnQueuePresentTexture with uninitialized tex does not SIGSEGV");
 }
 
 static void t03_out_of_window_addresses(void) {
     uint64_t addrs[3] = {0x1000ull, 0xDEADBEEF0000ull, UINT64_MAX - 8ull};
     for (int i = 0; i < 3; i++) {
+#ifdef _WIN32
+        int rc = nvn_windows_case("levels", addrs[i]);
+#else
         int rc = nvn_run_isolated(child_get_levels_addr, &addrs[i]);
+#endif
         NVN_XFAIL_UNTIL(3, rc == 0 || rc == 99, "T03 out-of-window / overflow address does not SIGSEGV");
     }
 }
 
 static void t04_t05_unmapped_and_noperm(void) {
+#ifdef _WIN32
+    int rc = nvn_windows_case("no-access", 0);
+#else
     void *pg = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(pg != MAP_FAILED);
     uint64_t addr = (uintptr_t)pg;
     int rc = nvn_run_isolated(child_get_levels_addr, &addr);
-    NVN_XFAIL_UNTIL(3, rc == 0 || rc == 99, "T04/T05 PROT_NONE/unmapped page does not SIGSEGV");
     munmap(pg, 4096);
+#endif
+    NVN_XFAIL_UNTIL(3, rc == 0 || rc == 99, "T04/T05 PROT_NONE/unmapped page does not SIGSEGV");
 }
 
 static void t06_corrupt_alien_unityfs(void) {
     // Under ENGAGE_NVN_STRICT=1, "UnityFS\0" corruption must NOT silently return 0!
+#ifdef _WIN32
+    int rc = nvn_windows_case("corrupt-unityfs", 0);
+#else
     int rc = nvn_run_isolated(child_corrupt_unityfs_strict, NULL);
+#endif
     NVN_XFAIL_UNTIL(4, rc == 99, "T06 corrupt 'UnityFS\\0' detected under ENGAGE_NVN_STRICT=1 (not silent 0)");
 }
 
@@ -279,7 +336,11 @@ static void t13_t14_t15_reinit_reset_and_post_finalize(void) {
 
     // T15: Post-finalize GetWidth returns 0 in non-strict mode, FATAL (exit 99) in strict mode; WriteTexels is rejected
     NVN_CHECK(call1(hle_nvnTextureGetWidth, (uintptr_t)addr) == 0, "T15 post-finalize GetWidth mitigated to 0");
+#ifdef _WIN32
+    int rc_w = nvn_windows_case("width-finalized", 0);
+#else
     int rc_w = nvn_run_isolated(child_get_width_strict, addr);
+#endif
     NVN_CHECK(rc_w == 99, "T15 post-finalize GetWidth strict mode fails cleanly");
     int32_t reg[6] = {0, 0, 0, 4, 4, 1};
     uint8_t px[64] = {0};
@@ -398,7 +459,11 @@ static void t17_storage_size_pool_and_sync_lifetime(void) {
 }
 
 static void t18_sampler_copy_double_finalize(void) {
+#ifdef _WIN32
+    int rc = nvn_windows_case("sampler-copy", 0);
+#else
     int rc = nvn_run_isolated(child_sampler_copy_double_finalize, NULL);
+#endif
     NVN_XFAIL_UNTIL(5, rc == 0, "T18 value-copied NVNsampler double finalize does not crash / double-free");
 }
 
@@ -494,7 +559,13 @@ static void t21_sync_wait_unsignaled_and_signaled(void) {
     sync_identities_reset();
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+#ifdef _WIN32
+    if (argc == 3) return nvn_windows_child(argv[1], strtoull(argv[2], NULL, 10));
+#else
+    (void)argc;
+    (void)argv;
+#endif
     printf("=== test_nvn_lifecycle (NVN_TEST_PHASE=%d) ===\n", NVN_TEST_PHASE);
     t01_zeroed_guest_texture();
     t02_null_pointers();

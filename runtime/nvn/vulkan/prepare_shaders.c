@@ -5,6 +5,7 @@
  * using the runtime's real GPU capabilities.
  */
 #include <SDL3/SDL_cpuinfo.h>
+#include <SDL3/SDL_filesystem.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -303,7 +304,7 @@ static void write_progress(const char *path, const char *phase, const PrepareSta
                 st->spv_hits, st->spv_new, st->spv_fail,
                 st->pso_done, st->pso_total, st->pso_ok, st->pso_fail, st->pso_skip);
         if (fclose(f) == 0) {
-            if (rename(tmp, path) != 0) remove(tmp);
+            if (!SDL_RenamePath(tmp, path)) remove(tmp);
         } else {
             remove(tmp);
         }
@@ -411,7 +412,7 @@ static int prepare_journal_init(const VkPhysicalDeviceProperties *props, U64Set 
                 if (fclose(out) != 0) ok = false;
                 if (ok) {
                     remove(SKIP_PATH);
-                    rename(tmp, SKIP_PATH);
+                    if (!SDL_RenamePath(tmp, SKIP_PATH)) remove(tmp);
                 } else {
                     remove(tmp);
                 }
@@ -512,6 +513,8 @@ static void *pipe_worker(void *arg) {
                 size_t total_ok = atomic_fetch_add(ctx->ok_cnt, 1) + 1;
                 if ((total_ok % 500) == 0) vk_pipeline_cache_save();
             } else {
+                fprintf(stderr, "[prepare] pipeline job %zu kind=%u hash=%016llx failed\n",
+                        idx, kind, (unsigned long long)job->hash);
                 atomic_fetch_add(ctx->fail_cnt, 1);
             }
         }
@@ -519,13 +522,12 @@ static void *pipe_worker(void *arg) {
         size_t done = atomic_fetch_add(ctx->done_cnt, 1) + 1;
         uint64_t now = plat_now_ns();
         uint64_t prev = atomic_load(ctx->last_prog_ns);
-        if ((now - prev >= 250000000ull || done == ctx->njobs) &&
+        if ((now - prev >= 250000000ull || done == ctx->base_stats->pso_total) &&
             atomic_compare_exchange_strong(ctx->last_prog_ns, &prev, now)) {
             PrepareStats st = *ctx->base_stats;
             st.done = done;
-            st.total = ctx->njobs;
+            st.total = ctx->base_stats->pso_total;
             st.pso_done = done;
-            st.pso_total = ctx->njobs;
             st.pso_ok = atomic_load(ctx->ok_cnt);
             st.pso_fail = atomic_load(ctx->fail_cnt);
             st.pso_skip = atomic_load(ctx->skip_cnt);
@@ -548,6 +550,14 @@ static void maybe_queue_spv(SpvQueue *q, U64Set *seen_spv, const char *msl, int 
     char *copy = strdup(msl);
     if (!copy) return;
     spvq_push(q, copy, stage, dm_key);
+}
+
+static void log_translation_failure(const LoadedShader *shader, const char *stage,
+                                    uint32_t index, const ShaderInfo *info) {
+    const uint8_t *key = shader->meta.dm_key;
+    fprintf(stderr, "[prepare] %s shader %u dm=%02x%02x%02x%02x%02x%02x%02x%02x: %s\n",
+            stage, index, key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+            info && info->error[0] ? info->error : "translation returned no shader");
 }
 
 static size_t shader_max_code(const LoadedShader *s) {
@@ -655,12 +665,17 @@ int vk_prepare_shaders(const PrepareOpts *opts) {
     maxwell_gmem_base = HEAP_BASE;
     maxwell_gmem_size = HEAP_MAX;
 
+    g_stop_requested = 0;
+#ifdef _WIN32
+    void (*old_int)(int) = signal(SIGINT, on_cancel_signal);
+    void (*old_term)(int) = signal(SIGTERM, on_cancel_signal);
+#else
     struct sigaction sa = {0}, old_int = {0}, old_term = {0};
     sa.sa_handler = on_cancel_signal;
     sigemptyset(&sa.sa_mask);
-    g_stop_requested = 0;
     sigaction(SIGINT, &sa, &old_int);
     sigaction(SIGTERM, &sa, &old_term);
+#endif
 
     int nworkers = opts->jobs;
     if (nworkers <= 0) {
@@ -733,6 +748,7 @@ int vk_prepare_shaders(const PrepareOpts *opts) {
                 maybe_queue_spv(&spvq, &seen_spv, si->msl, STAGE_VERTEX, vs->meta.dm_key);
             } else {
                 vs_state[vi] = 2;
+                log_translation_failure(vs, "vertex", vi, si);
                 xlat_fail++;
             }
             maxwell_free(si);
@@ -755,6 +771,7 @@ int vk_prepare_shaders(const PrepareOpts *opts) {
                     }
                     maybe_queue_spv(&spvq, &seen_spv, si->msl, STAGE_FRAGMENT, fs->meta.dm_key);
                 } else {
+                    log_translation_failure(fs, "fragment", fi, si);
                     xlat_fail++;
                 }
                 maxwell_free(si);
@@ -797,6 +814,7 @@ int vk_prepare_shaders(const PrepareOpts *opts) {
             cs_xlat[ci] = ch;
             maybe_queue_spv(&spvq, &seen_spv, si->msl, STAGE_COMPUTE, cs->meta.dm_key);
         } else {
+            log_translation_failure(cs, "compute", computes[ci], si);
             xlat_fail++;
         }
         maxwell_free(si);
@@ -880,7 +898,11 @@ int vk_prepare_shaders(const PrepareOpts *opts) {
                 }
                 maxwell_free(si);
             }
-            if (!vxh) { pso_fail++; continue; }
+            if (!vxh) {
+                fprintf(stderr, "[prepare] manifest PSO %u: missing vertex translation %u\n", pi, vi);
+                pso_fail++;
+                continue;
+            }
 
             uint8_t rtk[8] = {0};
             for (int c = 0; c < 8; c++) rtk[c] = (uint8_t)mtl_rt_kind(rec->mtl_cfmt[c]);
@@ -909,7 +931,11 @@ int vk_prepare_shaders(const PrepareOpts *opts) {
                 }
                 maxwell_free(si);
             }
-            if (!fxh) { pso_fail++; continue; }
+            if (!fxh) {
+                fprintf(stderr, "[prepare] manifest PSO %u: missing fragment translation %u\n", pi, fi);
+                pso_fail++;
+                continue;
+            }
 
             uint64_t pk = ((vxh * 0x9E3779B97F4A7C15ull) ^ fxh);
             pk = fnv_mix(pk, &omask, sizeof omask);
@@ -936,13 +962,18 @@ int vk_prepare_shaders(const PrepareOpts *opts) {
             uint32_t pidx = pso_prog_idx[pi];
             if (pidx == UINT32_MAX) continue;
             VkOfflineProg *op = prog_slots[pidx].op;
-            if (!op) { pso_fail++; continue; }
+            if (!op) {
+                fprintf(stderr, "[prepare] manifest PSO %u: could not create shader program %u\n", pi, pidx);
+                pso_fail++;
+                continue;
+            }
 
             PipeKey k;
             if (!vk_seed_to_pipe_key(&psos[pi],
                                      vk_offline_prog_attr_mask(op),
                                      vk_offline_prog_out_mask(op),
                                      d24s8_vk, has_div, vk_vertex_format_supported, &k)) {
+                fprintf(stderr, "[prepare] manifest PSO %u: unsupported vertex or render state\n", pi);
                 pso_fail++;
                 continue;
             }
@@ -964,7 +995,11 @@ int vk_prepare_shaders(const PrepareOpts *opts) {
 
         for (uint32_t ci = 0; ci < hdr.ncompute && !g_stop_requested; ci++) {
             uint64_t cxh = cs_xlat[ci];
-            if (!cxh) { pso_fail++; continue; }
+            if (!cxh) {
+                fprintf(stderr, "[prepare] compute pipeline %u: missing shader translation %u\n", ci, computes[ci]);
+                pso_fail++;
+                continue;
+            }
             const uint32_t *loc = shaders[computes[ci]].meta.local;
             uint64_t h = fnv_mix(0xcbf29ce484222325ull, &cxh, sizeof cxh);
             h = fnv_mix(h, loc, 3 * sizeof(uint32_t));
@@ -1100,8 +1135,8 @@ int vk_prepare_shaders(const PrepareOpts *opts) {
             bool ok = fwrite(whdr, sizeof whdr, 1, wf) == 1 &&
                       fwrite(wp_list, sizeof *wp_list, n_wp, wf) == n_wp;
             if (fclose(wf) != 0) ok = false;
-            if (ok) { remove("cache/warm_pairs.bin"); if (rename("cache/warm_pairs.bin.tmp", "cache/warm_pairs.bin") != 0) remove("cache/warm_pairs.bin.tmp"); }
-            else remove("cache/warm_pairs.bin.tmp");
+            if (!ok || !SDL_RenamePath("cache/warm_pairs.bin.tmp", "cache/warm_pairs.bin"))
+                remove("cache/warm_pairs.bin.tmp");
         }
     }
 
@@ -1126,8 +1161,13 @@ int vk_prepare_shaders(const PrepareOpts *opts) {
            pso_ok, pso_fail, pso_skip, pso_total);
     fflush(stdout);
 
+#ifdef _WIN32
+    if (old_int != SIG_ERR) signal(SIGINT, old_int);
+    if (old_term != SIG_ERR) signal(SIGTERM, old_term);
+#else
     sigaction(SIGINT, &old_int, NULL);
     sigaction(SIGTERM, &old_term, NULL);
+#endif
 
     free(seen_fs.tab);
     free(seen_spv.tab);

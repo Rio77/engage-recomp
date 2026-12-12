@@ -17,7 +17,7 @@
 typedef enum {
     OP_PLAIN,  // not a flow instruction (or one that never runs)
     OP_BRA, OP_SSY, OP_PBK, OP_PCNT, OP_PRET, OP_CAL, OP_SYNC, OP_BRK, OP_CONT, OP_RET, OP_EXIT,
-    OP_UNSUPPORTED,
+    OP_BRX, OP_UNSUPPORTED,
 } Op;
 
 typedef struct { uint8_t n[4]; uint32_t v[4][STK]; } Stacks;  // [0] ssy, [1] pbk, [2] pcnt, [3] cal
@@ -45,6 +45,7 @@ static Op decode(uint64_t w, uint32_t pc, uint32_t *target, int *pred, bool *neg
     }
     if (*pred == 7 && *neg) return OP_PLAIN;  // @!PT: never runs
     if (t12 == 0xe240000000000000ull) return cc ? OP_UNSUPPORTED : OP_BRA;
+    if (t12 == 0xe250000000000000ull) return cc ? OP_UNSUPPORTED : OP_BRX;
     if (t12 == 0xe290000000000000ull) return cc ? OP_UNSUPPORTED : OP_SSY;
     if (t12 == 0xe2a0000000000000ull) return cc ? OP_UNSUPPORTED : OP_PBK;
     if (t12 == 0xe2b0000000000000ull) return cc ? OP_UNSUPPORTED : OP_PCNT;
@@ -74,6 +75,7 @@ typedef struct {
     bool *seen;
     bool *leader;
     int *taken;      // per instruction: the instruction its jump goes to (-1: exit), for jumps
+    const ScfIndirect **indirect;
     size_t *work;
     size_t nwork;
     char *why;
@@ -105,7 +107,8 @@ static bool push(B *b, Stacks *s, int k, uint32_t v, size_t i) {
     return true;
 }
 
-bool scf_build_cfg(const uint64_t *code, size_t end, ScfCfg *g, char *why, size_t whylen) {
+bool scf_build_dataflow_cfg(const uint64_t *code, size_t end, const ScfIndirect *indirect,
+                            ScfCfg *g, char *why, size_t whylen) {
     memset(g, 0, sizeof *g);
     if (whylen) why[0] = 0;
     if (end < 2) { snprintf(why, whylen, "empty"); return false; }
@@ -118,14 +121,27 @@ bool scf_build_cfg(const uint64_t *code, size_t end, ScfCfg *g, char *why, size_
     b.seen = calloc(end, 1);
     b.leader = calloc(end + 1, 1);
     b.taken = calloc(end, sizeof *b.taken);
+    if (indirect) b.indirect = calloc(end, sizeof *b.indirect);
     b.work = calloc(end, sizeof *b.work);
     int *blk = calloc(end, sizeof *blk);
-    bool ok = b.op && b.tgt && b.pr && b.ng && b.st && b.seen && b.leader && b.taken && b.work && blk;
+    bool ok = b.op && b.tgt && b.pr && b.ng && b.st && b.seen && b.leader && b.taken && b.work && blk &&
+              (!indirect || b.indirect);
+    for (const ScfIndirect *br = indirect; ok && br; br = br->next) {
+        if (br->at >= end || !br->count || br->count > sizeof br->targets / sizeof br->targets[0]) {
+            ok = fail(&b, "invalid BRX at %x", (unsigned)(br->at * 8));
+            break;
+        }
+        for (size_t j = 0; ok && j < br->count; j++)
+            if (br->targets[j] >= end || br->targets[j] % 4 == 0)
+                ok = fail(&b, "invalid BRX target at %x", (unsigned)(br->targets[j] * 8));
+        b.indirect[br->at] = br;
+    }
     if (!ok) snprintf(why, whylen, "out of memory");
     for (size_t i = 0; ok && i < end; i++) {
         if (i % 4 == 0) continue;
         b.op[i] = decode(code[i], (uint32_t)(i * 8), &b.tgt[i], &b.pr[i], &b.ng[i]);
-        if (b.op[i] == OP_UNSUPPORTED) ok = fail(&b, "flow instruction at %x", (unsigned)(i * 8));
+        if (b.op[i] == OP_UNSUPPORTED || (b.op[i] == OP_BRX && (!b.indirect || !b.indirect[i])))
+            ok = fail(&b, "flow instruction at %x", (unsigned)(i * 8));
     }
     // follow the stacks from the first instruction
     Stacks s0 = {0};
@@ -143,6 +159,13 @@ bool scf_build_cfg(const uint64_t *code, size_t end, ScfCfg *g, char *why, size_
         case OP_PCNT: ok = push(&b, &s, 2, b.tgt[i], i); break;
         case OP_PRET: ok = push(&b, &s, 3, b.tgt[i], i); break;
         case OP_BRA: to = b.tgt[i] / 8; break;
+        case OP_BRX: {
+            const ScfIndirect *br = b.indirect[i];
+            for (size_t j = 0; ok && j < br->count; j++)
+                ok = reach(&b, br->targets[j], &s);
+            if (ok && guarded) ok = reach(&b, fall, &s);
+            continue;
+        }
         case OP_EXIT: to = -1; break;
         case OP_CAL: case OP_SYNC: case OP_BRK: case OP_CONT: case OP_RET: {
             Stacks t = s;  // (the taken path's stacks; the untaken path keeps s)
@@ -175,13 +198,20 @@ bool scf_build_cfg(const uint64_t *code, size_t end, ScfCfg *g, char *why, size_
     }
     // blocks: start at the first instruction, at jump destinations and after jumps
     bool any = false;
+    int extra = 0;
     for (size_t i = 1; ok && i < end; i = next_insn(i)) {
         if (!b.seen[i]) continue;
         bool jump = b.op[i] == OP_BRA || b.op[i] == OP_EXIT || b.op[i] == OP_CAL || b.op[i] == OP_SYNC ||
                     b.op[i] == OP_BRK || b.op[i] == OP_CONT || b.op[i] == OP_RET;
         if (!any) { b.leader[i] = true; any = true; }
+        if (b.op[i] == OP_BRX) {
+            const ScfIndirect *br = b.indirect[i];
+            for (size_t j = 0; j < br->count; j++) b.leader[br->targets[j]] = true;
+            extra += (int)br->count - 1;
+            jump = true;
+        }
         if (jump) {
-            if (b.taken[i] >= 0) b.leader[b.taken[i]] = true;
+            if (b.op[i] != OP_BRX && b.taken[i] >= 0) b.leader[b.taken[i]] = true;
             size_t f = next_insn(i);
             if (f < end) b.leader[f] = true;
         }
@@ -192,11 +222,11 @@ bool scf_build_cfg(const uint64_t *code, size_t end, ScfCfg *g, char *why, size_
     int n = 0;
     for (size_t i = 1; ok && i < end; i = next_insn(i)) blk[i] = b.seen[i] && b.leader[i] ? n++ : -1;
     if (ok) {
-        g->b = calloc((size_t)n, sizeof *g->b);
+        g->b = calloc((size_t)n + extra, sizeof *g->b);
         if (!g->b) ok = fail(&b, "out of memory", 0);
     }
     if (ok) {
-        g->n = n;
+        g->n = n + extra;
         int cur = -1;
         for (size_t i = 1; i < end; i = next_insn(i)) {
             if (!b.seen[i]) continue;
@@ -207,6 +237,23 @@ bool scf_build_cfg(const uint64_t *code, size_t end, ScfCfg *g, char *why, size_
             bool ends = f >= end || !b.seen[f] || blk[f] >= 0;
             bool jump = b.op[i] == OP_BRA || b.op[i] == OP_EXIT || b.op[i] == OP_CAL || b.op[i] == OP_SYNC ||
                         b.op[i] == OP_BRK || b.op[i] == OP_CONT || b.op[i] == OP_RET;
+            if (b.op[i] == OP_BRX) {
+                const ScfIndirect *br = b.indirect[i];
+                int targets = blk[br->targets[br->count - 1]];
+                for (size_t j = br->count - 1; j > 0; j--) {
+                    g->b[n] = (ScfBlock){.first = 1, .last = 0, .term = SCF_COND,
+                                         .succ = {blk[br->targets[j - 1]], targets}, .pred = 7};
+                    targets = n++;
+                }
+                k->succ[0] = targets;
+                if (b.pr[i] != 7 || b.ng[i]) {
+                    k->term = SCF_COND;
+                    k->succ[1] = f < end && b.seen[f] ? blk[f] : SCF_EXIT;
+                    k->pred = b.pr[i];
+                    k->pred_neg = b.ng[i];
+                }
+                continue;
+            }
             if (!jump && !ends) continue;
             int fs = f < end && b.seen[f] ? blk[f] : SCF_EXIT;
             if (!jump) { k->term = SCF_GOTO; k->succ[0] = fs; continue; }
@@ -221,9 +268,13 @@ bool scf_build_cfg(const uint64_t *code, size_t end, ScfCfg *g, char *why, size_
         }
     }
     free(b.op); free(b.tgt); free(b.pr); free(b.ng); free(b.st); free(b.seen); free(b.leader); free(b.taken);
-    free(b.work); free(blk);
+    free(b.work); free(blk); free(b.indirect);
     if (!ok) { free(g->b); memset(g, 0, sizeof *g); }
     return ok;
+}
+
+bool scf_build_cfg(const uint64_t *code, size_t end, ScfCfg *g, char *why, size_t whylen) {
+    return scf_build_dataflow_cfg(code, end, NULL, g, why, whylen);
 }
 
 // Whether instruction i of a block is its terminating jump (translated by the structure, not as an instruction):
