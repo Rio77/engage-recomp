@@ -54,20 +54,60 @@ jobs:
         run: |
           $env:Path = (Join-Path $env:MSYS2_LOCATION 'ucrt64/bin') + ';' + $env:Path
           @'
-          import os, re, shutil, subprocess
+          import ctypes, os, re, shutil, subprocess
           from pathlib import Path
 
-          build_dir = Path("build/windows")
+          build_dir = Path("build/windows").resolve()
           ucrt_bin = Path(os.environ["MSYS2_LOCATION"]) / "ucrt64" / "bin"
           sys32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
           objdump = ucrt_bin / "objdump.exe"
+
+          def parse_imports(path):
+              out = subprocess.check_output([str(objdump), "-p", str(path)], text=True, errors="replace")
+              imports = {}
+              cur = None
+              for line in out.splitlines():
+                  m = re.match(r"\s*DLL Name:\s+(\S+)", line)
+                  if m:
+                      cur = m.group(1)
+                      imports.setdefault(cur, [])
+                      continue
+                  if cur:
+                      if line.startswith("The ") or line.startswith("There is"):
+                          cur = None
+                          continue
+                      m2 = re.match(r"^\s+[0-9a-fA-F]+\s+\d+\s+(\S+)", line)
+                      if m2:
+                          imports[cur].append(m2.group(1))
+              return imports
+
+          def parse_exports(path):
+              out = subprocess.check_output([str(objdump), "-p", str(path)], text=True, errors="replace")
+              exports = set()
+              in_names = False
+              for line in out.splitlines():
+                  if "[Ordinal/Name Pointer] Table" in line:
+                      in_names = True
+                      continue
+                  if in_names:
+                      m = re.match(r"^\s*\[\s*\d+\]\s+(\S+)", line)
+                      if m:
+                          exports.add(m.group(1))
+                      elif not line.strip() or line.startswith("There is") or line.startswith("The "):
+                          in_names = False
+              return exports
+
           seen = set()
           queue = [build_dir / "engage-recomp.exe"]
+          order = []
+          imp_map = {}
           copied = 0
           while queue:
               binary = queue.pop(0)
-              out = subprocess.check_output([str(objdump), "-p", str(binary)], text=True, errors="replace")
-              for name in re.findall(r"DLL Name:\s+(\S+)", out):
+              order.append(binary)
+              imps = parse_imports(binary)
+              imp_map[binary] = imps
+              for name in imps:
                   key = name.lower()
                   if key in seen:
                       continue
@@ -82,5 +122,36 @@ jobs:
                           copied += 1
                       queue.append(dst)
           print(f"Staged {copied} UCRT64 runtime DLLs into {build_dir}")
+
+          exp_cache = {}
+          missing_count = 0
+          for binary, imps in imp_map.items():
+              for dll_name, syms in imps.items():
+                  low = dll_name.lower()
+                  if low.startswith(("api-ms-win-", "ext-ms-win-")):
+                      continue
+                  resolved = (build_dir / dll_name) if (build_dir / dll_name).is_file() else (sys32 / dll_name)
+                  if not resolved.is_file():
+                      print(f"UNRESOLVED DLL: {binary.name} -> {dll_name}")
+                      continue
+                  if resolved not in exp_cache:
+                      exp_cache[resolved] = parse_exports(resolved)
+                  exps = exp_cache[resolved]
+                  for sym in syms:
+                      if sym not in exps:
+                          print(f"MISSING ENTRYPOINT: {binary.name} imports '{sym}' from {dll_name} (resolved: {resolved})")
+                          missing_count += 1
+          print(f"PE import/export check complete: {missing_count} missing entrypoints found")
+
+          k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+          k32.SetDllDirectoryW(str(build_dir))
+          k32.LoadLibraryW.argtypes = [ctypes.c_wchar_p]
+          k32.LoadLibraryW.restype = ctypes.c_void_p
+          for binary in reversed(order[1:]):
+              h = k32.LoadLibraryW(str(binary))
+              if not h:
+                  err = ctypes.get_last_error()
+                  print(f"LoadLibraryW FAILED for {binary.name}: Win32 error {err}")
+                  break
           '@ | python -
           tools/tests/test_windows_libraries.ps1 -Build build/windows -Zig build/zig/zig.exe
