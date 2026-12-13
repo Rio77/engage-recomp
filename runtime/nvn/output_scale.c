@@ -5,7 +5,7 @@
 //   1x .. 4x       N times the Switch's docked image: 1080 lines x N (wide windows keep their shape: 32:9 at 2x =
 //                  7680 x 2160); capped to the GPU's 16384-pixel texture limit
 //   .75x / .50x / .25x  of Match display (scaled up to the window - with MetalFX on macOS when chosen)
-//   Dynamic        Match display, lowered in steps while the GPU can't hold 60 fps and raised again when it can
+//   Dynamic        Match display, lowered in steps while the GPU can't hold the selected rate
 //                  (each change reallocates the render targets: a short hitch, so it changes rarely, with hysteresis)
 // Test overrides: LARECOMP_SCALE=<f> (render height = 1080 x f), LARECOMP_WIDE_TEST=<f> (forced shape).
 #include <math.h>
@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "../hle.h"
+#include "../engage_timing.h"
 #include "../settings.h"
 #include "output_scale.h"
 
@@ -39,19 +40,18 @@ static void dyn_update(double now, double gpu_ms) {
     if (now < g_dyn_cool_until) return;
     static int fps_aware = -1;
     if (fps_aware < 0) fps_aware = !getenv("ENGAGE_DYNRES_FPS_AWARE") || atoi(getenv("ENGAGE_DYNRES_FPS_AWARE")) != 0;
-    bool is30 = fps_aware && g_settings.engage_fps == 30;
+    int fps = g_settings.engage_fps;
+    double budget = fps_aware && engage_timing_valid_fps(fps) ? 60.0 / fps : 1.0;
     double prev = g_dyn;
-    bool slow = is30
-        ? (avg_dt > 34.8 || (avg_gpu >= 0 && avg_gpu > 29.0))
-        : (avg_dt > 17.4 || (avg_gpu >= 0 && avg_gpu > 14.5));
+    bool slow = avg_dt > 17.4 * budget || (avg_gpu >= 0 && avg_gpu > 14.5 * budget);
     if (slow) {
-        g_dyn = fmax(0.5, g_dyn - (avg_dt > (is30 ? 44.0 : 22.0) ? 0.1 : 0.05));
+        g_dyn = fmax(0.5, g_dyn - (avg_dt > 22.0 * budget ? 0.1 : 0.05));
         g_dyn_good = 0;
         if (now - g_dyn_last_raise < 3.0) g_dyn_probe_wait = fmin(g_dyn_probe_wait * 2, 60.0);  // raised too eagerly
     } else if (g_dyn < 1.0) {
         g_dyn_good++;
         // with GPU timing: raise when there is clear headroom; without (Vulkan): probe upwards now and then
-        double gpu_room = is30 ? 21.0 : 10.5;
+        double gpu_room = 10.5 * budget;
         bool room = avg_gpu >= 0 ? avg_gpu < gpu_room && g_dyn_good >= 4 : now >= g_dyn_probe_at && g_dyn_good >= 2 * (int)g_dyn_probe_wait;
         if (room) { g_dyn = fmin(1.0, g_dyn + 0.05); g_dyn_good = 0; g_dyn_last_raise = now; g_dyn_probe_at = now + g_dyn_probe_wait; }
     }

@@ -23,6 +23,8 @@ The runtime, generator and compiler are separate components. Each keeps its own 
 | Capstone, lz4 and Python packaging dependencies | Individual notices and exact package versions in components.json |
 | Unicorn 2.1.4 | GPLv2; complete source, including its core engine, accompanies the source distribution |
 | PyInstaller | Full license and bootloader exception included with the notices |
+| rclone | MIT license; bundled optionally for personal OneDrive Cloud Save (`third_party/rclone/LICENSE.txt` / `rclone-LICENSE.txt`) |
+| `engage-cloud-save` Rust dependencies | MIT / Apache-2.0 / Unicode-3.0 / ISC / zlib crates pinned in `tools/cloud-save/Cargo.lock` |
 
 The generator is frozen from the project's Python sources using `tools/linux/generator_helper.sh` (the inherited filename is historical; it builds no randomizer). Its package report records wheel URLs and hashes. `tools/linux/Containerfile`, `build_deps.sh`, `fetch_zig.sh`, the helper script and PyInstaller spec describe the build and installation steps. No game files are needed to rebuild the application or generator.
 

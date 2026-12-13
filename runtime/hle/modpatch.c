@@ -31,6 +31,10 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 #include "../rt.h"
 #include "../modlib.h"
@@ -673,23 +677,62 @@ bool modpatch_info(int i, ModPatchInfo *out) {
     return true;
 }
 
-bool modpatch_set_on(int i, bool on) {
+static bool set_one_mod(int i, bool on) {
     if (i < 0 || i >= g_nmods) return false;
     Mod *m = &g_mods[i];
     if (m->info.on == on) return true;
     char from[1300], to[1300];
     snprintf(from, sizeof from, "%s/%s", g_dir, m->folder);
     snprintf(to, sizeof to, "%s/%s%s", g_dir, on ? "" : ".", m->name);
+#ifdef _WIN32
+    fs_release_mod_handles(from);
+    wchar_t wide_from[1300], wide_to[1300];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, from, -1, wide_from, 1300) ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, to, -1, wide_to, 1300) ||
+        !MoveFileW(wide_from, wide_to)) {
+        LOG("[mods] couldn't rename %s to %s (Win32 error %lu)\n", from, to, GetLastError());
+        return false;
+    }
+    fs_remap_mod_handles(from, to);
+#else
     struct stat st;
     if (!stat(to, &st) || rename(from, to)) {
         LOG("[mods] couldn't rename %s to %s\n", from, to);
         return false;
     }
+#endif
     snprintf(m->folder, sizeof m->folder, "%s%s", on ? "" : ".", m->name);
     m->info.on = on;
     m->info.pending = on != (m->info.status == MODPATCH_APPLIED);  // (one that wasn't applied: nothing to undo)
     LOG("[mods] %s switched %s (from the next boot)\n", m->name, on ? "on" : "off");
     return true;
+}
+
+bool modpatch_is_cobalt_companion(const ModPatchInfo *mod) {
+#ifdef _WIN32
+    return mod->is_zip && !strcasecmp(mod->name, "Skill-Mod.zip");
+#else
+    (void)mod;
+    return false;
+#endif
+}
+
+bool modpatch_set_on(int i, bool on) {
+    if (i < 0 || i >= g_nmods) return false;
+    if (!g_mods[i].info.is_cobalt) return set_one_mod(i, on);
+    int companion = -1;
+    for (int j = 0; j < g_nmods; j++) {
+        if (!modpatch_is_cobalt_companion(&g_mods[j].info)) continue;
+        if (companion >= 0) return false; // Both enabled and disabled copies exist.
+        companion = j;
+    }
+    if (companion < 0) return set_one_mod(i, on);
+    bool previously_on = g_mods[companion].info.on;
+    if (!set_one_mod(companion, on)) return false;
+    if (set_one_mod(i, on)) return true;
+    if (!set_one_mod(companion, previously_on))
+        LOG("[mods] could not restore Skill-Mod after Cobalt toggle failed\n");
+    return false;
 }
 
 int modpatch_needs_rebuild(void) {

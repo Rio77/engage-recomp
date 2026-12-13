@@ -5,16 +5,21 @@ import argparse
 import re
 import subprocess
 
-def audit(root, appdir=False):
-    forbidden = {'exefs', 'romfs', 'extracted', 'save', 'generated', 'cobalt-sd'}
+def audit(root, appdir=False, windows_kit=False):
+    forbidden = {'exefs', 'romfs', 'extracted', 'save', 'generated', 'cobalt-sd',
+                 'game-data', 'test-data', 'amiibo', '.cloud-save', '.engage-cloud'}
     errors = []
     for file in root.rglob('*'):
         relative = file.relative_to(root)
-        if relative.parts[0] in ('build', '.git', 'reports') and not appdir: continue
-        if any(p in forbidden for p in relative.parts): errors.append(str(relative))
-        if file.is_file() and (file.name in ('hosts.yml', 'id_ed25519', 'id_rsa', 'cheats.txt', 'subsdk9') or
+        if relative.parts[0] in ('build', '.git', 'reports') and not (appdir or windows_kit): continue
+        if any(p.lower() in forbidden for p in relative.parts): errors.append(str(relative))
+        if file.is_file() and (file.name in ('hosts.yml', 'id_ed25519', 'id_rsa', 'cheats.txt', 'subsdk9',
+                                             'google-oauth.json', 'credential.dpapi') or
             file.suffix.lower() == '.nro' or
-            re.search(r'(?:game|mods|main|sdk|subsdk0)\.so(?:\.id|\.cheats|\.hooks|\.inline_hooks|\.manifest)?$', file.name)):
+            re.search(r'(?:game|mods|main|sdk|subsdk0)\.(?:so|dll)(?:\.id|\.cheats|\.hooks|\.inline_hooks|\.manifest)?$',
+                      file.name, re.IGNORECASE)):
+            errors.append(str(relative))
+        if windows_kit and file.is_file() and file.suffix.lower() in ('.bin', '.nca', '.nso', '.nsp', '.xci'):
             errors.append(str(relative))
         if file.is_file() and file.suffix in ('.py', '.sh', '.md', '.txt', '.c', '.h', '.json') and file.stat().st_size < 4_000_000:
             text = file.read_text(errors='replace')
@@ -36,5 +41,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('root', type=Path)
     parser.add_argument('--appdir', action='store_true')
+    parser.add_argument('--windows-kit', action='store_true')
     args = parser.parse_args()
-    audit(args.root, args.appdir)
+    audit(args.root, args.appdir, args.windows_kit)

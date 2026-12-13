@@ -28,6 +28,9 @@ bool romfs_layout_cached(const char *dir, const char *cache_path, const char *in
                          RomfsLayout *out, char *why, size_t why_size);
 void romfs_layout_free(RomfsLayout *l);
 
+// Open a host source file referenced by a layout for binary reading.
+int romfs_open_source(const char *path);
+
 // Bytes of file data under dir (the image is about this plus its tables).
 uint64_t romfs_dir_bytes(const char *dir);
 

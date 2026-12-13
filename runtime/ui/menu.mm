@@ -18,6 +18,7 @@
 #include "osk.h"
 #include "theme.h"
 #include "../hle/cheatvm.h"
+#include "../cloud_save.h"
 #include "../hle/cobalt.h"
 #include "../hle/modpatch.h"
 #include "../hle/skyline.h"
@@ -282,6 +283,7 @@ bool menu_handle_event(const SDL_Event *e) {
 }
 
 void menu_apply_window_requests(void *win) {
+    cloud_save_tick();
     SDL_Window *w = (SDL_Window *)win;
     g_pixel_density = SDL_GetWindowPixelDensity(w);
     static bool text_input;
@@ -481,11 +483,16 @@ static void tab_display(void) {
         g_want_fullscreen_apply.store(true);
     }
     opt_toggle("Show FPS", &g_settings.show_fps, false, "Shows the frame rate in the top right corner.");
-    const char *rates[] = {"30 FPS", "60 FPS"};
-    int rate = engage_timing_fps() == 30 ? 0 : 1;
-    if (opt_choice("Frame rate", &rate, rates, 2, 1,
-        "Changes game timing and presentation to 30 or 60 FPS while playing. Saved for the next launch.")) {
-        g_settings.engage_fps = rate == 0 ? 30 : 60;
+    const char *rates[] = {"30 FPS", "60 FPS", "75 FPS", "90 FPS", "120 FPS"};
+    const int hz[] = {30, 60, 75, 90, 120};
+    int rate = 1;
+    int active = engage_timing_fps();
+    for (int i = 0; i < IM_ARRAYSIZE(hz); i++) {
+        if (hz[i] == active) rate = i;
+    }
+    if (opt_choice("Frame rate", &rate, rates, IM_ARRAYSIZE(rates), 1,
+        "Changes game timing and presentation while playing. Saved for the next launch.")) {
+        g_settings.engage_fps = hz[rate];
         engage_timing_set_fps(g_settings.engage_fps);
         settings_save();
     }
@@ -940,7 +947,10 @@ static void tab_cheats_mods(bool in_game) {
         else if (ci.needs_gen) d += "\n\nIt patches the game's code, and that patch isn't built in yet: use Close and "
                                     "Rebuild below (only the code it touches is rebuilt).", need_cheats++;
         if (ci.unsupported || ci.needs_gen) opt_disable_next();
-        if (opt_toggle(ci.name, &on, false, d.c_str())) { cheatvm_set(i, on); settings_save(); }
+        if (opt_toggle(ci.name, &on, false, d.c_str())) {
+            cheatvm_set(i, on);
+            settings_save();
+        }
     }
 
     int nm = modpatch_count(), shown_mods = 0;
@@ -1038,6 +1048,11 @@ static void tab_cobalt(bool in_game) {
                          "Off. All Cobalt mods below are inactive. Switch on and Restart to enable Cobalt and its mods.");
             }
             bool on = cmi.on;
+            for (int j = 0; j < nm; j++) {
+                ModPatchInfo companion;
+                if (modpatch_info(j, &companion) && modpatch_is_cobalt_companion(&companion))
+                    on = on && companion.on;
+            }
             if (opt_toggle("Cobalt mod loader", &on, true, cdesc)) {
                 if (!modpatch_set_on(cobalt_idx, on)) ImGui::OpenPopup("##modrename");
                 else modpatch_info(cobalt_idx, &cmi);
@@ -1056,7 +1071,8 @@ static void tab_cobalt(bool in_game) {
     opt_section("Cobalt Mods");
     for (int i = 0; i < nm; i++) {
         ModPatchInfo mi;
-        if (!modpatch_info(i, &mi) || !is_cobalt_entry(mi) || mi.is_cobalt) continue;
+        if (!modpatch_info(i, &mi) || !is_cobalt_entry(mi) || mi.is_cobalt ||
+            (cobalt_idx >= 0 && modpatch_is_cobalt_companion(&mi))) continue;
         shown_cobalt++;
         draw_mod_row(i, mi, cobalt_active, cobalt_compiled, cobalt_missing, cobalt_dimmed, restart, need_cobalt_rb);
     }
@@ -1224,14 +1240,14 @@ extern "C" int menu_keyboard_run(const char *initial, int max_len, char *out, in
 static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     // (id: the page; -1 = Prelaunch)
     struct Tab { const char *name; int id; bool on; };
-    Tab tabs[11];
+    Tab tabs[12];
     int ntabs = 0;
     if (prelaunch) tabs[ntabs++] = {"Game Files", -1, true};
     static const char *names[] = {"Video", "Audio", "Save Editor", "Randomizer", "Warp", "Cheats & Mods", "Game",
-                                  "Cosmetics", "Controls", "Quit", "Cobalt"};
+                                  "Cosmetics", "Controls", "Quit", "Cobalt", "Cloud Save"};
     // Controls, Video, Audio, Game, Cheats & Mods, Cobalt, Quit (ids stay: test hooks). Link's Awakening's pages - Save
     // Editor, Randomizer, Warp, Cosmetics - aren't shown: they read and patch that game's memory.
-    static const int order[] = {8, 0, 1, 6, 5, 10, 9};
+    static const int order[] = {8, 0, 1, 6, 5, 10, 11, 9};
     for (int i : order)  // (Quit: in game only - the start screen has its own QUIT, and an eleventh tab cut names short)
         if (i != 9 || !prelaunch) tabs[ntabs++] = {names[i], i, in_game || (i != 2 && i != 4)};
     int cur = 0;  // g_tab / g_tab_request hold ids
@@ -1325,6 +1341,146 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                 case 4: if (warp_tab_draw(scale)) set_open(false); break;
                 case 5: tab_cheats_mods(in_game); break;
                 case 10: tab_cobalt(in_game); break;
+                case 11: {
+                    opt_begin("##cloud-save", ImGui::GetFontSize() / 34);
+                    char status[512], activity[256];
+                    cloud_save_status(status, sizeof status);
+                    opt_page_desc(status);
+                    bool available = cloud_save_available();
+                    bool connected = cloud_save_connected();
+                    bool conflict = cloud_save_has_conflict();
+                    int busy_kind = cloud_save_busy_kind();
+                    bool busy = busy_kind != 0;
+                    if (available)
+                        ImGui::TextUnformatted(connected ? "OneDrive: Connected" : "OneDrive: Not connected");
+                    if (busy) {
+                        cloud_save_activity(activity, sizeof activity);
+                        static const char *const dots[] = {"", ".", "..", "..."};
+                        const char *suffix = dots[(SDL_GetTicks() / 350) % 4];
+                        ImGui::PushStyleColor(ImGuiCol_Text, THEME_GOLD);
+                        ImGui::TextWrapped("%s%s", activity, suffix);
+                        ImGui::PopStyleColor();
+                    } else {
+                        ImVec4 color = (conflict || cloud_save_last_error())
+                            ? ImVec4(1.0f, 0.72f, 0.25f, 1.0f)
+                            : (connected && cloud_save_enabled())
+                                ? ImVec4(0.55f, 0.92f, 0.62f, 1.0f)
+                                : THEME_TEXT;
+                        ImGui::PushStyleColor(ImGuiCol_Text, color);
+                        ImGui::TextWrapped("%s", status);
+                        ImGui::PopStyleColor();
+                    }
+                    bool on = cloud_save_enabled();
+                    if (!available || busy) opt_disable_next();
+                    if (opt_toggle("Cloud Save", &on, false,
+                                   "Synchronize committed Engage saves through your personal OneDrive."))
+                        cloud_save_enable(on);
+                    if (cloud_save_enabled()) {
+                        if (!connected) {
+                            if (busy) opt_disable_next();
+                            if (opt_action("Connect OneDrive", busy_kind == 1 ? "Waiting..." : "",
+                                           "Open Microsoft sign-in in your browser (use Desktop Mode on Steam Deck).") &&
+                                !busy)
+                                cloud_save_connect();
+                        }
+                        if (!connected || busy) opt_disable_next();
+                        if (opt_action("Sync now", busy_kind == 2 ? "Syncing..." : "",
+                                       "Upload pending saves or check for a newer cloud save.") &&
+                            connected && !busy)
+                            cloud_save_sync_now();
+                        if (conflict) {
+                            if (busy) opt_disable_next();
+                            if (opt_action("Keep this device's save", busy_kind == 4 ? "Uploading..." : "",
+                                           "Make this device's local saves the active cloud version.") &&
+                                !busy)
+                                ImGui::OpenPopup("Keep this device's save?");
+                            if (ImGui::BeginPopupModal("Keep this device's save?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                                ImGui::TextUnformatted("Upload this device's saves as the new cloud version?");
+                                if (ImGui::Button("Keep local save")) {
+                                    cloud_save_resolve_local();
+                                    ImGui::CloseCurrentPopup();
+                                }
+                                ImGui::SameLine();
+                                if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+                                ImGui::EndPopup();
+                            }
+                            if (busy) opt_disable_next();
+                            if (opt_action("Use cloud save", "",
+                                           "Download OneDrive's save on restart after backing up local saves.") &&
+                                !busy)
+                                ImGui::OpenPopup("Use cloud save?");
+                            if (ImGui::BeginPopupModal("Use cloud save?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                                ImGui::TextUnformatted("The game will restart and apply the cloud save. Your current local save will be backed up first.");
+                                if (ImGui::Button("Use cloud and restart")) {
+                                    if (cloud_save_request_resolve_cloud()) {
+                                        g_pending_reboot.store(RT_REBOOT_GAME, std::memory_order_release);
+                                        set_open(false);
+                                    }
+                                    ImGui::CloseCurrentPopup();
+                                }
+                                ImGui::SameLine();
+                                if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+                                ImGui::EndPopup();
+                            }
+                        }
+
+                        if (getenv("ENGAGE_CLOUD_MODS") == NULL || strcmp(getenv("ENGAGE_CLOUD_MODS"), "0") != 0) {
+                            opt_section("Mods & Cheats");
+                            bool mods_ready = cloud_save_mods_available();
+                            if (!mods_ready || busy) opt_disable_next();
+                            if (opt_action("Sync mods & cheats", busy_kind == 5 ? "Syncing..." : "",
+                                           "Compare OneDrive and local mods/ + cheats.txt: upload missing items to OneDrive and download missing items locally.") &&
+                                mods_ready && !busy)
+                                cloud_save_sync_mods_now();
+                            char mods_status[512];
+                            cloud_save_mods_status(mods_status, sizeof mods_status);
+                            if (mods_status[0]) {
+                                ImVec4 mcolor = cloud_save_mods_last_error()
+                                    ? ImVec4(1.0f, 0.72f, 0.25f, 1.0f)
+                                    : ImVec4(0.55f, 0.92f, 0.62f, 1.0f);
+                                ImGui::PushStyleColor(ImGuiCol_Text, mcolor);
+                                ImGui::TextWrapped("%s", mods_status);
+                                ImGui::PopStyleColor();
+                            }
+                        }
+                    }
+                    if (connected) {
+                        if (busy) opt_disable_next();
+                        if (opt_action("Disconnect OneDrive", busy_kind == 3 ? "Disconnecting..." : "",
+                                       "Unlink this device from OneDrive. Local and cloud saves are kept.") &&
+                            !busy)
+                            ImGui::OpenPopup("Disconnect OneDrive?");
+                        if (ImGui::BeginPopupModal("Disconnect OneDrive?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                            ImGui::TextUnformatted("Remove the OneDrive link from this device? Your local and cloud saves are kept.");
+                            if (ImGui::Button("Disconnect")) {
+                                cloud_save_disconnect();
+                                ImGui::CloseCurrentPopup();
+                            }
+                            ImGui::SameLine();
+                            if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+                            ImGui::EndPopup();
+                        }
+                    }
+                    if (!available || busy) opt_disable_next();
+                    if (opt_action("Restore latest backup", "", "Restore the latest local Cloud Save backup on restart.") &&
+                        !busy)
+                        ImGui::OpenPopup("Restore Cloud Save backup?");
+                    if (ImGui::BeginPopupModal("Restore Cloud Save backup?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                        ImGui::TextUnformatted("The game will restart. Save any current progress first.");
+                        if (ImGui::Button("Restore and restart")) {
+                            if (cloud_save_request_restore()) {
+                                g_pending_reboot.store(RT_REBOOT_GAME, std::memory_order_release);
+                                set_open(false);
+                            }
+                            ImGui::CloseCurrentPopup();
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+                        ImGui::EndPopup();
+                    }
+                    opt_end();
+                    break;
+                }
                 case 6: tab_game(); break;
                 case 7: tab_cosmetics(); break;
                 case 8: tab_about(); break;

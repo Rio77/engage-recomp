@@ -9,7 +9,9 @@
 #endif
 
 #include "gamelib.h"
+#include "modlib.h"
 #include "paths.h"
+#include "cloud_save.h"
 #include "settings.h"
 #include "hle.h"
 #include "kernel.h"
@@ -131,7 +133,13 @@ void backend_clear_window(void);      // a black frame while the game is down
 static void reboot_idle(void) {  // (main thread, while guest threads stop) keep the window alive
     SDL_Event e;
     while (SDL_PollEvent(&e))
-        if (e.type == SDL_EVENT_QUIT) { LOG("window closed\n"); exit(0); }
+        if (e.type == SDL_EVENT_QUIT) {
+            LOG("window closed\n");
+            extern void audio_mute_for_exit(void);
+            audio_mute_for_exit();
+            cloud_save_shutdown();
+            exit(0);
+        }
 }
 
 static void teardown(void) {
@@ -203,6 +211,21 @@ static void resolve_cli_path(const char *arg, char *out, size_t cap) {
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    if (argc == 3 && !strcmp(argv[1], "--check-libraries")) {
+        char why[1024];
+        if (!gamelib_load(argv[2], why, sizeof why)) {
+            fprintf(stderr, "%s\n", why);
+            return 1;
+        }
+        if (!modlib_load()) {
+            fprintf(stderr, "Could not load the companion mods library\n");
+            return 1;
+        }
+        puts("Game and mods libraries loaded");
+        return 0;
+    }
+#endif
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--prepare-shaders") || !strcmp(argv[i], "--build-game")) {
             setenv("LARECOMP_STDIO", "1", 1);
@@ -263,8 +286,10 @@ int main(int argc, char **argv) {
             vk_guest_heap_prepare();
         }
 #endif
+        cloud_save_boot();
         boot(root);
-        if (getenv("ENGAGE_COBALT_PROBE") && strcmp(getenv("ENGAGE_COBALT_PROBE"), "0") != 0) {
+        const char *cobalt_probe = getenv("ENGAGE_COBALT_PROBE");
+        if (cobalt_probe && strcmp(cobalt_probe, "0") != 0 && strcmp(cobalt_probe, "window") != 0) {
             // Headless probe waits up to 20s for Cobalt to finish loading plugins and _exit(0).
             uint64_t deadline = plat_now_ns() + 20000000000ull;
             while (plat_now_ns() < deadline) plat_sleep_until_ns(plat_now_ns() + 50000000ull);

@@ -10,7 +10,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 BASE = ROOT / 'build/linux/x86_64'
 OUT = ROOT / 'build/dist'
-VERSION = 'Engage-Recomp-0.3.11'
+VERSION = 'Engage-Recomp-0.3.12'
 
 def sha(path):
     result = hashlib.sha256()
@@ -62,7 +62,7 @@ def main():
         checksums(sources)
         with tarfile.open(OUT / (sources.name + '.tar.gz'), 'w:gz') as archive:
             archive.add(sources, arcname=sources.name)
-    assets = [image, OUT / (VERSION + '-installer-linux-x86_64.tar.gz'), OUT / (VERSION + '-corresponding-sources.tar.gz')]
+    assets = [OUT / (VERSION + '-installer-linux-x86_64.tar.gz'), OUT / (VERSION + '-corresponding-sources.tar.gz')]
     (OUT / 'SHA256SUMS').write_text(''.join(sha(p) + '  ' + p.name + '\n' for p in assets))
     print((OUT / 'SHA256SUMS').read_text())
 

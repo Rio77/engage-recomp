@@ -30,6 +30,17 @@ def _dummy_elf64_so() -> bytes:
     return bytes(hdr)
 
 
+def _dummy_pe32plus_dll() -> bytes:
+    # Minimal x86-64 PE32+ DLL header matching verify_library on Windows.
+    pe = bytearray(90)
+    pe[:2] = b'MZ'
+    struct.pack_into('<I', pe, 60, 64)
+    pe[64:70] = b'PE\0\0\x64\x86'
+    struct.pack_into('<H', pe, 64 + 22, 0x2000)
+    pe[64 + 24:64 + 26] = b'\x0b\x02'
+    return bytes(pe)
+
+
 class CheatsAndRebuildTests(unittest.TestCase):
     def test_cheats_zero_regs_and_register_write_tracking(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -97,7 +108,7 @@ class CheatsAndRebuildTests(unittest.TestCase):
             compiled_inputs = []
             linked = []
 
-            def fake_run(cmd, env=None, check=True):
+            def fake_run(cmd, env=None, check=True, **kwargs):
                 if '--update-cheats' in cmd:
                     (ws / 'generated/main/main_001.c').write_text('/* regenerated */\n')
                     (ws / 'generated/main/cheat_variants.txt').write_text('01a39f74 0b0107e0\n')
@@ -280,6 +291,89 @@ class CheatsAndRebuildTests(unittest.TestCase):
 
             self.assertEqual(len(popens), 1)  # Must NOT relaunch game after rebuild.
             self.assertEqual(rebuilt, [(root.resolve(), False)])
+
+    def test_windows_build_key_decouples_import_library(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / 'bundle'
+            headers = bundle / 'gamelib-src'
+            headers.mkdir(parents=True)
+            for name in ('cpu.h', 'simd.h', 'simd_fp.h', 'gamelib.h', 'gamelib_entry.c', 'hle_symbols.txt'):
+                (headers / name).write_text('/* fixture */\n')
+            compiler_exe = bundle / 'zig.exe'
+            compiler_exe.write_bytes(b'zig')
+            dll_a = bundle / 'engage-recomp.dll.a'
+            dll_a.write_bytes(b'import-lib-v1')
+            exefs = root / 'exefs'
+            exefs.mkdir()
+            (exefs / 'main').write_bytes(b'NSO0')
+            ws = root / 'workspace'
+            (ws / 'generated/main').mkdir(parents=True)
+            (ws / 'generated/main/main_table.c').write_text('/* table */\n')
+            (ws / 'generated/main/cheat_variants.txt').write_text('')
+            (ws / 'generated/main/main_chunks.json').write_text(json.dumps({
+                'format': 1,
+                'build_id': 'test',
+                'simd': 'c',
+                'chunks': [{'file': 'main_000.c', 'items': []}],
+            }))
+            (ws / 'compiler-probe.o').write_bytes(b'OBJ')
+            for sub in ('main/main_000.o', 'main/main_table.o', 'sdk/sdk_000.o', 'subsdk0/subsdk0_000.o', 'entry.o'):
+                p = ws / 'objects' / sub
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b'OBJ')
+
+            compiler = [str(compiler_exe), '-O1', '-Iruntime']
+            key_v1 = engage_build._windows_build_key(compiler, headers)
+            link_v1 = engage_build._windows_link_key(bundle)
+            dll_a.write_bytes(b'import-lib-v2')
+            self.assertEqual(engage_build._windows_build_key(compiler, headers), key_v1)
+            link_v2 = engage_build._windows_link_key(bundle)
+            self.assertNotEqual(link_v2, link_v1)
+
+            main_sha = hashlib.sha256((exefs / 'main').read_bytes()).hexdigest()
+            (ws / 'build-meta.json').write_text(json.dumps({
+                'format': 1,
+                'gamelib_id': engage_build.GAMELIB_ID,
+                'build_key': key_v1,
+                'link_key': link_v1,
+                'main_sha256': main_sha,
+            }))
+
+            compiled_inputs = []
+            linked = []
+
+            def fake_run(cmd, env=None, check=True, **kwargs):
+                if '--update-cheats' in cmd:
+                    (ws / 'dirty_chunks.txt').write_text('')
+                elif '-c' in cmd:
+                    compiled_inputs.append(Path(cmd[cmd.index('-c') + 1]).name)
+                elif '-shared' in cmd:
+                    out = Path(cmd[cmd.index('-o') + 1])
+                    linked.append(out.name)
+                    out.write_bytes(_dummy_pe32plus_dll())
+                return mock.Mock(returncode=0)
+
+            with (mock.patch.object(engage_build, 'WINDOWS', True),
+                  mock.patch.object(engage_build, 'LIB_SUFFIX', '.dll'),
+                  mock.patch.object(engage_build, 'GAME_LIBRARY', 'engagegame.dll'),
+                  mock.patch.object(engage_build, '_compiler_cmd', return_value=compiler),
+                  mock.patch.object(engage_build, '_link_imports', return_value=[str(dll_a)]),
+                  mock.patch.object(engage_build, '_engagegen_cmd', return_value=['engagegen.exe']),
+                  mock.patch.object(engage_build.subprocess, 'CREATE_NO_WINDOW', 0x08000000, create=True),
+                  mock.patch.object(engage_build.subprocess, 'run', side_effect=fake_run)):
+                out = engage_build.build(bundle, ws, exefs, incremental=True)
+                self.assertEqual(compiled_inputs, [])
+                self.assertEqual(linked, ['engagegame.dll.tmp'])
+                self.assertTrue(out.is_file())
+                saved = json.loads((ws / 'build-meta.json').read_text(encoding='utf-8'))
+                self.assertEqual(saved['build_key'], key_v1)
+                self.assertEqual(saved['link_key'], link_v2)
+
+                linked.clear()
+                engage_build.build(bundle, ws, exefs, incremental=True)
+                self.assertEqual(compiled_inputs, [])
+                self.assertEqual(linked, [])
 
 
 if __name__ == '__main__':

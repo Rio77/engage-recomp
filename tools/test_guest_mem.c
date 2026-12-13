@@ -11,7 +11,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 
 static _Atomic int g_stop;
 
@@ -46,8 +50,13 @@ static void *reader_thread(void *arg) {
 
 int main(void) {
     // Allocate a 16 KB synthetic guest window
+#ifdef _WIN32
+    uint8_t *arena = VirtualAlloc(NULL, 16384, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    assert(arena);
+#else
     uint8_t *arena = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(arena != MAP_FAILED);
+#endif
     uint64_t base = (uintptr_t)arena;
 
     // 1. Kernel/region snapshot mode tests (4-level validation)
@@ -102,13 +111,23 @@ int main(void) {
 
     // 2. Standalone probe mode: PROT_NONE must return GMEM_UNMAPPED without SIGSEGV
     guest_mem_test_clear();
+#ifdef _WIN32
+    void *noaccess = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    assert(noaccess);
+#else
     void *noaccess = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(noaccess != MAP_FAILED);
+#endif
     assert(guest_mem_validate_range((uintptr_t)noaccess, 16, 8, GMEM_PERM_R) == GMEM_UNMAPPED);
     assert(guest_mem_validate_range(0x1000, 16, 8, GMEM_PERM_R) == GMEM_OUT_OF_WINDOW);
     assert(guest_mem_validate_range(base, 16, 8, GMEM_PERM_R) == GMEM_OK);
+#ifdef _WIN32
+    assert(VirtualFree(noaccess, 0, MEM_RELEASE));
+    assert(VirtualFree(arena, 0, MEM_RELEASE));
+#else
     munmap(noaccess, 4096);
     munmap(arena, 16384);
+#endif
 
     puts("PASS: guest_mem 4-level validation, TLS invalidation, seqlock concurrency and non-faulting probe");
     return 0;

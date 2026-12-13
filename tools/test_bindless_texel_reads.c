@@ -1,10 +1,52 @@
 /* Check the Engage opcodes, their descriptor pair and the generated Vulkan shader. */
 #include "shader.h"
+#include "scf.h"
 #include <assert.h>
 #include <math.h>
 #include <shaderc/shaderc.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+static void test_indirect_edges(void)
+{
+    uint64_t code[8] = {0, 0xe25000000007000full, 0xe30000000007000full,
+                        0xe30000000007000full};
+    ScfIndirect indirect = {.at = 1, .count = 2, .targets = {2, 3}};
+    ScfCfg cfg;
+    ScfDom dom;
+    char why[128];
+    assert(!scf_build_cfg(code, 4, &cfg, why, sizeof why));
+    assert(scf_build_dataflow_cfg(code, 4, &indirect, &cfg, why, sizeof why));
+    assert(scf_dominators(&cfg, &dom));
+    assert(dom.nreach == 4 && cfg.b[cfg.b[0].succ[0]].succ[0] != cfg.b[cfg.b[0].succ[0]].succ[1]);
+    scf_dom_free(&dom);
+    free(cfg.b);
+}
+
+static void test_store_image(shaderc_compiler_t compiler)
+{
+    uint64_t code[] = {0, 0xdf4804a380470000ull, 0x4c98078804a70007ull, 0xeb20038a00f70400ull, 0,
+                       0xe30000000007000full};
+    ShaderKey key = {.glsl = 1};
+    ShaderInfo *shader = maxwell_translate((const uint8_t *)code, sizeof code, STAGE_COMPUTE, &key);
+    assert(shader && shader->msl && shader->ntex == 1);
+    assert(shader->tex[0].is_image && shader->tex[0].handle_offset == 0x128);
+    assert(shader->tex[0].type == TEXTYPE_3D && strstr(shader->msl, "image_query0"));
+    assert(strstr(shader->msl, "imageStore(t0"));
+    shaderc_compilation_result_t spv = shaderc_compile_into_spv(
+        compiler, shader->msl, strlen(shader->msl), shaderc_compute_shader, "store", "main", NULL);
+    if (shaderc_result_get_compilation_status(spv) != shaderc_compilation_status_success)
+        fputs(shaderc_result_get_error_message(spv), stderr);
+    assert(shaderc_result_get_compilation_status(spv) == shaderc_compilation_status_success);
+    shaderc_result_release(spv);
+    maxwell_free(shader);
+    // A sampled texture offset cannot stand in for an image descriptor.
+    code[2] = 0x4c98078805a70007ull;
+    shader = maxwell_translate((const uint8_t *)code, sizeof code, STAGE_COMPUTE, &key);
+    assert(shader && !shader->msl);
+    maxwell_free(shader);
+}
 
 static void test_op(shaderc_compiler_t compiler, uint64_t op, unsigned handle, const char *lookup)
 {
@@ -36,6 +78,8 @@ int main(void)
 {
     shaderc_compiler_t compiler = shaderc_compiler_initialize();
     assert(compiler);
+    test_indirect_edges();
+    test_store_image(compiler);
     test_op(compiler, 0xdd3a0007a0c70600ull, 12, "texelFetch(t0");
     test_op(compiler, 0xdefa0007a0570208ull, 5, "textureGather(t0");
     test_op(compiler, 0xdd3e0000a0670403ull, 6, "sampler2DMS");
@@ -112,5 +156,5 @@ int main(void)
     maxwell_free(mc_clobber);
 
     shaderc_compiler_release(compiler);
-    puts("PASS: TLD.B and TLD4.B translated and compiled with the expected descriptor pair");
+    puts("PASS: Maxwell texture and image descriptors");
 }

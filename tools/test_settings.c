@@ -2,11 +2,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <process.h>
+#include <windows.h>
+#else
 #include <sys/wait.h>
+#include <sys/stat.h>
+#endif
 #include <unistd.h>
 
 #include "../runtime/nvn/output_scale.h"
+#include "../runtime/platform.h"
 #include "../runtime/settings.h"
+
+static const int saved_fps = 90;
 
 #define CHECK(c)                                                                            \
     do {                                                                                    \
@@ -25,46 +34,64 @@ bool cheatvm_settings_load(const char *k, const char *v) { (void)k; (void)v; ret
 void bind_settings_save(FILE *f) { (void)f; }
 void cheatvm_settings_save(FILE *f) { (void)f; }
 
-int main(void) {
-    char tmp[256], prev_cwd[512];
-    CHECK(getcwd(prev_cwd, sizeof prev_cwd) != NULL);
-    snprintf(tmp, sizeof tmp, "/tmp/engage_settings_test_%d", (int)getpid());
-    char cmd[320];
-    snprintf(cmd, sizeof cmd, "rm -rf '%s' && mkdir -p '%s'", tmp, tmp);
-    CHECK(system(cmd) == 0);
-    CHECK(chdir(tmp) == 0);
-
-    // Child process 1: invalid persisted Dynamic + Integer Scaling combination must be sanitized on load
-    int status = 0;
-    pid_t pid1 = fork();
-    CHECK(pid1 >= 0);
-    if (pid1 == 0) {
+static void test_child(const char *mode) {
+    if (!strcmp(mode, "--sanitize")) {
         FILE *f = fopen("fe3hrecomp.ini", "w");
         CHECK(f != NULL);
         fprintf(f, "resolution = dynamic\nupscaler = integer\n");
-        fclose(f);
+        CHECK(fclose(f) == 0);
         settings_load();
         CHECK(g_settings.res_mode == RES_DYNAMIC);
         CHECK(g_settings.upscaler == UPSCALE_SHARP);
-        _exit(0);
+        return;
     }
-    CHECK(waitpid(pid1, &status, 0) == pid1 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(!strcmp(mode, "--write"));
+    CHECK(unlink("fe3hrecomp.ini") == 0);
+    settings_load();
+    g_settings.pad_menu_combo = false;
+    g_settings.res_mode = RES_Q50;
+    g_settings.upscaler = UPSCALE_INTEGER;
+    g_settings.engage_fps = saved_fps;
+    g_settings.smooth_portraits = true;
+    settings_save();
+}
 
-    // Child process 2: save custom settings to fe3hrecomp.ini (while parent still has loaded == false)
-    pid_t pid2 = fork();
-    CHECK(pid2 >= 0);
-    if (pid2 == 0) {
-        unlink("fe3hrecomp.ini");
-        settings_load();
-        g_settings.pad_menu_combo = false;
-        g_settings.res_mode = RES_Q50;
-        g_settings.upscaler = UPSCALE_INTEGER;
-        g_settings.engage_fps = 30;
-        g_settings.smooth_portraits = true;
-        settings_save();
-        _exit(0);
+static void run_child(const char *exe, const char *mode) {
+#ifdef _WIN32
+    CHECK(_spawnl(_P_WAIT, exe, exe, mode, (char *)NULL) == 0);
+#else
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (pid == 0) {
+        execl(exe, exe, mode, (char *)NULL);
+        _exit(1);
     }
-    CHECK(waitpid(pid2, &status, 0) == pid2 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#endif
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2) {
+        test_child(argv[1]);
+        return 0;
+    }
+    char tmp[64], prev_cwd[1024], exe[1024];
+    CHECK(getcwd(prev_cwd, sizeof prev_cwd) != NULL);
+#ifdef _WIN32
+    DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
+    CHECK(n > 0 && n < sizeof exe);
+#else
+    char *absolute = realpath(argv[0], NULL);
+    CHECK(absolute && strlen(absolute) < sizeof exe);
+    strcpy(exe, absolute);
+    free(absolute);
+#endif
+    snprintf(tmp, sizeof tmp, "engage_settings_test_%d", (int)getpid());
+    CHECK(mkdir(tmp, 0700) == 0);
+    CHECK(chdir(tmp) == 0);
+    run_child(exe, "--sanitize");
+    run_child(exe, "--write");
 
     // Parent process (fresh settings_load static guard): load and verify persistence
     g_settings.pad_menu_combo = true;
@@ -77,7 +104,7 @@ int main(void) {
     CHECK(g_settings.pad_menu_combo == false);
     CHECK(g_settings.res_mode == RES_Q50);
     CHECK(g_settings.upscaler == UPSCALE_INTEGER);
-    CHECK(g_settings.engage_fps == 30);
+    CHECK(g_settings.engage_fps == saved_fps);
 
     // output_scale(): fixed modes stay coupled (ui == 3D), leaving FSR 1 / Integer Scaling untouched
     unsetenv("ENGAGE_DYNAMIC_UI_1080P");
@@ -160,9 +187,9 @@ int main(void) {
     g_settings.res_mode = RES_DYNAMIC;
     CHECK(!output_integer_viewport(640, 360, crop, &vx, &vy, &vw, &vh));
 
+    CHECK(unlink("fe3hrecomp.ini") == 0);
     CHECK(chdir(prev_cwd) == 0);
-    snprintf(cmd, sizeof cmd, "rm -rf '%s'", tmp);
-    (void)system(cmd);
+    CHECK(rmdir(tmp) == 0);
     printf("PASS test_settings\n");
     return 0;
 }

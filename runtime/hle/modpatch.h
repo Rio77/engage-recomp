@@ -34,12 +34,17 @@ int modpatch_count(void);
 bool modpatch_info(int i, ModPatchInfo *out);
 int modpatch_needs_rebuild(void);  // mods switched on whose code isn't compiled in (applied after a rebuild)
 bool modpatch_set_on(int i, bool on);
+bool modpatch_is_cobalt_companion(const ModPatchInfo *mod);
 
 // RomFS: the applied mods' game files (later mods win), for runtime/services/fs.c. The game's path ("Data/...",
 // no leading slash; matched ignoring case) -> the file to read instead, or NULL.
 const char *modpatch_romfs_file(const char *path);
 int modpatch_romfs_count(void);
 bool modpatch_romfs_entry(int i, const char **path, const char **host);  // (sorted by path, one per path)  // renames the mod's folder (a leading dot: off); false if that failed
+
+// Release or remap open RomFS override handles before/after renaming a mod directory on Windows.
+void fs_release_mod_handles(const char *mod_dir);
+void fs_remap_mod_handles(const char *old_dir, const char *new_dir);
 
 #ifdef __cplusplus
 }

@@ -15,6 +15,8 @@
 
 // ---- the runtime around it
 const char *rt_data_root(void) { return "/nonexistent"; }
+void fs_release_mod_handles(const char *mod_dir) { (void)mod_dir; }
+void fs_remap_mod_handles(const char *old_dir, const char *new_dir) { (void)old_dir; (void)new_dir; }
 static struct { uint64_t addr; uint32_t word; } compiled_in[8], put[16];
 static int ncompiled, nput;
 static bool fake_cobalt_loaded;

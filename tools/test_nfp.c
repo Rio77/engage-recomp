@@ -5,7 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+
+#include "../runtime/platform.h"
 #include <unistd.h>
+#include <sys/stat.h>
 
 #define CHECK(cond)                                                                         \
     do {                                                                                    \
@@ -77,13 +80,22 @@ Service *service_new(const char *name, ServiceHandler h, void *state) {
 
 void ipc_return_object(IpcResp *resp, Service *s) { resp->objects[resp->nobjects++] = s; }
 
+#ifdef _WIN32
+__attribute__((section(".svc$a"), used)) static const ServiceDef __start_services[1];
+__attribute__((section(".svc$z"), used)) static const ServiceDef __stop_services[1];
+__attribute__((section(".rst$a"), used)) static const ResetFn __start_resets[1];
+__attribute__((section(".rst$z"), used)) static const ResetFn __stop_resets[1];
+#else
 extern const ServiceDef __start_services[];
 extern const ServiceDef __stop_services[];
 extern const ResetFn __start_resets[];
 extern const ResetFn __stop_resets[];
+#endif
 
 static Service *find_nfp_user_service(void) {
-    for (const ServiceDef *d = __start_services; d < __stop_services; d++) {
+    const ServiceDef *start = __start_services, *stop = __stop_services;
+    __asm__("" : "+r"(start), "+r"(stop));
+    for (const ServiceDef *d = start; d < stop; d++) {
         if (d->name && strcmp(d->name, "nfp:user") == 0)
             return service_new(d->name, d->handler, NULL);
     }
@@ -173,11 +185,15 @@ static void test_parser(void) {
 }
 
 static void test_scanner_and_collisions(void) {
-    char cmd[1024];
-    snprintf(g_test_root, sizeof g_test_root, "/tmp/engage_nfp_test_%d", (int)getpid());
-    snprintf(cmd, sizeof cmd, "rm -rf '%s' && mkdir -p '%s/Amiibo/Fire Emblem' '%s/Amiibo/Super Smash Bros' '%s/Amiibo/d1/d2/d3'",
-             g_test_root, g_test_root, g_test_root, g_test_root);
-    CHECK(system(cmd) == 0);
+    snprintf(g_test_root, sizeof g_test_root, "engage_nfp_test_%d", (int)getpid());
+    CHECK(mkdir(g_test_root, 0700) == 0);
+    static const char *const folders[] = {"Amiibo", "Amiibo/Fire Emblem", "Amiibo/Super Smash Bros",
+                                          "Amiibo/d1", "Amiibo/d1/d2", "Amiibo/d1/d2/d3"};
+    char p[768];
+    for (size_t i = 0; i < sizeof folders / sizeof *folders; i++) {
+        snprintf(p, sizeof p, "%s/%s", g_test_root, folders[i]);
+        CHECK(mkdir(p, 0700) == 0);
+    }
 
     uint8_t marth[540], chrom_fe[540], chrom_ssb[540], bad[540];
     const uint8_t uid1[7] = {0x04, 1, 2, 3, 4, 5, 6};
@@ -188,7 +204,6 @@ static void test_scanner_and_collisions(void) {
     make_synthetic_bin(chrom_ssb, sizeof chrom_ssb, uid3, 0x21, 0x08, 0x00, 0, 0x0388, 0x00);
     memset(bad, 0xFF, sizeof bad);
 
-    char p[768];
     snprintf(p, sizeof p, "%s/Amiibo/Marth.bin", g_test_root);
     write_file_bytes(p, marth, sizeof marth);
     snprintf(p, sizeof p, "%s/Amiibo/Fire Emblem/Chrom.bin", g_test_root);
@@ -357,7 +372,10 @@ static void test_state_machine_and_altar_flow(void) {
     unsetenv("ENGAGE_NFP_AMIIBO");
 
     // 7. RT_ON_RESET hook clears session state but preserves Amiibo list
-    for (const ResetFn *fn = __start_resets; fn < __stop_resets; fn++) (*fn)();
+    const ResetFn *start = __start_resets, *stop = __stop_resets;
+    __asm__("" : "+r"(start), "+r"(stop));
+    for (const ResetFn *fn = start; fn < stop; fn++)
+        if (*fn) (*fn)();
     nfp_ui_snapshot(NULL, 0, NULL, &st);
     CHECK(st.count == 3 && st.nfp_state == 0 && st.dev_state == 0);
 
@@ -369,14 +387,12 @@ static void test_state_machine_and_altar_flow(void) {
 }
 
 static void check_downloaded_set_if_present(void) {
-    const char *dir = "/home/deck/Engage-Development/somniel-test/run-amiibo-test";
+    const char *dir = getenv("ENGAGE_AMIIBO_TEST_ROOT");
+    if (!dir || !*dir) return;
     struct stat st;
     char ami[512];
     snprintf(ami, sizeof ami, "%s/Amiibo/Marth.bin", dir);
-    if (stat(ami, &st) != 0) {
-        printf("  (skipping live 13-bin dataset check: %s not populated yet)\n", ami);
-        return;
-    }
+    CHECK(stat(ami, &st) == 0);
 
     snprintf(g_test_root, sizeof g_test_root, "%s", dir);
     nfp_test_reset_all();
@@ -409,14 +425,24 @@ int main(void) {
     test_parser();
     test_scanner_and_collisions();
     test_state_machine_and_altar_flow();
-    check_downloaded_set_if_present();
 
-    // Cleanup temp test folder
-    if (strncmp(g_test_root, "/tmp/engage_nfp_test_", 21) == 0) {
-        char rm_cmd[600];
-        snprintf(rm_cmd, sizeof rm_cmd, "rm -rf '%s'", g_test_root);
-        (void)system(rm_cmd);
+    static const char *const files[] = {
+        "Amiibo/Marth.bin", "Amiibo/Fire Emblem/Chrom.bin", "Amiibo/Super Smash Bros/Chrom.bin",
+        "Amiibo/Bad.bin", "Amiibo/.Hidden.bin", "Amiibo/readme.txt", "Amiibo/d1/d2/d3/TooDeep.bin",
+    };
+    static const char *const folders[] = {"Amiibo/Fire Emblem", "Amiibo/Super Smash Bros",
+                                          "Amiibo/d1/d2/d3", "Amiibo/d1/d2", "Amiibo/d1", "Amiibo"};
+    char path[768];
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+        snprintf(path, sizeof path, "%s/%s", g_test_root, files[i]);
+        CHECK(unlink(path) == 0);
     }
+    for (size_t i = 0; i < sizeof folders / sizeof *folders; i++) {
+        snprintf(path, sizeof path, "%s/%s", g_test_root, folders[i]);
+        CHECK(rmdir(path) == 0);
+    }
+    CHECK(rmdir(g_test_root) == 0);
+    check_downloaded_set_if_present();
     printf("PASS test_nfp\n");
     return 0;
 }

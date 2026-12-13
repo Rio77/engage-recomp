@@ -41,6 +41,15 @@ typedef struct {
 // scheduling word). False with a reason in why when the program isn't handled: indirect or absolute jumps, barriers,
 // flow stacks that differ between paths to one instruction, overflow or popping an empty stack.
 bool scf_build_cfg(const uint64_t *code, size_t end, ScfCfg *g, char *why, size_t whylen);
+// Resolved BRX targets for conservative dataflow analysis. The resulting
+// graph's synthetic conditions are for reachability only, not code emission.
+typedef struct ScfIndirect {
+    struct ScfIndirect *next;
+    size_t at, count;
+    uint32_t targets[256]; // instruction indices
+} ScfIndirect;
+bool scf_build_dataflow_cfg(const uint64_t *code, size_t end, const ScfIndirect *indirect,
+                            ScfCfg *g, char *why, size_t whylen);
 // Whether instruction w is a flow instruction (jumps and SSY / PBK / PCNT / PRET pushes): translated as structure,
 // not as an instruction. (False for one that never runs, @!PT.)
 bool scf_insn_is_flow(uint64_t w);

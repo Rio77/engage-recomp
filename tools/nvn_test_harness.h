@@ -5,9 +5,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/resource.h>
 #include <sys/wait.h>
+#endif
 #include <unistd.h>
+
+#include "../runtime/platform.h"
 
 #ifndef NVN_TEST_PHASE
 #define NVN_TEST_PHASE 2
@@ -49,6 +53,7 @@ static int nvn_summary(const char *suite_name) {
 // Execute fn(arg) in a forked child process so SIGSEGV / SIGABRT / FATAL (_exit(99))
 // can be observed without killing the parent test runner.
 // Returns: >=0 exit code (0 = normal exit, 99 = rt_fatal_trace), or -signum if killed by signal.
+#ifndef _WIN32
 static int nvn_run_isolated(void (*fn)(void *), void *arg) {
     fflush(stdout);
     fflush(stderr);
@@ -70,6 +75,7 @@ static int nvn_run_isolated(void (*fn)(void *), void *arg) {
     if (WIFSIGNALED(status)) return -WTERMSIG(status);
     return -998;
 }
+#endif
 
 static int nvn_all_bytes_eq(const uint8_t *buf, size_t n, uint8_t val) {
     for (size_t i = 0; i < n; i++) {

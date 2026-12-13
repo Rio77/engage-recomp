@@ -127,7 +127,7 @@ int main(void) {
     assert(skyline_inline_hook_count() == 0);
 
     // cobalt-needs.txt persistence (hook, inline, patch)
-    char tmpdir[] = "/tmp/test_skyline_XXXXXX";
+    char tmpdir[] = "test_skyline_XXXXXX";
     assert(mkdtemp(tmpdir));
     snprintf(g_test_root, sizeof g_test_root, "%s", tmpdir);
     skyline_hook(T, 0x7018005000);
@@ -143,15 +143,16 @@ int main(void) {
     size_t nr = fread(buf, 1, sizeof buf - 1, f);
     fclose(f);
     assert(nr > 0 && strstr(buf, "hook 100\n") && strstr(buf, "inline 110\n") && strstr(buf, "patch 80 d503201f\n"));
-    char rmcmd[600];
-    snprintf(rmcmd, sizeof rmcmd, "rm -rf '%s'", tmpdir);
-    assert(system(rmcmd) == 0);
+    assert(unlink(nf) == 0);
+    snprintf(nf, sizeof nf, "%s/cache", tmpdir);
+    assert(rmdir(nf) == 0);
+    assert(rmdir(tmpdir) == 0);
     skyline_reset();
 
     // ENGAGE_COBALT_QUIET_AUDIO_LOG filters per-sound Cobalt audio spam while preserving system/plugin messages.
     {
         extern void hle_skyline_tcp_send_raw(Cpu *c);
-        char logf[] = "/tmp/test_skyline_log_XXXXXX";
+        char logf[] = "test_skyline_log_XXXXXX";
         int fd = mkstemp(logf);
         assert(fd >= 0);
         int saved_err = dup(STDERR_FILENO);

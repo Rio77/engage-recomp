@@ -7,6 +7,12 @@ P=${DEPS:-$L/deps}
 A=$L/Engage.AppDir
 mkdir -p "$A/usr/bin" "$A/usr/lib" "$A/usr/share/engage" "$A/usr/share/licenses/engage-recomp"
 cp "$L/game/engage-recomp" "$A/usr/bin/"
+if [[ -n "${ENGAGE_CLOUD_HELPER:-}" ]]; then
+    : "${ENGAGE_RCLONE:?Set ENGAGE_RCLONE to the rclone x86-64 executable}"
+    install -m 0755 "$ENGAGE_CLOUD_HELPER" "$A/usr/bin/engage-cloud-save"
+    install -m 0755 "$ENGAGE_RCLONE" "$A/usr/bin/rclone"
+    cp third_party/rclone/LICENSE.txt "$A/usr/share/licenses/engage-recomp/rclone-LICENSE.txt"
+fi
 llvm-strip --strip-debug "$A/usr/bin/engage-recomp"
 cp -a "$L/helper/engagegen" "$A/usr/bin/"
 cp -a build/zig "$A/usr/bin/"
@@ -60,6 +66,9 @@ done
 patchelf --set-rpath '$ORIGIN/../lib' "$A/usr/bin/engage-recomp"
 python3 tools/linux/fetch_corresponding_sources.py x86_64
 "$L/gen-venv/bin/python" tools/linux/collect_licenses.py x86_64
+if [[ -n "${ENGAGE_CLOUD_HELPER:-}" ]]; then
+    cp third_party/rclone/LICENSE.txt "$L/licenses/rclone-LICENSE.txt"
+fi
 cp -a "$L/licenses/." "$A/usr/share/licenses/engage-recomp/"
 cp LICENSE THIRD_PARTY.md UPSTREAM.md "$A/usr/share/licenses/engage-recomp/"
 python3 tools/linux/audit_engage.py "$A" --appdir
@@ -71,5 +80,5 @@ fetch() {
 fetch https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 appimagetool-x86_64.AppImage
 fetch https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d runtime-x86_64
 chmod +x build/linux/src/appimagetool-x86_64.AppImage
-APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 build/linux/src/appimagetool-x86_64.AppImage --no-appstream --runtime-file build/linux/src/runtime-x86_64 "$A" build/dist/Engage-Recomp-0.3.11-linux-x86_64.new.AppImage
-mv -f build/dist/Engage-Recomp-0.3.11-linux-x86_64.new.AppImage build/dist/Engage-Recomp-0.3.11-linux-x86_64.AppImage
+APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 build/linux/src/appimagetool-x86_64.AppImage --no-appstream --runtime-file build/linux/src/runtime-x86_64 "$A" build/dist/Engage-Recomp-0.3.12-linux-x86_64.new.AppImage
+mv -f build/dist/Engage-Recomp-0.3.12-linux-x86_64.new.AppImage build/dist/Engage-Recomp-0.3.12-linux-x86_64.AppImage

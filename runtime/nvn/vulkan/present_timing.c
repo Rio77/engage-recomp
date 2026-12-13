@@ -212,8 +212,8 @@ void vkpt_swapchain_created(VkSwapchainKHR sc) {
         if (dom[i] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR) time_domain_id = ids[i], time_domain = dom[i];
     last_disp_id = last_disp_mono = 0;
     calibrated = false;
+    calibrated_at = 0;
     refresh_props(sc);
-    calibrate(sc);
     LOG("[present-timing] swapchain: queue size %d, %u time domains (%d, first %d), relative %d, feedback stage %#x, mode %d\n",
         r, td.timeDomainCount, r2, td.timeDomainCount ? dom[0] : -1, relative_ok, feedback_stage, pt_mode());
 }
@@ -311,7 +311,20 @@ static void poll_feedback(VkSwapchainKHR sc) {
 void vkpt_after_present(VkSwapchainKHR sc) {
     if (!sc_on || !feedback_stage) return;
     if ((present_id & 127) == 0) refresh_props(sc);
-    if (present_id - calibrated_at >= 300) calibrate(sc);  // (about every 10 s at 30 fps: the clocks drift apart)
+    // Only the software hold compares display timestamps with the host clock.
+    // Relative targets and interval telemetry use a single clock domain.
+    static int legacy = -1;
+    if (legacy < 0) {
+        const char *e = getenv("ENGAGE_PRESENT_SKIP_UNUSED_CALIBRATION");
+        legacy = e && !strcmp(e, "0");
+    }
+    bool needs_clock = legacy || (pt_mode() >= 2 && !relative_ok && expected_cycles() >= 2);
+    if (!needs_clock) {
+        calibrated = false;
+        calibrated_at = last_disp_id = last_disp_mono = 0;
+    } else if (!calibrated_at || present_id - calibrated_at >= 300) {
+        calibrate(sc);
+    }
     poll_feedback(sc);
 }
 

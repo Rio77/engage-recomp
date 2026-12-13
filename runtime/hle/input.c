@@ -497,7 +497,7 @@ static void record_frame(uint64_t frame) {
         FILE *f = fopen(tmp, "w");
         if (f) {
             fprintf(f, "%s\n", out);
-            if (fclose(f) == 0) rename(tmp, path);
+            if (fclose(f) != 0 || !SDL_RenamePath(tmp, path)) remove(tmp);
         }
     }
 }

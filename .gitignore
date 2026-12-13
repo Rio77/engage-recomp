@@ -25,6 +25,9 @@ cheats.txt
 *.so.cheats
 Amiibo/
 .rebuild-requested
+google-oauth.json
+.cloud-save/
+.engage-cloud/
 core
 core.*
 *.core

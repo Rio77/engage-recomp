@@ -31,6 +31,11 @@ struct KThread {
     WaitKind wait_kind;
     uint64_t wait_addr, wait_mutex;
     uint32_t wait_tag, wait_result;
+#ifdef _WIN32
+    uint64_t cond_signal_ns, cond_signaler_lr, cond_signaler_entry;
+    uint64_t cond_signaler_cpu_ns, cond_signaler_blocked_ns;
+    uint32_t cond_signaler_tid;
+#endif
     KThread *wnext;
     KThread *snext;        // in WaitSynchronization (g_syncwaiters)
     pthread_cond_t cond;   // each thread sleeps on its own condition; wakers signal it directly

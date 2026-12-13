@@ -1,6 +1,7 @@
 // audren:u (audio renderer) and audout:u.
 #include <errno.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1551,7 +1552,10 @@ static void request_update(Renderer *r, IpcReq *req, IpcResp *resp) {
     (void)resp;
 }
 
+static _Atomic bool g_audio_exiting;
+
 static SDL_AudioStream *open_audio_stream(const SDL_AudioSpec *spec, const char *error_tag) {
+    if (atomic_load_explicit(&g_audio_exiting, memory_order_acquire)) return NULL;
     SDL_AudioStream *stream = NULL;
 #ifdef __linux__
     // Both services can open first. Hold the lock through the trial and fallback so
@@ -1753,9 +1757,22 @@ static AudioOut *g_outs[8];
 static pthread_mutex_t g_track_lock = PTHREAD_MUTEX_INITIALIZER;
 static void audio_track(Renderer *r, AudioOut *a) {
     pthread_mutex_lock(&g_track_lock);
+    bool exiting = atomic_load_explicit(&g_audio_exiting, memory_order_acquire);
     for (int i = 0; i < 8; i++) {
         if (r && !g_rens[i]) { g_rens[i] = r; r = NULL; }
         if (a && !g_outs[i]) { g_outs[i] = a; a = NULL; }
+    }
+    if (exiting) {
+        for (int i = 0; i < 8; i++) {
+            if (g_rens[i] && g_rens[i]->stream) {
+                SDL_PauseAudioStreamDevice(g_rens[i]->stream);
+                SDL_ClearAudioStream(g_rens[i]->stream);
+            }
+            if (g_outs[i] && g_outs[i]->stream) {
+                SDL_PauseAudioStreamDevice(g_outs[i]->stream);
+                SDL_ClearAudioStream(g_outs[i]->stream);
+            }
+        }
     }
     pthread_mutex_unlock(&g_track_lock);
 }
@@ -1806,6 +1823,23 @@ RT_ON_RESET(audio_reset) {
         if (g_outs[i]) { audout_free(g_outs[i]); g_outs[i] = NULL; n++; }
     }
     LOG("[audio] reboot: %d outputs closed\n", n);
+}
+
+// Immediately silence and drain all active audio streams before shutdown I/O.
+void audio_mute_for_exit(void) {
+    atomic_store_explicit(&g_audio_exiting, true, memory_order_release);
+    pthread_mutex_lock(&g_track_lock);
+    for (int i = 0; i < 8; i++) {
+        if (g_rens[i] && g_rens[i]->stream) {
+            SDL_PauseAudioStreamDevice(g_rens[i]->stream);
+            SDL_ClearAudioStream(g_rens[i]->stream);
+        }
+        if (g_outs[i] && g_outs[i]->stream) {
+            SDL_PauseAudioStreamDevice(g_outs[i]->stream);
+            SDL_ClearAudioStream(g_outs[i]->stream);
+        }
+    }
+    pthread_mutex_unlock(&g_track_lock);
 }
 
 // Buffers are copied into an SDL stream and released once the stream has drained below its target, so the

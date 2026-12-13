@@ -1,5 +1,31 @@
 # Engage Recomp
 
+## 0.3.12
+
+**English**
+
+- **Unified Windows x64 port on `main` & shared 30–120 FPS options**: merged Windows 11 x64 Vulkan runtime/installer (`Install Engage.exe`, console-free `Play Engage.exe` with native Win32 C determinate percentage progress window `engage-progress.exe` + `ENGAGE_REBUILD_NO_UI=1` toggle and default-enabled Cobalt installation prompt, multi-size `engage.ico` + `icon.png` window/taskbar branding, decoupled Windows import-library `link_key` for fast incremental relinks without full 1,530-unit recompiles, **30 / 60 / 75 / 90 / 120 FPS** modes in `F1 → Video → Frame rate` unified across both Linux/Steam Deck and Windows, `open_cobalt_readonly` + `fs_release_mod_handles` / `fs_remap_mod_handles` so RomFS mods toggle cleanly without `Win32 error 5` locks, Maxwell compute/descriptor and WSI stall fixes, portable CI workflow, and `package.py` / `build-kit.ps1` LGPL kit packaging).
+- **Cross-platform OneDrive Cloud Save (`tools/cloud-save`, `runtime/cloud_save.c`, `menu.mm`)**: personal OneDrive cloud sync via `rclone` with content-addressed ancestry tracking across Linux/Steam Deck and Windows.
+  - Supports all 13 Engage save files (`Auto`, `Global`, `Temporary`, and `Manual0`–`Manual9`).
+  - Automatic pre-overwrite local backup in `save/.engage-cloud/backups/` with automatic pruning retaining the 15 newest backups.
+  - In-menu conflict resolution (**Keep this device's save** / **Use cloud save**, archiving extra heads remotely rather than deleting saves) and **Disconnect OneDrive** unlink action in **F1 → Cloud Save**.
+  - Live in-menu feedback (`cloud_save.c`, `menu.mm`, `main.rs`): **Sync now** and **Sync mods & cheats** immediately show an active `"Syncing..."` state, disable duplicate concurrent triggers, and display a timestamped inline result (`Uploaded new save...` / `already up to date`).
+  - On-demand Mods & Cheats Cloud Sync (`mods.rs`, `onedrive.rs`, `main.rs`, `cloud_save.c`, `menu.mm`): single **Sync mods & cheats** button under **F1 → Cloud Save** compares OneDrive (`mods-v1/library/` + `mods-v1/cheats.txt`) against local `mods/` and `cheats.txt`, uploads missing local items (preserving `.` disabled state locally by matching canonical names without leading dots), downloads missing cloud items atomically via temp staging, merges missing Atmosphere cheat sections (backing up up to 5 local copies in `.cloud-save/mods-backups/`), and honors `ENGAGE_CLOUD_MODS=0` A/B toggle.
+  - Clean non-freezing exit path (`device.c`, `main.c`, `audio.c`, `cloud_save.c`): hides the game window, mutes and blocks new exit audio streams (`audio_mute_for_exit` / `g_audio_exiting`), serializes Vulkan teardown, and pumps SDL events during a bounded upload wait (`ENGAGE_CLOUD_SHUTDOWN_TIMEOUT_MS`, default `25000` ms; `ENGAGE_CLOUD_SAVE=0` A/B toggle).
+- **Linux packaging & notices**: updated `package_engage.sh` and `build_appimage.sh` to bundle `engage-cloud-save`, `rclone`, and `rclone-LICENSE.txt` into both AppImage and installer `licenses/`, updated `release_kit.py` `SHA256SUMS` to list only the installer tarball and corresponding-sources tarball, and updated `THIRD_PARTY.md`.
+
+**Español**
+
+- **Port de Windows x64 unificado en `main` y FPS 30–120 compartidos**: integra en la rama principal el runtime e instalador para Windows 11 x64 con Vulkan (`Install Engage.exe`, `Play Engage.exe` sin terminal con barra de progreso nativa Win32 en C con porcentaje `engage-progress.exe` + interruptor `ENGAGE_REBUILD_NO_UI=1` y Cobalt marcado por defecto, icono multi-tamaño `engage.ico` + `icon.png` en ventana y barra de tareas, `link_key` desacoplado de `_windows_build_key` para relink incremental rápido sin recompilar los 1.530 archivos C, modos de **30 / 60 / 75 / 90 / 120 FPS** en `F1 → Video → Frame rate` unificados en Linux/Steam Deck y Windows, `open_cobalt_readonly` y `fs_release_mod_handles` / `fs_remap_mod_handles` para alternar mods RomFS en caliente sin bloqueos `Win32 error 5`, fixes de descriptores Maxwell y WSI, CI portable y empaquetado LGPL con `package.py` / `build-kit.ps1`).
+- **Cloud Save multiplataforma con OneDrive (`tools/cloud-save`, `runtime/cloud_save.c`, `menu.mm`)**: sincronización en tu OneDrive personal mediante `rclone` e historial por ancestría entre Linux/Steam Deck y Windows.
+  - Soporta los 13 archivos de guardado de Engage (`Auto`, `Global`, `Temporary` y `Manual0`–`Manual9`).
+  - Respaldo local automático previo en `save/.engage-cloud/backups/` con poda automática conservando los 15 más recientes.
+  - Resolución de conflictos desde **F1 → Cloud Save** (**Keep this device's save** / **Use cloud save**, archivando ramas extra en la nube sin borrarlas) y botón **Disconnect OneDrive**.
+  - Cierre limpio sin congelamientos (`device.c`, `main.c`, `audio.c`, `cloud_save.c`): oculta la ventana, silencia y bloquea nuevos streams de audio al salir (`audio_mute_for_exit` / `g_audio_exiting`), serializa Vulkan y bombea eventos SDL durante una espera acotada (`ENGAGE_CLOUD_SHUTDOWN_TIMEOUT_MS`, `25000` ms por defecto; `ENGAGE_CLOUD_SAVE=0` para desactivar A/B).
+  - Respuesta visual inmediata en el menú (`cloud_save.c`, `menu.mm`, `main.rs`): **Sync now** y **Sync mods & cheats** muestran estado activo (`"Syncing..."`), bloquean pulsaciones duplicadas y muestran el resultado exacto con marca horaria local.
+  - Sincronización bajo demanda de Mods y Cheats (`mods.rs`, `onedrive.rs`, `main.rs`, `cloud_save.c`, `menu.mm`): botón único **Sync mods & cheats** en **F1 → Cloud Save** que compara OneDrive (`mods-v1/library/` y `mods-v1/cheats.txt`) contra `mods/` y `cheats.txt` locales, sube los que falten en la nube, descarga los que falten en local (respetando el prefijo `.` local sin borrar mods), fusiona secciones de `cheats.txt` respaldando hasta 5 copias locales en `.cloud-save/mods-backups/` y respeta el interruptor A/B `ENGAGE_CLOUD_MODS=0`.
+- **Empaquetado Linux y licencias**: actualiza `package_engage.sh` y `build_appimage.sh` para incluir `engage-cloud-save`, `rclone` y `rclone-LICENSE.txt` en el AppImage y `licenses/`, ajusta `SHA256SUMS` en `release_kit.py` (solo paquete del instalador y fuentes correspondientes) y actualiza `THIRD_PARTY.md`.
+
 ## 0.3.11
 
 **English**

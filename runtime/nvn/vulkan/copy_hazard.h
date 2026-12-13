@@ -8,7 +8,11 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 // Dynamic copy quarantine window in frames (default 30 ~= 0.5 s at 60 fps, previously 600 = 10 s).
 // Promoted GPU-copy readback pages keep a longer quarantine (default 120 ~= 2 s) so burst combat animations don't stall again.
 // Override: ENGAGE_COPY_HAZARD_FRAMES=<n>, ENGAGE_COPY_HAZARD_PROMOTE_FRAMES=<n> (30 = match base).
@@ -41,9 +45,15 @@ static CopyHazardPage *copy_hazard_tab;
 static bool copy_hazard_range(uint64_t addr, uint64_t size, uint64_t *p0, uint64_t *p1) {
     if (!size || addr < COPY_HAZARD_BASE || size > COPY_HAZARD_SPAN || addr - COPY_HAZARD_BASE > COPY_HAZARD_SPAN - size) return false;
     if (!copy_hazard_tab) {
+#ifdef _WIN32
+        void *m = VirtualAlloc(NULL, COPY_HAZARD_PAGES * sizeof(CopyHazardPage),
+                               MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!m) return false;
+#else
         void *m = mmap(NULL, COPY_HAZARD_PAGES * sizeof(CopyHazardPage), PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (m == MAP_FAILED) return false;
+#endif
         copy_hazard_tab = m;
     }
     *p0 = (addr - COPY_HAZARD_BASE) >> 12;
@@ -136,6 +146,10 @@ static uint64_t copy_hazard_copy(uint64_t addr, uint64_t size, uint64_t frame) {
 }
 
 static void copy_hazard_reset(void) {
+#ifdef _WIN32
+    if (copy_hazard_tab) VirtualFree(copy_hazard_tab, 0, MEM_RELEASE);
+#else
     if (copy_hazard_tab) munmap(copy_hazard_tab, COPY_HAZARD_PAGES * sizeof(CopyHazardPage));
+#endif
     copy_hazard_tab = NULL;
 }

@@ -5,7 +5,6 @@ SPDX-License-Identifier: MIT
 from __future__ import annotations
 import contextlib
 import ctypes
-import fcntl
 import hashlib
 import json
 import os
@@ -15,6 +14,10 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+if os.name == 'nt':
+    import msvcrt
+else:
+    import fcntl
 
 
 class InstallError(RuntimeError):
@@ -22,6 +25,8 @@ class InstallError(RuntimeError):
 
 
 def sync_dir(path: Path):
+    if os.name == 'nt':
+        return
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
@@ -81,7 +86,7 @@ class Installation:
         if root.is_symlink():
             raise InstallError('The installation folder must not be a symbolic link.')
         self.root = root.resolve()
-        if self.root == Path('/') or self.root == Path.home().resolve():
+        if self.root == Path(self.root.anchor) or self.root == Path.home().resolve():
             raise InstallError('Choose a dedicated Engage installation folder.')
         self.root.mkdir(parents=True, exist_ok=True)
         for name in ('apps', 'Amiibo', 'runtime', '.installer-work', '.recovery'):
@@ -97,13 +102,21 @@ class Installation:
     def lock(self):
         with (self.root / '.install.lock').open('a+b') as f:
             try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as e:
+                if os.name == 'nt':
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as e:
                 raise InstallError('Engage or another installer is already running.') from e
             try:
                 yield f.fileno()
             finally:
-                fcntl.flock(f, fcntl.LOCK_UN)
+                if os.name == 'nt':
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(f, fcntl.LOCK_UN)
 
     def workspace(self):
         token = uuid.uuid4().hex

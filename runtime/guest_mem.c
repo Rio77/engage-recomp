@@ -11,7 +11,9 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/syscall.h>
@@ -364,8 +366,15 @@ static GuestMemStatus probe_readable_pages(uint64_t addr, size_t size) {
 }
 #else
 static GuestMemStatus probe_readable_pages(uint64_t addr, size_t size) {
-    (void)size;
     if (addr < 0x10000ull || addr >= (1ull << 48)) return GMEM_OUT_OF_WINDOW;
+    uint64_t end = addr + size;
+    while (addr < end) {
+        MEMORY_BASIC_INFORMATION region;
+        if (!VirtualQuery((const void *)(uintptr_t)addr, &region, sizeof region) ||
+            region.State != MEM_COMMIT || (region.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+            return GMEM_UNMAPPED;
+        addr = (uintptr_t)region.BaseAddress + region.RegionSize;
+    }
     return GMEM_OK;
 }
 #endif

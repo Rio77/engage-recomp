@@ -95,9 +95,9 @@ class CobaltModlibTests(unittest.TestCase):
             (extracted / 'exefs').mkdir(parents=True)
             main_nso = extracted / 'exefs/main'
             main_nso.write_bytes(_fake_nso(0x8C, text_size=0x600000))
-            gamelib = extracted / 'engagegame.so'
+            gamelib = extracted / engage_build.GAME_LIBRARY
             gamelib.write_bytes(b'\x7fELF')
-            gamelib.with_suffix('.so.id').write_text(engage_build.GAMELIB_ID + '\n')
+            gamelib.with_name(gamelib.name + '.id').write_text(engage_build.GAMELIB_ID + '\n')
 
             mods = root / 'mods'
             (mods / 'Cobalt/atmosphere/contents/0100A6301214E000/exefs').mkdir(parents=True)
@@ -123,23 +123,23 @@ class CobaltModlibTests(unittest.TestCase):
             self.assertIn('Cobalt inline hooks', miss)
             self.assertIn('Cobalt code patches', miss)
 
-            # Populate engagemods.so + manifest + hooks + inline_hooks + cheats
-            modslib = extracted / 'engagemods.so'
+            # Populate the platform's mod library and the build sidecars.
+            modslib = extracted / engage_build.MOD_LIBRARY
             modslib.write_bytes(b'\x7fELF')
-            modslib.with_suffix('.so.id').write_text(engage_build.GAMELIB_ID + '\n')
+            modslib.with_name(modslib.name + '.id').write_text(engage_build.GAMELIB_ID + '\n')
             cbid = modlib_gen._nso_build_id_bytes(cobalt_bytes)
             abid = modlib_gen._nro_build_id_bytes(nro_a)
             zbid = modlib_gen._nro_build_id_bytes(nro_z)
-            modslib.with_suffix('.so.manifest').write_text(json.dumps({
+            modslib.with_name(modslib.name + '.manifest').write_text(json.dumps({
                 'modules': [
                     {'name': 'subsdk9', 'build_id': cbid},
                     {'name': 'liba.nro', 'build_id': abid},
                     {'name': 'libzip.nro', 'build_id': zbid},
                 ]
             }))
-            gamelib.with_suffix('.so.hooks').write_text('0040bc00\nindirect 00100000\n')
-            gamelib.with_suffix('.so.inline_hooks').write_text('00200004\n')
-            gamelib.with_suffix('.so.cheats').write_text('00300000 52800020\n')
+            gamelib.with_name(gamelib.name + '.hooks').write_text('0040bc00\nindirect 00100000\n')
+            gamelib.with_name(gamelib.name + '.inline_hooks').write_text('00200004\n')
+            gamelib.with_name(gamelib.name + '.cheats').write_text('00300000 52800020\n')
 
             miss2 = engage_build.missing_code_patches(gamelib, main_nso, None, mods, cobalt_needs=needs)
             self.assertEqual(miss2, [])

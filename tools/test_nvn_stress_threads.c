@@ -14,6 +14,9 @@ void rt_fatal_trace(void) { abort(); }
 void backend_init(void) {}
 void backend_execute(uint64_t handle) { (void)handle; }
 void backend_present(NvnTexture *tex) { (void)tex; }
+void engage_timing_apply(Cpu *cpu) { (void)cpu; }
+void engage_present_pace(void) {}
+int renderer_wait_seq_timeout(uint64_t seq, uint64_t ns) { (void)seq; (void)ns; return 0; }
 void backend_texture_destroyed(NvnTexture *tex) { if (tex) tex->backend = NULL; }
 void backend_pool_written(uint64_t addr, uint64_t size) { (void)addr; (void)size; }
 uint64_t renderer_fence_seq(void) { return 1; }

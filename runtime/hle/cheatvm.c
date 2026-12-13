@@ -469,6 +469,8 @@ bool cheatvm_settings_load(const char *key, const char *val) {
         for (int i = 0; i < g_ncheats; i++)
             if (!strcmp(g_cheats[i].key, key + 6)) g_cheats[i].on = true;
     } else if (g_npending < MAX_CHEATS) {
+        for (int i = 0; i < g_npending; i++)
+            if (!strcmp(g_pending[i], key + 6)) return true;
         snprintf(g_pending[g_npending++], sizeof g_pending[0], "%s", key + 6);
     }
     return true;

@@ -4,7 +4,6 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 import argparse
 import ctypes
-import fcntl
 import hashlib
 import json
 import os
@@ -24,12 +23,14 @@ import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+if os.name != 'nt':
+    import fcntl
 from engage_build import (GAMELIB_ID, build, build_modlib, compiled_hooks, has_cobalt_mod,
                           missing_code_patches, reusable_gamelib, save_incremental_cache)
 from install_core import Installation, atomic_json, digest, sync_dir
 from processes import stop_session
 
-VERSION = '0.3.11'
+VERSION = '0.3.12'
 BUNDLE = Path(__file__).resolve().parents[2] / 'bin'
 ES = os.environ.get('LANG', '').startswith('es')
 SHADER_CACHE_RESERVE = 512 * 1024**2
@@ -361,6 +362,9 @@ _FICLONE = 0x40049409
 
 
 def _fast_copy_file(src: Path, dst: Path):
+    if os.name == 'nt':
+        shutil.copyfile(src, dst)
+        return
     try:
         sfd = os.open(src, os.O_RDONLY)
         try:

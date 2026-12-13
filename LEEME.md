@@ -1,10 +1,21 @@
-# Engage Recomp 0.3.11
+# Engage Recomp 0.3.12
 
-Port nativo experimental de Fire Emblem Engage 2.0.0 para Linux y Steam Deck.
+Port nativo experimental de Fire Emblem Engage 2.0.0 para Linux/Steam Deck y Windows x64.
 Necesitás tus propios archivos **ExeFS y RomFS del juego base con la actualización
 2.0.0 aplicada**. El instalador no descarga ni incluye el juego.
 
-## Novedades en 0.3.11
+## Novedades en 0.3.12
+
+- **Soporte unificado para Windows x64:** integra en la rama principal el paquete nativo de Windows 11 x64 con Vulkan (`Engage-Recomp-0.3.12-windows-x64.zip`, `Install Engage.exe` con Cobalt marcado por defecto si falta, `Play Engage.exe` sin terminal con barra de progreso nativa en C con porcentaje `engage-progress.exe`, relinks incrementales rápidos al actualizar el runtime, icono multi-tamaño en ventana y barra de tareas, límites de **30 / 60 / 75 / 90 / 120 FPS** compartidos entre Linux/Steam Deck y Windows, fixes Maxwell/WSI y desbloqueo de handles RomFS + ZIPs de Cobalt al alternar mods en Windows).
+- **Cloud Save multiplataforma entre Steam Deck y Windows (OneDrive):** disponible en **F1 → Cloud Save** usando tu propia cuenta personal de OneDrive (`rclone` + historial por ancestría sin depender del reloj del sistema).
+  - Cubre las **13 ranuras de Fire Emblem Engage** (`Auto`, `Global`, `Temporary` y `Manual0`–`Manual9`).
+  - Respaldo automático local antes de descargar o restaurar (conservando los **15 respaldos** más recientes en `save/.engage-cloud/backups/`).
+  - Resolución guiada de conflictos desde **F1 → Cloud Save** (`Keep this device's save` / `Use cloud save`) y botón **Disconnect OneDrive** para desvincular o cambiar de cuenta.
+  - Botón **Sync now** y acciones con indicador visual activo y resumen con hora exacta dentro del menú (`F1 → Cloud Save`).
+  - **Sincronización bajo demanda de mods y cheats (`F1 → Cloud Save → Sync mods & cheats`):** compara `mods/` y `cheats.txt` con OneDrive al presionar el botón, sube los que faltan en la nube, descarga los que faltan en este equipo (conservando tu estado local activo/desactivado con `.` sin borrar nada local) y fusiona secciones de `cheats.txt` respaldando antes en `.cloud-save/mods-backups/` (`ENGAGE_CLOUD_MODS=0` para desactivar A/B).
+  - Cierre limpio sin congelar ni cortar abruptamente el proceso: oculta la ventana y silencia el audio al instante, mantiene vivo el bucle SDL mientras sube la partida con un límite acotado (`ENGAGE_CLOUD_SHUTDOWN_TIMEOUT_MS`, 25 s por defecto) y permite desactivarlo con `ENGAGE_CLOUD_SAVE=0`.
+
+### Anterior (0.3.11)
 
 - **Actualización automática sin volver a copiar el juego:** al ejecutar el instalador sobre una carpeta existente de Engage Recomp, detecta automáticamente la instalación previa y actualiza en el lugar, sin pedir de nuevo tus carpetas ExeFS/RomFS ni volver a copiar ~17 GiB de archivos.
 - **Detección inteligente de DLC:** durante una actualización automática, el instalador revisa qué DLC oficiales de Fire Emblem Engage ya están instalados (`0100A6301214F001` Pase de Expansión Oleadas 1–4 y `0100A6301214F002` Set de la Orden de Héroes); si ya tenés todos, omite la pregunta directamente, y solo ofrece instalar nuevos si falta alguno (fusionándolos en `extracted/dlc/` sin tocar los archivos existentes).
@@ -45,7 +56,7 @@ Necesitás tus propios archivos **ExeFS y RomFS del juego base con la actualizac
 3. Esperá la generación, la compilación local y la preparación de shaders.
    El detalle queda en `installation.log`. No requiere Podman ni instalar paquetes en SteamOS.
 4. Añadí `Engage-Recomp.desktop` (o `Engage-Recomp.sh`), dentro de la instalación, como juego externo a Steam
-   (con `.desktop` se registra directamente como **Fire Emblem: Engage Recomp**). **No actives Proton**. Elegí 30 o 60 FPS mientras jugás desde
+   (con `.desktop` se registra directamente como **Fire Emblem: Engage Recomp**). **No actives Proton**. Elegí 30, 60, 75, 90 o 120 FPS mientras jugás desde
    **F1 → Video → Frame rate**. La elección se conserva al cerrar.
 
 La AppImage también se puede ejecutar directamente, dándole permiso de ejecución.
@@ -69,6 +80,21 @@ de código para la 2.0.0 (`.ips` de Atmosphere, `.pchtxt` de IPSwitch) y mods de
 `~/Games/Engage-Recomp/cheats.txt` (formato Atmosphere). **F1 → Cheats & Mods** y
 **F1 → Cobalt** permiten activarlos, desactivarlos y recompilar incrementalmente.
 Detalles en [docs/MODS.md](docs/MODS.md).
+
+**Cloud Save en la nube (OneDrive):** activalo desde **F1 → Cloud Save** para sincronizar
+`Auto`, `Global`, `Temporary` y `Manual0`–`Manual9` (y el botón **Sync mods & cheats** bajo demanda
+para `mods/` y `cheats.txt`) entre Steam Deck y Windows con tu
+cuenta personal de OneDrive. En Steam Deck conviene vincular la cuenta por primera vez
+en **Modo Escritorio** para que se abra el navegador. Si jugaste sin conexión en ambos
+equipos, se conservan las dos copias y podés elegir **Keep this device's save** o
+**Use cloud save** desde el mismo menú (también podés usar **Restore latest backup**,
+**Disconnect OneDrive**, o desactivar la función con `ENGAGE_CLOUD_SAVE=0`).
+
+## Instalación en Windows x64
+
+1. Descargá y extraé `Engage-Recomp-0.3.12-windows-x64.zip` en una carpeta temporal.
+2. Abrí `Install Engage.exe`, elegí tu carpeta de instalación y tus carpetas `exefs` y `romfs` completas de la `2.0.0` (en actualizaciones dejá `ExeFS` y `RomFS` vacíos para conservar partidas, mods y archivos del juego).
+3. Abrí `Play Engage.exe` (o el acceso directo **Engage Recomp** del escritorio) para generar/recompilar bibliotecas y jugar. Consultá [docs/BUILD-windows.md](docs/BUILD-windows.md) para más detalles.
 
 ## Estado y licencias
 

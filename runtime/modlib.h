@@ -6,7 +6,11 @@
 
 #include "cpu.h"
 
+#ifdef _WIN32
+#define MODLIB_NAME "engagemods.dll"
+#else
 #define MODLIB_NAME "engagemods.so"
+#endif
 #define MODLIB_ABI 1
 #define MODLIB_ENTRY "lasmods_tables"
 

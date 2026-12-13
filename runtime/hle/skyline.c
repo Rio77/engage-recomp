@@ -7,6 +7,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "../gamelib.h"
 #include "../paths.h"
@@ -136,7 +139,11 @@ void skyline_flush_needs(void) {
         fprintf(f, "patch %llx %08x\n", (unsigned long long)recorded_patches[i].off, recorded_patches[i].word);
     pthread_mutex_unlock(&lock);
     fclose(f);
-    rename(tmp, dst);
+#ifdef _WIN32
+    if (!MoveFileExA(tmp, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) remove(tmp);
+#else
+    if (rename(tmp, dst) != 0) remove(tmp);
+#endif
 }
 
 static void record_patch_word(uint64_t off, uint32_t word) {
@@ -419,12 +426,21 @@ static bool cobalt_is_audio_spam(const char *p, int n) {
            (n >= 14 && !memcmp(p, "[SoundManager]", 14));
 }
 
+static bool cobalt_plugins_ready(const char *message, int length) {
+    static const char marker[] = "Finished loading all plugins";
+    const int marker_length = sizeof marker - 1;
+    for (int i = 0; i <= length - marker_length; ++i) {
+        if (!memcmp(message + i, marker, marker_length)) return true;
+    }
+    return false;
+}
+
 void hle_skyline_tcp_send_raw(Cpu *c) {  // (const void *data, u64 size): Cobalt's println!
     int n = (int)(c->x[1] > 4096 ? 4096 : c->x[1]);
     const char *p = (const char *)(uintptr_t)c->x[0];
     if (!cobalt_quiet_audio_log() || !cobalt_is_audio_spam(p, n))
         LOG("[cobalt] %.*s%s", n, p, (n && p[n - 1] == '\n') ? "" : "\n");
-    if (n >= 28 && memmem(p, (size_t)n, "Finished loading all plugins", 28)) {
+    if (p && cobalt_plugins_ready(p, n)) {
         g_plugins_loaded = true;
         skyline_flush_needs();
         const char *probe = getenv("ENGAGE_COBALT_PROBE");

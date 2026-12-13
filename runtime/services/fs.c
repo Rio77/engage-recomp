@@ -1,4 +1,5 @@
 // fsp-srv: RomFS as a raw storage image, save data and SD card backed by host directories.
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -7,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef _WIN32
+#include <io.h>
 #include <windows.h>
 #undef IN   // (windows.h's empty parameter markers; ipc.h defines its own)
 #undef OUT
@@ -22,6 +24,7 @@
 #include "../hle/cobalt.h"
 #include "../hle/modpatch.h"
 #include "../paths.h"
+#include "../cloud_save.h"
 
 #define FS_PATH_NOT_FOUND MAKE_RESULT(2, 1)
 #define FS_PATH_EXISTS MAKE_RESULT(2, 2)
@@ -29,6 +32,28 @@
 #define FS_NOT_EMPTY MAKE_RESULT(2, 8)
 
 const char *g_save_dir = "save";
+
+#ifdef _WIN32
+// Cobalt keeps mod archives open. F1 can rename an archive for the next boot
+// while the current session continues reading through its existing handle.
+static int open_cobalt_readonly(const char *path) {
+    wchar_t wide[2100];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 2100)) {
+        errno = EINVAL;
+        return -1;
+    }
+    HANDLE file = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        errno = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ENOENT : EACCES;
+        return -1;
+    }
+    int fd = _open_osfhandle((intptr_t)file, O_RDONLY | O_BINARY);
+    if (fd < 0) CloseHandle(file);
+    return fd;
+}
+#endif
 
 // ------------------------------------------------------------------ the base RomFS image
 // The game reads its data as one raw RomFS image. It's served from the player's romfs/ folder: the header and tables
@@ -62,7 +87,7 @@ static int base_acquire_fd(int i, int *out_fd) {
             slot = k;
         }
     }
-    int fd = open(g_base.files[i].path, O_RDONLY);
+    int fd = romfs_open_source(g_base.files[i].path);
     if (fd <= 0) {
         *out_fd = fd;
         return -1;
@@ -184,6 +209,7 @@ static Patch patches[8];
 static int npatches;
 static Overlay *ov;
 static int ov_n, ov_cap;
+static pthread_mutex_t g_ov_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *ov_meta;
 static uint64_t ov_meta_off, ov_meta_size, ov_end;
 // Lets the runtime see which game files are being streamed (e.g. which level is loading).
@@ -195,14 +221,17 @@ static bool rom_indexed;  // (per boot: the mods / seed may have changed; the ba
 
 // Reboot: the next seed builds its own index / overlay when the game opens the RomFS again.
 RT_ON_RESET(fs_reset) {
+    pthread_mutex_lock(&g_ov_lock);
     for (int i = 0; i < ov_n; i++) {
         if (ov[i].fd >= 0) close(ov[i].fd);
         free(ov[i].path);
     }
+    free(ov);
+    ov = NULL, ov_n = ov_cap = 0;
+    pthread_mutex_unlock(&g_ov_lock);
     for (int i = 0; i < npatches; i++) free(patches[i].data);  // (ov_meta and the extended table are among these)
     for (int i = 0; i < rom_nfiles; i++) free(rom_files[i].path);
-    free(ov), free(rom_files);
-    ov = NULL, ov_n = ov_cap = 0;
+    free(rom_files);
     ov_meta = NULL, ov_meta_off = ov_meta_size = ov_end = 0;
     npatches = 0;
     rom_files = NULL, rom_nfiles = 0, rom_data_off = 0;
@@ -456,16 +485,81 @@ static void rom_index(void) {
     LOG("[fs] romfs index: %d files\n", rom_nfiles);
 }
 
+static size_t trimmed_dir_len(const char *dir) {
+    size_t n = dir ? strlen(dir) : 0;
+    while (n > 0 && (dir[n - 1] == '/' || dir[n - 1] == '\\')) n--;
+    return n;
+}
+
+static bool path_under_dir(const char *path, const char *dir, const char **rest) {
+    if (!path || !dir) return false;
+    size_t dlen = trimmed_dir_len(dir);
+    if (!dlen || strlen(path) < dlen) return false;
+    for (size_t i = 0; i < dlen; i++) {
+        char a = path[i], b = dir[i];
+#ifdef _WIN32
+        if (a == '\\') a = '/';
+        if (b == '\\') b = '/';
+        a = (char)tolower((unsigned char)a);
+        b = (char)tolower((unsigned char)b);
+#endif
+        if (a != b) return false;
+    }
+    if (path[dlen] != '/' && path[dlen] != '\\' && path[dlen] != '\0') return false;
+    *rest = path + dlen;
+    return true;
+}
+
+void fs_release_mod_handles(const char *mod_dir) {
+    pthread_mutex_lock(&g_ov_lock);
+    for (int i = 0; i < ov_n; i++) {
+        const char *rest = NULL;
+        if (ov[i].fd >= 0 && ov[i].path && path_under_dir(ov[i].path, mod_dir, &rest)) {
+            close(ov[i].fd);
+            ov[i].fd = -1;
+        }
+    }
+    pthread_mutex_unlock(&g_ov_lock);
+}
+
+void fs_remap_mod_handles(const char *old_dir, const char *new_dir) {
+    size_t nlen = trimmed_dir_len(new_dir);
+    if (!nlen) return;
+    pthread_mutex_lock(&g_ov_lock);
+    for (int i = 0; i < ov_n; i++) {
+        const char *rest = NULL;
+        if (!ov[i].path || !path_under_dir(ov[i].path, old_dir, &rest)) continue;
+        size_t rlen = strlen(rest);
+        char *updated = malloc(nlen + rlen + 1);
+        if (!updated) continue;
+        memcpy(updated, new_dir, nlen);
+        memcpy(updated + nlen, rest, rlen + 1);
+        free(ov[i].path);
+        ov[i].path = updated;
+    }
+    pthread_mutex_unlock(&g_ov_lock);
+}
+
 // Virtual RomFS image read: original bytes, with the patched file table and appended replacement files.
 static ssize_t romfs_read(uint8_t *dst, uint64_t size, uint64_t off) {
-    if (!ov_n) return base_pread(dst, size, off);
+    pthread_mutex_lock(&g_ov_lock);
+    bool has_ov = ov_n > 0;
+    uint64_t ov_first = has_ov ? ov[0].start : 0;
+    pthread_mutex_unlock(&g_ov_lock);
+    if (!has_ov) return base_pread(dst, size, off);
     uint64_t done = 0;
     while (done < size) {
         uint64_t o = off + done, n = size - done;
-        if (o >= ov[0].start) {  // appended region
+        if (o >= ov_first) {  // appended region
+            pthread_mutex_lock(&g_ov_lock);
             int i = 0;
             while (i < ov_n && !(o >= ov[i].start && o < ov[i].start + ((ov[i].size + 0xF) & ~0xFull))) i++;
-            if (i == ov_n) { memset(dst + done, 0, n); done += n; break; }
+            if (i == ov_n) {
+                pthread_mutex_unlock(&g_ov_lock);
+                memset(dst + done, 0, n);
+                done += n;
+                break;
+            }
             uint64_t in = o - ov[i].start, avail = ((ov[i].size + 0xF) & ~0xFull) - in;
             if (n > avail) n = avail;
             ssize_t r;
@@ -474,15 +568,22 @@ static ssize_t romfs_read(uint8_t *dst, uint64_t size, uint64_t off) {
                 memcpy(dst + done, ov[i].mem + in, (size_t)r);
             } else {
                 if (ov[i].fd < 0) {  // (first read of a replaced / added file: logged once)
+#ifdef _WIN32
+                    ov[i].fd = open_cobalt_readonly(ov[i].path);
+#else
                     ov[i].fd = open(ov[i].path, O_RDONLY);
+#endif
                     LOG("[fs] romfs: reading %s\n", ov[i].path);
                 }
-                r = in < ov[i].size ? pread(ov[i].fd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, (off_t)in) : 0;
+                r = (ov[i].fd >= 0 && in < ov[i].size)
+                        ? pread(ov[i].fd, dst + done, n < ov[i].size - in ? n : ov[i].size - in, (off_t)in)
+                        : 0;
             }
+            pthread_mutex_unlock(&g_ov_lock);
             if (r < 0) r = 0;
             if ((uint64_t)r < n) memset(dst + done + r, 0, n - r);
         } else {
-            if (o + n > ov[0].start) n = ov[0].start - o;
+            if (o + n > ov_first) n = ov_first - o;
             ssize_t r = base_pread(dst + done, n, o);
             if (r < 0) r = 0;
             if ((uint64_t)r < n) memset(dst + done + r, 0, n - r);
@@ -612,6 +713,7 @@ static bool pending_of(HostFs *fs, const char *p, bool create, char *out, size_t
 }
 
 static void commit(HostFs *fs) {
+    bool save_committed = false;
     for (int i = 0; i < fs->npending; i++) {
         char tmp[1100];
         snprintf(tmp, sizeof tmp, "%s.pending", fs->pending[i]);
@@ -624,9 +726,14 @@ static void commit(HostFs *fs) {
             LOG("[save] commit %s failed (%d)\n", fs->pending[i], errno);
 #endif
         }
-        else { LOG("[save] committed %s\n", fs->pending[i]); sync_dir_of(fs->pending[i]); }
+        else {
+            LOG("[save] committed %s\n", fs->pending[i]);
+            sync_dir_of(fs->pending[i]);
+            save_committed = true;
+        }
     }
     fs->npending = 0;
+    if (fs->journaled && save_committed) cloud_save_committed();
 }
 typedef struct { DIR *d; char path[1024]; int mode; } HostDir;
 
@@ -806,7 +913,13 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         char work[2100];
         struct stat sb;
         if (!stat(p, &sb) && pending_of(fs, p, (mode & 2) != 0, work, sizeof work)) snprintf(p, sizeof p, "%s", work);
-        int fd = open(p, (mode & 2) ? O_RDWR : O_RDONLY);
+        int fd;
+#ifdef _WIN32
+        if (!(mode & 2) && !fs->journaled && cobalt_is_loaded())
+            fd = open_cobalt_readonly(p);
+        else
+#endif
+            fd = open(p, (mode & 2) ? O_RDWR : O_RDONLY);
         if (fd < 0) { resp->result = errno_result(); break; }
         HostFile *f = calloc(1, sizeof *f);
         f->fd = fd;
