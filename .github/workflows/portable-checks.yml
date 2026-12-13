@@ -54,7 +54,7 @@ jobs:
         run: |
           $env:Path = (Join-Path $env:MSYS2_LOCATION 'ucrt64/bin') + ';' + $env:Path
           @'
-          import ctypes, os, re, shutil, subprocess
+          import os, re, shutil, subprocess
           from pathlib import Path
 
           build_dir = Path("build/windows").resolve()
@@ -76,16 +76,20 @@ jobs:
                       if line.startswith("The ") or line.startswith("There is"):
                           cur = None
                           continue
-                      m2 = re.match(r"^\s+[0-9a-fA-F]+\s+\d+\s+(\S+)", line)
+                      m2 = re.match(r"^\s+[0-9a-fA-F]+\s+(?:<none>|[0-9a-fA-F]+)\s+(\S+)", line)
                       if m2:
                           imports[cur].append(m2.group(1))
-              return imports
+              return imports, out
 
           def parse_exports(path):
               out = subprocess.check_output([str(objdump), "-p", str(path)], text=True, errors="replace")
               exports = set()
+              forwarders = {}
               in_names = False
               for line in out.splitlines():
+                  mf = re.search(r"Forwarder RVA -- (\S+)", line)
+                  if mf:
+                      forwarders[mf.group(1)] = True
                   if "[Ordinal/Name Pointer] Table" in line:
                       in_names = True
                       continue
@@ -99,13 +103,14 @@ jobs:
 
           seen = set()
           queue = [build_dir / "engage-recomp.exe"]
-          order = []
           imp_map = {}
+          sample_out = ""
           copied = 0
           while queue:
               binary = queue.pop(0)
-              order.append(binary)
-              imps = parse_imports(binary)
+              imps, raw = parse_imports(binary)
+              if not sample_out:
+                  sample_out = raw
               imp_map[binary] = imps
               for name in imps:
                   key = name.lower()
@@ -124,6 +129,7 @@ jobs:
           print(f"Staged {copied} UCRT64 runtime DLLs into {build_dir}")
 
           exp_cache = {}
+          checked_imports = 0
           missing_count = 0
           for binary, imps in imp_map.items():
               for dll_name, syms in imps.items():
@@ -138,20 +144,15 @@ jobs:
                       exp_cache[resolved] = parse_exports(resolved)
                   exps = exp_cache[resolved]
                   for sym in syms:
+                      checked_imports += 1
                       if sym not in exps:
                           print(f"MISSING ENTRYPOINT: {binary.name} imports '{sym}' from {dll_name} (resolved: {resolved})")
                           missing_count += 1
-          print(f"PE import/export check complete: {missing_count} missing entrypoints found")
-
-          k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-          k32.SetDllDirectoryW(str(build_dir))
-          k32.LoadLibraryW.argtypes = [ctypes.c_wchar_p]
-          k32.LoadLibraryW.restype = ctypes.c_void_p
-          for binary in reversed(order[1:]):
-              h = k32.LoadLibraryW(str(binary))
-              if not h:
-                  err = ctypes.get_last_error()
-                  print(f"LoadLibraryW FAILED for {binary.name}: Win32 error {err}")
-                  break
-          '@ | python -
+          print(f"PE check complete: {len(imp_map)} binaries, {checked_imports} imports checked, {missing_count} missing entrypoints")
+          if checked_imports == 0:
+              idx = sample_out.find("DLL Name:")
+              print("Sample objdump import section:\n" + sample_out[idx:idx+800])
+          '@ | python -u -
+          $probe = Start-Process -FilePath build/windows/engage-recomp.exe -ArgumentList '--check-libraries', 'build/windows' -NoNewWindow -Wait -PassThru
+          Write-Host ("Direct probe exit: {0} (0x{1:X8})" -f $probe.ExitCode, ($probe.ExitCode -band 0xFFFFFFFFL))
           tools/tests/test_windows_libraries.ps1 -Build build/windows -Zig build/zig/zig.exe
