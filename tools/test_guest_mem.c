@@ -100,6 +100,12 @@ int main(void) {
     assert(guest_mem_validate_range(base + 0x1000, 16, 8, GMEM_PERM_R) == GMEM_UNMAPPED);
 
     // Concurrent seqlock stress
+    // Concurrent seqlock stress: publish initial RW state before starting readers
+    GuestRegion init_regs[2] = {
+        {base, 4096, 5, GMEM_PERM_RW},
+        {base + 8192, 4096, 5, GMEM_PERM_RW},
+    };
+    guest_mem_test_set_regions(init_regs, 2, base, base + 16384);
     atomic_store(&g_stop, 0);
     pthread_t w, r1, r2;
     assert(pthread_create(&w, NULL, writer_thread, arena) == 0);
