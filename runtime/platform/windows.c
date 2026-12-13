@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include <shellapi.h>
 #include <timeapi.h>
 #include <io.h>
@@ -57,6 +58,8 @@ static bool under_wine(void) {
 }
 
 bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
+    const wchar_t *cmdline = GetCommandLineW();
+    if (cmdline && wcsstr(cmdline, L"--check-libraries")) return true;
     bool wine = under_wine(), off = getenv("LARECOMP_NO_WRITE_WATCH") != NULL;
     // (no log line here: this runs before the log file is open. The renderer logs "[vk] no page write tracking".)
     void *p = wine || off ? NULL : VirtualAlloc((void *)(uintptr_t)lo, hi - lo, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE);

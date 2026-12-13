@@ -6,8 +6,8 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - run: python -m pip install capstone==5.0.9 unicorn==2.1.4 lz4==4.4.5
@@ -19,9 +19,9 @@ jobs:
     runs-on: windows-2025
     steps:
       - run: git config --global core.autocrlf input
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: cargo test --locked --manifest-path tools/cloud-save/Cargo.toml
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - uses: msys2/setup-msys2@v2
@@ -37,12 +37,13 @@ jobs:
             mingw-w64-ucrt-x86_64-vulkan-devel
             mingw-w64-ucrt-x86_64-vulkan-memory-allocator
             mingw-w64-ucrt-x86_64-shaderc
+            mingw-w64-ucrt-x86_64-curl
             mingw-w64-ucrt-x86_64-ffmpeg
       - shell: msys2 {0}
         run: |
           set -e
           make -j4 B=build/windows build/windows/engage-recomp.exe
-          make -j4 B=build/windows test-nvn test-guest-abi test-settings test-nfp test-maxwell-depth-equal test-cobalt test-skyline
+          make -j1 B=build/windows test-nvn test-guest-abi test-settings test-nfp test-maxwell-depth-equal test-cobalt test-skyline
           bash tools/fetch_zig.sh
       - run: python -m pip install capstone==5.0.9 unicorn==2.1.4 lz4==4.4.5
       - run: |
@@ -53,4 +54,31 @@ jobs:
           MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         run: |
           $env:Path = (Join-Path $env:MSYS2_LOCATION 'ucrt64/bin') + ';' + $env:Path
+          @'
+          import os, re, shutil, subprocess
+          from pathlib import Path
+
+          build_dir = Path("build/windows")
+          ucrt_bin = Path(os.environ["MSYS2_LOCATION"]) / "ucrt64" / "bin"
+          objdump = ucrt_bin / "objdump.exe"
+          seen = set()
+          queue = [build_dir / "engage-recomp.exe"]
+          copied = 0
+          while queue:
+              binary = queue.pop(0)
+              out = subprocess.check_output([str(objdump), "-p", str(binary)], text=True, errors="replace")
+              for name in re.findall(r"DLL Name:\s+(\S+)", out):
+                  key = name.lower()
+                  if key in seen:
+                      continue
+                  seen.add(key)
+                  src = ucrt_bin / name
+                  if src.is_file():
+                      dst = build_dir / name
+                      if not dst.exists():
+                          shutil.copy2(src, dst)
+                          copied += 1
+                      queue.append(dst)
+          print(f"Staged {copied} UCRT64 runtime DLLs into {build_dir}")
+          '@ | python -u -
           tools/tests/test_windows_libraries.ps1 -Build build/windows -Zig build/zig/zig.exe

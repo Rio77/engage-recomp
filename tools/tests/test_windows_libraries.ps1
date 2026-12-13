@@ -38,7 +38,8 @@ function Test-Fixture([int] $ExpectedExit) {
     $process = Start-Process @launch
     Get-Content -LiteralPath $log
     if ($process.ExitCode -ne $ExpectedExit) {
-        throw "Expected runtime exit $ExpectedExit, got $($process.ExitCode)"
+        $hex = ('0x{0:X8}' -f ($process.ExitCode -band 0xFFFFFFFFL))
+        throw "Expected runtime exit $ExpectedExit, got $($process.ExitCode) ($hex)"
     }
 }
 
