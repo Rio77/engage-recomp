@@ -37,6 +37,7 @@ jobs:
             mingw-w64-ucrt-x86_64-vulkan-devel
             mingw-w64-ucrt-x86_64-vulkan-memory-allocator
             mingw-w64-ucrt-x86_64-shaderc
+            mingw-w64-ucrt-x86_64-curl
             mingw-w64-ucrt-x86_64-ffmpeg
       - shell: msys2 {0}
         run: |
@@ -57,102 +58,27 @@ jobs:
           import os, re, shutil, subprocess
           from pathlib import Path
 
-          build_dir = Path("build/windows").resolve()
+          build_dir = Path("build/windows")
           ucrt_bin = Path(os.environ["MSYS2_LOCATION"]) / "ucrt64" / "bin"
-          sys32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
           objdump = ucrt_bin / "objdump.exe"
-
-          def parse_imports(path):
-              out = subprocess.check_output([str(objdump), "-p", str(path)], text=True, errors="replace")
-              imports = {}
-              cur = None
-              for line in out.splitlines():
-                  m = re.match(r"\s*DLL Name:\s+(\S+)", line)
-                  if m:
-                      cur = m.group(1)
-                      imports.setdefault(cur, [])
-                      continue
-                  if cur:
-                      if line.startswith("The ") or line.startswith("There is"):
-                          cur = None
-                          continue
-                      m2 = re.match(r"^\s+[0-9a-fA-F]+\s+(?:<none>|[0-9a-fA-F]+)\s+(\S+)", line)
-                      if m2:
-                          imports[cur].append(m2.group(1))
-              return imports, out
-
-          def parse_exports(path):
-              out = subprocess.check_output([str(objdump), "-p", str(path)], text=True, errors="replace")
-              exports = set()
-              forwarders = {}
-              in_names = False
-              for line in out.splitlines():
-                  mf = re.search(r"Forwarder RVA -- (\S+)", line)
-                  if mf:
-                      forwarders[mf.group(1)] = True
-                  if "[Ordinal/Name Pointer] Table" in line:
-                      in_names = True
-                      continue
-                  if in_names:
-                      m = re.match(r"^\s*\[\s*\d+\]\s+(\S+)", line)
-                      if m:
-                          exports.add(m.group(1))
-                      elif not line.strip() or line.startswith("There is") or line.startswith("The "):
-                          in_names = False
-              return exports
-
           seen = set()
           queue = [build_dir / "engage-recomp.exe"]
-          imp_map = {}
-          sample_out = ""
           copied = 0
           while queue:
               binary = queue.pop(0)
-              imps, raw = parse_imports(binary)
-              if not sample_out:
-                  sample_out = raw
-              imp_map[binary] = imps
-              for name in imps:
+              out = subprocess.check_output([str(objdump), "-p", str(binary)], text=True, errors="replace")
+              for name in re.findall(r"DLL Name:\s+(\S+)", out):
                   key = name.lower()
                   if key in seen:
                       continue
                   seen.add(key)
                   src = ucrt_bin / name
                   if src.is_file():
-                      if (sys32 / name).is_file():
-                          print(f"Staging UCRT64 DLL over System32: {name}")
                       dst = build_dir / name
                       if not dst.exists():
                           shutil.copy2(src, dst)
                           copied += 1
                       queue.append(dst)
           print(f"Staged {copied} UCRT64 runtime DLLs into {build_dir}")
-
-          exp_cache = {}
-          checked_imports = 0
-          missing_count = 0
-          for binary, imps in imp_map.items():
-              for dll_name, syms in imps.items():
-                  low = dll_name.lower()
-                  if low.startswith(("api-ms-win-", "ext-ms-win-")):
-                      continue
-                  resolved = (build_dir / dll_name) if (build_dir / dll_name).is_file() else (sys32 / dll_name)
-                  if not resolved.is_file():
-                      print(f"UNRESOLVED DLL: {binary.name} -> {dll_name}")
-                      continue
-                  if resolved not in exp_cache:
-                      exp_cache[resolved] = parse_exports(resolved)
-                  exps = exp_cache[resolved]
-                  for sym in syms:
-                      checked_imports += 1
-                      if sym not in exps:
-                          print(f"MISSING ENTRYPOINT: {binary.name} imports '{sym}' from {dll_name} (resolved: {resolved})")
-                          missing_count += 1
-          print(f"PE check complete: {len(imp_map)} binaries, {checked_imports} imports checked, {missing_count} missing entrypoints")
-          if checked_imports == 0:
-              idx = sample_out.find("DLL Name:")
-              print("Sample objdump import section:\n" + sample_out[idx:idx+800])
           '@ | python -u -
-          $probe = Start-Process -FilePath build/windows/engage-recomp.exe -ArgumentList '--check-libraries', 'build/windows' -NoNewWindow -Wait -PassThru
-          Write-Host ("Direct probe exit: {0} (0x{1:X8})" -f $probe.ExitCode, ($probe.ExitCode -band 0xFFFFFFFFL))
           tools/tests/test_windows_libraries.ps1 -Build build/windows -Zig build/zig/zig.exe
