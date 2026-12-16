@@ -2,6 +2,13 @@
   <img src="docs/icon/engage.png" alt="Logo" width="300">
 </p>
 
+<p align="center">
+  <a href="https://ko-fi.com/C0C81CJ3BJ">
+    <img src="https://img.shields.io/badge/♥%20Ko--fi-Support%20me-5667f1?style=flat"
+         alt="Support me on Ko-fi">
+  </a>
+</p>
+
 # Engage Recomp
 
 Experimental native Linux and Windows x64 recompilation of **Fire Emblem Engage 2.0.0**, aimed
