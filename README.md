@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://ko-fi.com/C0C81CJ3BJ">
-    <img src="https://img.shields.io/badge/♥%20Ko--fi-Support%20me-5667f1?style=flat"
+    <img src="https://img.shields.io/badge/♥%20Ko--fi-Support%20project-5667f1?style=flat"
          alt="Support me on Ko-fi">
   </a>
 </p>
