@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="docs/steam-art/logo.png" alt="Fire Emblem Engage Recomp" width="460">
+  <img src="docs/steam-art/icon.png" alt="Fire Emblem Engage Recomp" width="380">
+</p>
+<p align="center">
+  <img src="docs/steam-art/logo.png" alt="Fire Emblem Engage Recomp" width="320">
 </p>
 
 <p align="center">
