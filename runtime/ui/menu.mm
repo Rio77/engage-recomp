@@ -11,17 +11,25 @@
 #include <atomic>
 #include <string>
 #include <vector>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 #include "imgui.h"
 #include "option_rows.h"
 #include "imgui_internal.h"  // (NavCursorVisible)
 #include "osk.h"
 #include "theme.h"
+#include "ui_i18n.h"
+#include "update_check.h"
 #include "../hle/cheatvm.h"
 #include "../cloud_save.h"
 #include "../hle/cobalt.h"
 #include "../hle/modpatch.h"
 #include "../hle/skyline.h"
+#include "../platform.h"
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -473,16 +481,138 @@ extern "C" int input_pad_family(void);  // runtime/hle/input.c
 extern "C" double output_scale_dynamic_factor(void);
 extern "C" bool output_dynamic_ui_floor_enabled(void);
 
+static void open_folder_in_host(const std::string &path) {
+    mkdir(path.c_str(), 0755);
+#ifdef _WIN32
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, NULL, 0);
+    if (wlen > 0) {
+        std::vector<wchar_t> wp((size_t)wlen);
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wp.data(), wlen);
+        ShellExecuteW(NULL, L"open", wp.data(), NULL, NULL, SW_SHOWNORMAL);
+    }
+#elif defined(__APPLE__)
+    const char *av[] = {"/usr/bin/open", path.c_str(), NULL};
+    plat_spawn(av, NULL, false);
+#else
+    const char *av[] = {"/usr/bin/xdg-open", path.c_str(), NULL};
+    plat_spawn(av, NULL, false);
+#endif
+}
+
+static std::string host_mods_dir(void) {
+    const char *env = getenv("LARECOMP_MODS");
+    return env && *env ? std::string(env) : std::string(rt_data_root()) + "/mods";
+}
+
+static std::string host_saves_dir(void) {
+    return std::string(rt_data_root()) + "/save";
+}
+
+static PlatProc g_cobalt_proc = 0;
+static std::string g_cobalt_status_msg;
+static bool g_cobalt_status_err = false;
+
+static void cobalt_install_poll(void) {
+    std::string sp = std::string(rt_data_root()) + "/cache/.cobalt-install-status";
+    if (FILE *f = fopen(sp.c_str(), "rb")) {
+        char buf[512];
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = 0;
+        if (n > 0) {
+            g_cobalt_status_msg = buf;
+            g_cobalt_status_err = strncmp(buf, "ERROR:", 6) == 0;
+        }
+    }
+    if (g_cobalt_proc) {
+        int rc = plat_proc_wait(g_cobalt_proc, false);
+        if (rc != -1) {
+            g_cobalt_proc = 0;
+            if (rc != 0 && g_cobalt_status_msg.empty()) {
+                g_cobalt_status_msg = T("ERROR: Cobalt install failed.", "ERROR: Falló la instalación de Cobalt.");
+                g_cobalt_status_err = true;
+            }
+        }
+    }
+}
+
+static void cobalt_install_start(void) {
+    if (g_cobalt_proc) return;
+    if (const char *on = getenv("ENGAGE_COBALT_ONLINE"); on && strcmp(on, "0") == 0) {
+        g_cobalt_status_msg = T("Cobalt online download disabled (ENGAGE_COBALT_ONLINE=0).",
+                                "Descarga en línea de Cobalt desactivada (ENGAGE_COBALT_ONLINE=0).");
+        g_cobalt_status_err = false;
+        return;
+    }
+    std::string root = rt_data_root();
+    std::string cache = root + "/cache";
+    mkdir(cache.c_str(), 0755);
+    std::string log_path = cache + "/cobalt-install.log";
+    std::string sp = cache + "/.cobalt-install-status";
+    remove(sp.c_str());
+    g_cobalt_status_msg = T("Checking latest Cobalt release...", "Comprobando última versión de Cobalt...");
+    g_cobalt_status_err = false;
+#ifdef _WIN32
+    std::string exe = root + "/Play Engage.exe";
+    struct stat st;
+    if (stat(exe.c_str(), &st) == 0) {
+        const char *av[] = {exe.c_str(), "--install-cobalt", "--root", root.c_str(), NULL};
+        g_cobalt_proc = plat_spawn(av, log_path.c_str(), false);
+    } else {
+        char script[1024];
+        if (rt_resource("install.py", "tools/windows/install.py", script, sizeof script)) {
+            const char *av[] = {"python", script, "--install-cobalt", "--root", root.c_str(), NULL};
+            g_cobalt_proc = plat_spawn(av, log_path.c_str(), false);
+        }
+    }
+#else
+    const char *appimage = getenv("APPIMAGE");
+    const char *appdir = getenv("APPDIR");
+    if (appimage && *appimage) {
+        const char *av[] = {appimage, "--install-cobalt", "--root", root.c_str(), NULL};
+        g_cobalt_proc = plat_spawn(av, log_path.c_str(), false);
+    } else if (appdir && *appdir) {
+        std::string apprun = std::string(appdir) + "/AppRun";
+        struct stat st;
+        if (stat(apprun.c_str(), &st) == 0) {
+            const char *av[] = {apprun.c_str(), "--install-cobalt", "--root", root.c_str(), NULL};
+            g_cobalt_proc = plat_spawn(av, log_path.c_str(), false);
+        } else {
+            std::string py = std::string(appdir) + "/usr/bin/python3";
+            std::string script = std::string(appdir) + "/usr/share/engage/app.py";
+            if (stat(py.c_str(), &st) != 0) py = "python3";
+            const char *av[] = {py.c_str(), script.c_str(), "--install-cobalt", "--root", root.c_str(), NULL};
+            g_cobalt_proc = plat_spawn(av, log_path.c_str(), false);
+        }
+    } else {
+        char script[1024];
+        if (rt_resource("app.py", "tools/linux/app.py", script, sizeof script)) {
+            const char *av[] = {"python3", script, "--install-cobalt", "--root", root.c_str(), NULL};
+            g_cobalt_proc = plat_spawn(av, log_path.c_str(), false);
+        }
+    }
+#endif
+    if (!g_cobalt_proc) {
+        g_cobalt_status_msg = T("ERROR: Could not launch installer helper.", "ERROR: No se pudo iniciar el asistente de instalación.");
+        g_cobalt_status_err = true;
+    }
+}
+
 static void tab_display(void) {
     float scale = ImGui::GetFontSize() / 34;
     opt_begin("##video", scale);
-    opt_section("Display");  // (no aspect ratio choice: FE3H keeps its 16:9 framing, settings.c)
+    opt_section(T("Display", "Pantalla"));
     bool fs = g_settings.fullscreen;
-    if (opt_toggle("Fullscreen", &fs, false, "Fills the screen. Also: F11, Alt+Enter or Cmd+Ctrl+F.")) {
+    if (opt_toggle(T("Fullscreen", "Pantalla completa"), &fs, false,
+                   T("Fills the screen. Also: F11, Alt+Enter or Cmd+Ctrl+F.",
+                     "Ocupa toda la pantalla. También: F11, Alt+Enter o Cmd+Ctrl+F."))) {
         g_settings.fullscreen = fs;
         g_want_fullscreen_apply.store(true);
     }
-    opt_toggle("Show FPS", &g_settings.show_fps, false, "Shows the frame rate in the top right corner.");
+    opt_toggle(T("Show FPS", "Mostrar FPS"), &g_settings.show_fps, false,
+               T("Shows the frame rate in the top right corner.",
+                 "Muestra los fotogramas por segundo en la esquina superior derecha."));
     const char *rates[] = {"30 FPS", "60 FPS", "75 FPS", "90 FPS", "120 FPS"};
     const int hz[] = {30, 60, 75, 90, 120};
     int rate = 1;
@@ -490,32 +620,28 @@ static void tab_display(void) {
     for (int i = 0; i < IM_ARRAYSIZE(hz); i++) {
         if (hz[i] == active) rate = i;
     }
-    if (opt_choice("Frame rate", &rate, rates, IM_ARRAYSIZE(rates), 1,
-        "Changes game timing and presentation while playing. Saved for the next launch.")) {
+    if (opt_choice(T("Frame rate", "Tasa de FPS"), &rate, rates, IM_ARRAYSIZE(rates), 1,
+        T("Changes game timing and presentation while playing. Saved for the next launch.",
+          "Cambia el ritmo y presentación del juego en vivo. Se guarda para el próximo inicio."))) {
         g_settings.engage_fps = hz[rate];
         engage_timing_set_fps(g_settings.engage_fps);
         settings_save();
     }
 
-    opt_section("Rendering");
+    opt_section(T("Rendering", "Renderizado"));
     // Dynamic resolution and Integer Scaling are mutually exclusive (combining them caused resize artifacts).
     if (g_settings.res_mode == RES_DYNAMIC && g_settings.upscaler == UPSCALE_INTEGER) {
         g_settings.upscaler = UPSCALE_SHARP;
         settings_save();
     }
-    // display order -> RES_* (the ini / enum order predates the menu order)
-    // (up to 4x: 7680 x 4320, 8K - more only ran out of GPU memory, and sat next to 75% in the list)
-    // (Match display in the middle: left from it 75% / 50% / 25%, right Dynamic then 1x-4x; user 2026-10-11)
-    static const char *res_all[] = {"25%", "50%", "75%", "Match display", "Dynamic", "900p", "1x", "2x", "3x", "4x"};
+    const char *res_all[] = {"25%", "50%", "75%", T("Match display", "Pantalla"), T("Dynamic", "Dinámica"), "900p", "1x", "2x", "3x", "4x"};
     static const int res_mode_all[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, RES_900, 1, 2, 3, 4};
-    static const char *res_no_dyn[] = {"25%", "50%", "75%", "Match display", "900p", "1x", "2x", "3x", "4x"};
+    const char *res_no_dyn[] = {"25%", "50%", "75%", T("Match display", "Pantalla"), "900p", "1x", "2x", "3x", "4x"};
     static const int res_mode_no_dyn[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_900, 1, 2, 3, 4};
     enum { RES_MATCH_AT = 3 };
     float sx = 1, sy = 1, ui_sx = 1, ui_sy = 1;
     renderer_get_scale(&sx, &sy);
     renderer_get_ui_scale(&ui_sx, &ui_sy);
-    // Match post_process() (exec.c) / metalfx_upscale() (metal.m): upscaling runs only when the presented
-    // target (ui_sx, ui_sy) is smaller than the fitted 16:9 viewport inside the window.
     const ImVec2 ds = ImGui::GetIO().DisplaySize;
     const double fit = fmin((double)ds.x / 1920.0, (double)ds.y / 1080.0);
     const double vp_w = 1920.0 * fit, vp_h = 1080.0 * fit;
@@ -530,52 +656,48 @@ static void tab_display(void) {
     {
         int ri = RES_MATCH_AT;
         for (int i = 0; i < nres; i++) if (res_mode[i] == g_settings.res_mode) ri = i;
-        char d[560];
+        char d[620];
         int n;
         if (ui_split)
-            n = snprintf(d, sizeof d, "How sharp the 3D scene is. Match display: your screen's own resolution. Dynamic: "
-                                      "as sharp as your GPU keeps at full speed (UI stays at least 1080p). 1x-4x: the "
-                                      "Switch's 1080p times that. 75%% / 50%% / 25%%: a share of the display, for slower "
-                                      "machines.\n\nRendering 3D at %.0f x %.0f, UI at %.0f x %.0f.",
+            n = snprintf(d, sizeof d, T(
+                "How sharp the 3D scene is. Match display: your screen's own resolution. Dynamic: as sharp as your GPU keeps at full speed (UI stays at least 1080p). 1x-4x: the Switch's 1080p times that. 75%% / 50%% / 25%%: a share of the display, for slower machines.\n\nRendering 3D at %.0f x %.0f, UI at %.0f x %.0f.",
+                "Nitidez de la escena 3D. Pantalla: resolución nativa. Dinámica: máxima que la GPU mantiene fluida (UI mín. 1080p). 1x-4x: múltiplo de 1080p. 75%% / 50%% / 25%%: fracción de la pantalla.\n\n3D a %.0f x %.0f, UI a %.0f x %.0f."),
                          1920.0 * sx, 1080.0 * sy, pres_w, pres_h);
         else
-            n = snprintf(d, sizeof d, "How sharp the image is. Match display: your screen's own resolution. Dynamic: "
-                                      "as sharp as your GPU keeps at full speed (UI stays at least 1080p). 1x-4x: the "
-                                      "Switch's 1080p times that. 75%% / 50%% / 25%%: a share of the display, for slower "
-                                      "machines.\n\nRendering at %.0f x %.0f.",
+            n = snprintf(d, sizeof d, T(
+                "How sharp the image is. Match display: your screen's own resolution. Dynamic: as sharp as your GPU keeps at full speed (UI stays at least 1080p). 1x-4x: the Switch's 1080p times that. 75%% / 50%% / 25%%: a share of the display, for slower machines.\n\nRendering at %.0f x %.0f.",
+                "Nitidez de la imagen. Pantalla: resolución nativa. Dinámica: máxima que la GPU mantiene fluida (UI mín. 1080p). 1x-4x: múltiplo de 1080p. 75%% / 50%% / 25%%: fracción de la pantalla.\n\nRenderizando a %.0f x %.0f."),
                          1920.0 * sx, 1080.0 * sy);
         if (g_settings.res_mode == RES_DYNAMIC && n > 0 && n < (int)sizeof d)
-            n += snprintf(d + n, sizeof d - n, " Dynamic: %.0f%% of the display right now%s.",
+            n += snprintf(d + n, sizeof d - n, T(" Dynamic: %.0f%% of the display right now%s.", " Dinámica: %.0f%% de la pantalla ahora%s."),
                           output_scale_dynamic_factor() * 100,
-                          output_dynamic_ui_floor_enabled() ? " (UI minimum 1080p)" : "");
+                          output_dynamic_ui_floor_enabled() ? T(" (UI minimum 1080p)", " (UI mín. 1080p)") : "");
         if (integer_blocks_dyn && n > 0 && n < (int)sizeof d)
-            snprintf(d + n, sizeof d - n, "\n\nDynamic is unavailable while Upscaler is set to Integer Scaling.");
-        if (opt_choice("Internal resolution", &ri, res, nres, RES_MATCH_AT, d, false)) {
+            snprintf(d + n, sizeof d - n, T("\n\nDynamic is unavailable while Upscaler is set to Integer Scaling.",
+                                            "\n\nDinámica no está disponible con Escalado entero."));
+        if (opt_choice(T("Internal resolution", "Resolución interna"), &ri, res, nres, RES_MATCH_AT, d, false)) {
             g_settings.res_mode = res_mode[ri];
             if (g_settings.res_mode == RES_DYNAMIC && g_settings.upscaler == UPSCALE_INTEGER)
                 g_settings.upscaler = UPSCALE_SHARP;
             settings_save();
         }
     }
-    {   // def = 0 ("None - Bilinear") so active upscalers (AMD FSR 1 / MetalFX and Integer Scaling) render bright white
-        // when actively upscaling, and grey out (opt_disable_next) whenever the image is not being upscaled.
+    {
         const bool dyn_active = g_settings.res_mode == RES_DYNAMIC;
 #ifdef __APPLE__
-        static const char *ups_all[] = {"None - Bilinear", "Integer Scaling", "MetalFX"};
+        const char *ups_all[] = {T("None - Bilinear", "Ninguno - Bilineal"), T("Integer Scaling", "Escalado entero"), "MetalFX"};
         static const int upv_all[] = {UPSCALE_BILINEAR, UPSCALE_INTEGER, UPSCALE_METALFX};
-        static const char *ups_dyn[] = {"None - Bilinear", "MetalFX"};
+        const char *ups_dyn[] = {T("None - Bilinear", "Ninguno - Bilineal"), "MetalFX"};
         static const int upv_dyn[] = {UPSCALE_BILINEAR, UPSCALE_METALFX};
-        const char *ud = "How the image is scaled up to the window when it renders at a lower resolution. MetalFX: Apple's "
-                         "upscaler, sharper. Integer Scaling: whole-number zoom with black borders for sharp pixels. "
-                         "Bilinear: smooths between pixels.";
+        const char *ud = T("How the image is scaled up to the window when it renders at a lower resolution. MetalFX: Apple's upscaler, sharper. Integer Scaling: whole-number zoom with black borders for sharp pixels. Bilinear: smooths between pixels.",
+                           "Cómo se escala la imagen a la ventana. MetalFX: escalador nítido de Apple. Escalado entero: zoom entero con bordes negros. Bilineal: suavizado entre píxeles.");
 #else
-        static const char *ups_all[] = {"None - Bilinear", "Integer Scaling", "AMD FSR 1"};
+        const char *ups_all[] = {T("None - Bilinear", "Ninguno - Bilineal"), T("Integer Scaling", "Escalado entero"), "AMD FSR 1"};
         static const int upv_all[] = {UPSCALE_BILINEAR, UPSCALE_INTEGER, UPSCALE_FSR1};
-        static const char *ups_dyn[] = {"None - Bilinear", "AMD FSR 1"};
+        const char *ups_dyn[] = {T("None - Bilinear", "Ninguno - Bilineal"), "AMD FSR 1"};
         static const int upv_dyn[] = {UPSCALE_BILINEAR, UPSCALE_FSR1};
-        const char *ud = "How the image is scaled up to the window when it renders at a lower resolution. AMD FSR 1: "
-                         "edge-aware upscaling and sharpening. Integer Scaling: whole-number zoom with black borders for "
-                         "sharp, even pixels. Bilinear: smooths between pixels.";
+        const char *ud = T("How the image is scaled up to the window when it renders at a lower resolution. AMD FSR 1: edge-aware upscaling and sharpening. Integer Scaling: whole-number zoom with black borders for sharp, even pixels. Bilinear: smooths between pixels.",
+                           "Cómo se escala la imagen a la ventana. AMD FSR 1: escalado y nitidez adaptativa. Escalado entero: zoom entero con bordes negros. Bilineal: suavizado entre píxeles.");
 #endif
         const char *const *ups = dyn_active ? ups_dyn : ups_all;
         const int *upv = dyn_active ? upv_dyn : upv_all;
@@ -583,36 +705,38 @@ static void tab_display(void) {
         int ui = nups - 1;
         for (int i = 0; i < nups; i++)
             if (g_settings.upscaler == upv[i]) { ui = i; break; }
-        char udm[560];
-        if (g_settings.res_mode == RES_MATCH) {  // (renders at the window's size: nothing to scale up)
-            snprintf(udm, sizeof udm, "%s\n\nNot used at Match display: the game already renders at your display's resolution.", ud);
+        char udm[620];
+        if (g_settings.res_mode == RES_MATCH) {
+            snprintf(udm, sizeof udm, "%s%s", ud, T("\n\nNot used at Match display: the game already renders at your display's resolution.",
+                                                    "\n\nSin uso en Pantalla: el juego ya renderiza a tu resolución nativa."));
             ud = udm;
             opt_disable_next();
         } else if (!upscaling) {
-            snprintf(udm, sizeof udm, "%s\n\nNot currently upscaling: the presented image (%.0f x %.0f) already matches or exceeds the display viewport (%.0f x %.0f).",
-                     ud, pres_w, pres_h, vp_w, vp_h);
+            snprintf(udm, sizeof udm, "%s\n\n%s (%.0f x %.0f / %.0f x %.0f).",
+                     ud, T("Not currently upscaling: image matches or exceeds display viewport",
+                           "No se está escalando: la imagen iguala o supera el área visible"),
+                     pres_w, pres_h, vp_w, vp_h);
             ud = udm;
             opt_disable_next();
         } else if (dyn_active) {
-            snprintf(udm, sizeof udm, "%s\n\nInteger Scaling is unavailable while Internal resolution is set to Dynamic.", ud);
+            snprintf(udm, sizeof udm, "%s%s", ud, T("\n\nInteger Scaling is unavailable while Internal resolution is set to Dynamic.",
+                                                    "\n\nEscalado entero no está disponible con Resolución dinámica."));
             ud = udm;
         }
-        if (opt_choice("Upscaler", &ui, ups, nups, 0, ud)) {
+        if (opt_choice(T("Upscaler", "Escalador"), &ui, ups, nups, 0, ud)) {
             g_settings.upscaler = upv[ui];
             settings_save();
         }
     }
-    static const char *aa[] = {"Off", "SMAA"};
+    const char *aa[] = {T("Off", "No"), "SMAA"};
     if (opt_choice("Anti-aliasing", &g_settings.antialias, aa, 2, AA_OFF,
-                   "Smooths jagged edges of the game image before it is scaled to the window. SMAA: finds the edges and "
-                   "blends only along them, so textures stay sharp. Most useful at a lower internal resolution."))
+                   T("Smooths jagged edges of the game image before it is scaled to the window. SMAA: finds the edges and blends only along them, so textures stay sharp. Most useful at a lower internal resolution.",
+                     "Suaviza bordes dentados antes de escalar. SMAA preserva la nitidez de las texturas.")))
         settings_save();
-    static const char *waits[] = {"Off", "Balanced", "Full"};
-    opt_choice("Wait for shaders", &g_settings.shader_wait, waits, 3, SHADER_WAIT_BALANCED,
-               "What happens when something appears whose shaders aren't ready yet. Shaders seen in earlier sessions "
-               "are prepared while the game starts, so this mostly matters for things you're seeing for the first "
-               "time.\n\nBalanced: waits a few ms, then draws without them. Full: waits up to 50 ms, so nothing pops "
-               "in, but a new area may hitch. Off: never waits; things can pop in for a frame or two.");
+    const char *waits[] = {T("Off", "No"), T("Balanced", "Equilibrado"), T("Full", "Completo")};
+    opt_choice(T("Wait for shaders", "Esperar shaders"), &g_settings.shader_wait, waits, 3, SHADER_WAIT_BALANCED,
+               T("What happens when something appears whose shaders aren't ready yet.\n\nBalanced: waits a few ms, then draws without them. Full: waits up to 50 ms so nothing pops in. Off: never waits; things can pop in briefly.",
+                 "Qué ocurre cuando aparecen objetos cuyos shaders aún no están listos.\n\nEquilibrado: espera unos ms. Completo: espera hasta 50 ms. No: nunca espera (puede haber pop-in)."));
 
     opt_end();
 }
@@ -634,20 +758,22 @@ static void tab_cosmetics(void) {
 
 static void tab_audio(void) {
     opt_begin("##audio", ImGui::GetFontSize() / 34);
-    opt_section("Sound");
+    opt_section(T("Sound", "Sonido"));
     float pct = roundf(g_settings.volume * 100);
-    if (opt_slider("Volume", &pct, 0, 200, 5, 100, "%g%%",
-                   "The game's volume. 100% is the game's own level; above it, louder."))
+    if (opt_slider(T("Volume", "Volumen"), &pct, 0, 200, 5, 100, "%g%%",
+                   T("The game's volume. 100% is the game's own level; above it, louder.",
+                     "Volumen del juego. 100% es el nivel original; por encima amplifica.")))
         g_settings.volume = pct / 100.0f;
-    opt_toggle("Room reverb", &g_settings.reverb, true,
-               "The game's room acoustics: the echo in halls, the cathedral and other large spaces.");
-    opt_toggle("Movie audio", &g_settings.movie_audio, true,
-               "Sound in the game's animated cutscenes. Applies the next time a movie starts.");
+    opt_toggle(T("Room reverb", "Reverberación"), &g_settings.reverb, true,
+               T("The game's room acoustics: the echo in halls, the cathedral and other large spaces.",
+                 "Acústica ambiental: eco en salas y espacios amplios."));
+    opt_toggle(T("Movie audio", "Audio de vídeos"), &g_settings.movie_audio, true,
+               T("Sound in the game's animated cutscenes. Applies the next time a movie starts.",
+                 "Sonido en las cinemáticas. Aplica en el próximo vídeo."));
     opt_end();
 }
 
-// Quit: exit to desktop or close and rebuild with cheats.txt and the mods (rebuild_rows). Each asks first (progress since the last save is lost);
-// B / Esc or Cancel backs out.
+// Quit: exit to desktop or close and rebuild with cheats.txt and the mods (rebuild_rows).
 extern "C" void rt_request_reboot(int kind);  // runtime/main.c (RT_REBOOT_REBUILD = 3)
 static void rebuild_rows(const char *id, bool in_game);
 static void tab_quit(float scale, bool in_game) {
@@ -655,20 +781,22 @@ static void tab_quit(float scale, bool in_game) {
     if (ask && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
         ask = false;
     char d1[240];
-    snprintf(d1, sizeof d1, "Closes " RT_APP_NAME ".%s", in_game ? "\n\nProgress since your last save is lost." : "");
+    snprintf(d1, sizeof d1, "%s " RT_APP_NAME ".%s",
+             T("Closes", "Cierra"),
+             in_game ? T("\n\nProgress since your last save is lost.", "\n\nEl progreso sin guardar se perderá.") : "");
     opt_begin("##quit", scale);
-    opt_section("Quit");
+    opt_section(T("Quit", "Salir"));
     if (!ask) {
-        if (opt_action("Quit to Desktop", "", d1)) ask = true;
+        if (opt_action(T("Quit to Desktop", "Salir al escritorio"), "", d1)) ask = true;
     } else {
-        if (opt_action("Yes, quit to Desktop", "", d1)) {
+        if (opt_action(T("Yes, quit to Desktop", "Sí, salir"), "", d1)) {
             settings_save();
             SDL_Event q = {};
             q.type = SDL_EVENT_QUIT;
             SDL_PushEvent(&q);
             ask = false;
         }
-        if (opt_action("Cancel", "", "Stays where you are.")) ask = false;
+        if (opt_action(T("Cancel", "Cancelar"), "", T("Stays where you are.", "Permanecer en el juego."))) ask = false;
     }
     rebuild_rows("quit", in_game);
     opt_end();
@@ -677,47 +805,42 @@ static void tab_quit(float scale, bool in_game) {
 // Game: what the game itself is told (its language), extras, Amiibo.
 static void tab_game(void) {
     opt_begin("##game", ImGui::GetFontSize() / 34);
-    opt_section("System");
-    // what the game is told the console's language is: its text follows this (runtime/settings.c)
+    opt_section(T("System", "Sistema"));
     char autol[64];
     snprintf(autol, sizeof autol, "Auto (%s)", settings_language_name());
     const char *names[N_LANGUAGES];
     names[0] = autol;
     for (int i = 1; i < N_LANGUAGES; i++) names[i] = g_language_names[i];
-    if (opt_choice("Language", &g_settings.language, names, N_LANGUAGES, 0,
-                   "The console language the game is told, which picks its text language (the voice language is in "
-                   "the game's own settings). Restart the game after changing."))
+    if (opt_choice(T("Language", "Idioma"), &g_settings.language, names, N_LANGUAGES, 0,
+                   T("The console language the game is told, which picks its text language (the voice language is in the game's own settings). Restart the game after changing.",
+                     "Idioma de texto del juego y de este menú. Reinicia el juego tras cambiar el idioma del juego.")))
         settings_save();
-    // Extras: runtime/hle/rumble.c; the outfit rule lives in the generated game code (tools/patches.py)
     opt_section("Extras");
     {
         bool vib = g_settings.vibration != VIBRATION_OFF;
-        if (opt_toggle("Vibration", &vib, false,
-                       "The controller vibrates with every hit in battle (a softer pulse when it is guarded). The "
-                       "fishing minigame's own vibration plays too.")) {
+        if (opt_toggle(T("Vibration", "Vibración"), &vib, false,
+                       T("The controller vibrates with every hit in battle (a softer pulse when it is guarded). The fishing minigame's own vibration plays too.",
+                         "El mando vibra con cada golpe en combate y en la pesca."))) {
             g_settings.vibration = vib ? VIBRATION_ON : VIBRATION_OFF;
             settings_save();
         }
-        static const char *const strengths[] = {"Normal", "Strong"};
+        const char *strengths[] = {T("Normal", "Normal"), T("Strong", "Fuerte")};
         int strong = g_settings.vibration_strength > VIBRATION_NORMAL;
         if (!vib) opt_disable_next();
-        if (opt_choice("Vibration strength", &strong, strengths, 2, 0, "How strong the vibration is.")) {
+        if (opt_choice(T("Vibration strength", "Intensidad vibración"), &strong, strengths, 2, 0,
+                       T("How strong the vibration is.", "Intensidad de la vibración."))) {
             g_settings.vibration_strength = strong ? VIBRATION_STRONG : VIBRATION_NORMAL;
             settings_save();
         }
-        if (opt_toggle("Somniel outfits everywhere", &g_settings.somniel_outfits, false,
-                       "The outfit a unit wears in Somniel (Accessories) is also worn in battle, conversations, "
-                       "supports and real-time scenes, not only in Somniel. Engaged units keep their Engage attire. "
-                       "Takes effect from the next battle or scene."))
+        if (opt_toggle(T("Somniel outfits everywhere", "Atuendos de Somniel"), &g_settings.somniel_outfits, false,
+                       T("The outfit a unit wears in Somniel (Accessories) is also worn in battle, conversations, supports and real-time scenes, not only in Somniel. Engaged units keep their Engage attire. Takes effect from the next battle or scene.",
+                         "El atuendo de Somniel también se usa en combate, diálogos y escenas. Efectivo en la próxima escena o batalla.")))
             settings_save();
-        // runtime/hle/model_halfrate.c
-        if (opt_toggle("Smooth Portraits", &g_settings.smooth_portraits, false,
-                       "Animates the character portraits of the unit info window (cursor on a unit) at 60 FPS instead "
-                       "of 30, as on the Switch. Uses a little more power. Only with the game at 60 FPS: at 30 FPS "
-                       "portraits stay at 30."))
+        if (opt_toggle(T("Smooth Portraits", "Retratos fluidos"), &g_settings.smooth_portraits, false,
+                       T("Animates the character portraits of the unit info window at 60 FPS instead of 30, as on the Switch. Uses a little more power.",
+                         "Anima los retratos de la ficha de unidad a 60 FPS en lugar de 30.")))
             settings_save();
     }
-    // Amiibo (Amiibo/ folder next to the game): runtime/services/nfp.c
     opt_section("Amiibo");
     {
         static NfpAmiiboInfo amiibos[NFP_MAX_ENTRIES];
@@ -726,35 +849,37 @@ static void tab_game(void) {
         nfp_ui_snapshot(amiibos, NFP_MAX_ENTRIES, &amiibo_gen, &ast);
 
         const char *anames[NFP_MAX_ENTRIES + 1];
-        anames[0] = "None";
+        anames[0] = T("None", "Ninguno");
         for (int i = 0; i < ast.count; i++) anames[1 + i] = amiibos[i].name;
 
         char adesc[768];
         if (ast.count == 0) {
             snprintf(adesc, sizeof adesc,
-                     "No valid Amiibo .bin files found.\n\n"
-                     "Place compatible .bin dumps inside:\n%s/Amiibo/\n"
-                     "then reopen this menu to pick one. Visiting the Somniel gazebo with None selected is safe.",
+                     T("No valid Amiibo .bin files found.\n\nPlace compatible .bin dumps inside:\n%s/Amiibo/\nthen reopen this menu to pick one.",
+                       "No se encontraron archivos Amiibo .bin.\n\nColócalos en:\n%s/Amiibo/\ny vuelve a abrir este menú."),
                      rt_data_root());
         } else if (ast.selected_ui == 0) {
             snprintf(adesc, sizeof adesc,
-                     "Choose a compatible Amiibo .bin from %s/Amiibo/ (%d detected).\n\n"
-                     "With None selected, visiting the Somniel Amiibo gazebo waits safely without crashing. "
-                     "After a completed gazebo scan, selection automatically returns to None.",
+                     T("Choose a compatible Amiibo .bin from %s/Amiibo/ (%d detected).\n\nSelection resets to None after a completed gazebo scan.",
+                       "Elige un Amiibo .bin de %s/Amiibo/ (%d detectados).\n\nSe restablece a Ninguno tras escanear en el cenador."),
                      rt_data_root(), ast.count);
         } else {
             uint16_t char_id = (uint16_t)((ast.active_tag.char_id[0] << 8) | ast.active_tag.char_id[1]);
             const char *state_note = (ast.dev_state == 1 || ast.dev_state == 2 || ast.dev_state == 4)
-                ? "Gazebo active: ready for immediate read."
-                : "Armed: stays selected until read at the Somniel Amiibo gazebo (resets to None only after a completed read).";
+                ? T("Gazebo active: ready for immediate read.", "Cenador activo: listo para leer.")
+                : T("Armed: stays selected until read at the Somniel Amiibo gazebo.", "Listo: se leerá al visitar el cenador Amiibo en Somniel.");
             snprintf(adesc, sizeof adesc,
-                     "File: %s\nCharacter ID: 0x%04X   Numbering ID: 0x%04X\n\n%s",
-                     ast.active_tag.rel_path, char_id, ast.active_tag.numbering_id, state_note);
+                     "%s: %s\nCharacter ID: 0x%04X   Numbering ID: 0x%04X\n\n%s",
+                     T("File", "Archivo"), ast.active_tag.rel_path, char_id, ast.active_tag.numbering_id, state_note);
         }
 
         int sel = ast.selected_ui;
         if (opt_dropdown("Amiibo", &sel, anames, 1 + ast.count, 0, adesc)) nfp_ui_select(sel);
     }
+    opt_section(T("Folders", "Carpetas"));
+    if (opt_action(T("Open saves folder", "Abrir carpeta de partidas"), "",
+                   T("Opens the local save folder in your file manager.", "Abre la carpeta local de partidas en el explorador.")))
+        open_folder_in_host(host_saves_dir());
 
     opt_end();
 }
@@ -771,7 +896,7 @@ static bool confirm_rows(const char *id, const char *label, const char *yes, con
         return false;
     }
     bool ok = opt_action(yes, "", desc);
-    if (ok || opt_action("Cancel", "", "Stays where you are.")) asking.clear();
+    if (ok || opt_action(T("Cancel", "Cancelar"), "", T("Stays where you are.", "Permanecer en el juego."))) asking.clear();
     return ok;
 }
 
@@ -784,10 +909,12 @@ extern "C" int menu_take_pending_reboot(void) {
 // Restart (Mods, after switching one): the game boots again in place (rt_request_reboot: the window and the menu
 // stay), and the mods are read again (runtime/hle/modpatch.c)
 static void restart_rows(const char *id, bool in_game) {
-    char d[260];
-    snprintf(d, sizeof d, "Restarts the game right here (a few seconds) so the mods you switched take effect.%s",
-             in_game ? "\n\nProgress since your last save is lost." : "");
-    if (confirm_rows(id, "Restart", "Yes, restart", d)) {
+    char d[280];
+    snprintf(d, sizeof d, "%s%s",
+             T("Restarts the game right here (a few seconds) so the mods you switched take effect.",
+               "Reinicia el juego en unos segundos para aplicar los cambios de mods."),
+             in_game ? T("\n\nProgress since your last save is lost.", "\n\nEl progreso sin guardar se perderá.") : "");
+    if (confirm_rows(id, T("Restart", "Reiniciar"), T("Yes, restart", "Sí, reiniciar"), d)) {
         settings_save();
         if (in_game) g_pending_reboot.store(RT_REBOOT_GAME, std::memory_order_release);
         else rt_request_reboot(RT_REBOOT_GAME);
@@ -796,11 +923,12 @@ static void restart_rows(const char *id, bool in_game) {
 }
 
 static void rebuild_rows(const char *id, bool in_game) {
-    char d[320];
-    snprintf(d, sizeof d, "Closes " RT_APP_NAME " and rebuilds the game code with the cheats in cheats.txt and the code "
-             "mods in the mods folder (only the code they change: usually a few minutes). Start the game again when it's done.%s",
-             in_game ? "\n\nProgress since your last save is lost." : "");
-    if (confirm_rows(id, "Close and Rebuild", "Yes, close and rebuild", d)) {
+    char d[360];
+    snprintf(d, sizeof d, "%s%s",
+             T("Closes " RT_APP_NAME " and rebuilds the game code with cheats.txt and the mods folder (only the code they change). Start the game again when it's done.",
+               "Cierra " RT_APP_NAME " y recompila el código del juego con cheats.txt y la carpeta mods (solo lo modificado). Inicia el juego de nuevo al terminar."),
+             in_game ? T("\n\nProgress since your last save is lost.", "\n\nEl progreso sin guardar se perderá.") : "");
+    if (confirm_rows(id, T("Close and Rebuild", "Cerrar y recompilar"), T("Yes, close and rebuild", "Sí, cerrar y recompilar"), d)) {
         settings_save();
         if (in_game) g_pending_reboot.store(RT_REBOOT_REBUILD, std::memory_order_release);
         else rt_request_reboot(RT_REBOOT_REBUILD);
@@ -903,15 +1031,16 @@ static void draw_mod_row(int i, const ModPatchInfo &mi, bool cobalt_active, bool
     if (dimmed) {
         opt_disable_next();
         opt_toggle(mi.name, &on, true, d.c_str());
-    } else if (mod_needs_rb) {  // (switched on, but it can't fully apply until a rebuild; A: off)
-        d += "\n\nPress A to switch it off instead.";
-        if (opt_action(mi.name, "Needs rebuild", d.c_str()) && !modpatch_set_on(i, false))
+    } else if (mod_needs_rb) {
+        d += T("\n\nPress A to switch it off instead.", "\n\nPulsa A para desactivarlo.");
+        if (opt_action(mi.name, T("Needs rebuild", "Recompilar"), d.c_str()) && !modpatch_set_on(i, false))
             ImGui::OpenPopup("##modrename");
     } else if (opt_toggle(mi.name, &on, true, d.c_str()) && !modpatch_set_on(i, on))
         ImGui::OpenPopup("##modrename");
-    if (!dimmed && mi.pending) {  // (the row's own warning: a mod is read when the game boots, it can't switch live)
+    if (!dimmed && mi.pending) {
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 28 * ImGui::GetFontSize() / 34);
-        ImGui::TextColored(THEME_GOLD, mod_needs_rb ? "Needs Close and Rebuild" : "Needs a restart");
+        ImGui::TextColored(THEME_GOLD, "%s", mod_needs_rb ? T("Needs Close and Rebuild", "Requiere Cerrar y recompilar")
+                                                          : T("Needs a restart", "Requiere reiniciar"));
     }
 }
 
@@ -919,33 +1048,29 @@ static void draw_mod_row(int i, const ModPatchInfo &mi, bool cobalt_active, bool
 static void tab_cheats_mods(bool in_game) {
     opt_begin("##cheats_mods", ImGui::GetFontSize() / 34);
     char help[1200];
-    const char *env = getenv("LARECOMP_MODS");
-    std::string dir = env && *env ? env : std::string(rt_data_root()) + "/mods";
+    std::string dir = host_mods_dir();
     snprintf(help, sizeof help,
-             "Cheats (%s/cheats.txt) and standard mods (%s/<mod>/).\n\n"
-             "Cheats: Atmosphere format for Engage 2.0.0. Memory cheats work live; code cheats need Close and Rebuild.\n\n"
-             "Standard mods: Atmosphere RomFS (romfs/) and code patches (.ips / .pchtxt). Switch a mod here, then "
-             "Restart. For Cobalt XML/MSBT, .zip mods, and .nro plugins, use the Cobalt tab.",
+             T("Cheats (%s/cheats.txt) and standard mods (%s/<mod>/).\n\nCheats: Atmosphere format for Engage 2.0.0. Memory cheats work live; code cheats need Close and Rebuild.\n\nStandard mods: Atmosphere RomFS (romfs/) and code patches (.ips / .pchtxt). Switch a mod here, then Restart. For Cobalt XML/MSBT, .zip mods, and .nro plugins, use the Cobalt tab.",
+               "Trucos (%s/cheats.txt) y mods estándar (%s/<mod>/).\n\nTrucos: formato Atmosphere para Engage 2.0.0. Los de memoria aplican en vivo; los de código requieren Cerrar y recompilar.\n\nMods estándar: RomFS (romfs/) y parches (.ips / .pchtxt). Para mods Cobalt (.zip, patches/, .nro) usa la pestaña Cobalt."),
              rt_data_root(), dir.c_str());
     opt_page_desc(help);
 
     if (any_mod_needs_restart()) {
-        opt_section("Restart");
+        opt_section(T("Restart", "Reiniciar"));
         restart_rows("mods-restart", in_game);
     }
 
     int nc = cheatvm_count(), need_cheats = 0;
-    opt_section("Cheats");
-    if (nc == 0) opt_action("No cheats", "", help);
+    opt_section(T("Cheats", "Trucos"));
+    if (nc == 0) opt_action(T("No cheats", "Sin trucos"), "", help);
     for (int i = 0; i < nc; i++) {
         CheatInfo ci;
         if (!cheatvm_info(i, &ci) || ci.master) continue;
         bool on = ci.on;
-        std::string d = ci.desc && *ci.desc ? ci.desc : "From cheats.txt (no description: add # lines under its name).";
-        if (ci.excludes && *ci.excludes) d += std::string("\n\nOnly one at a time: switching this on turns off ") + ci.excludes + ".";
-        if (ci.unsupported) d += "\n\nThis cheat uses an opcode the cheat engine doesn't support, so it can't run.";
-        else if (ci.needs_gen) d += "\n\nIt patches the game's code, and that patch isn't built in yet: use Close and "
-                                    "Rebuild below (only the code it touches is rebuilt).", need_cheats++;
+        std::string d = ci.desc && *ci.desc ? ci.desc : T("From cheats.txt (no description).", "Desde cheats.txt (sin descripción).");
+        if (ci.excludes && *ci.excludes) d += std::string(T("\n\nOnly one at a time: turns off ", "\n\nSolo uno a la vez: desactiva ")) + ci.excludes + ".";
+        if (ci.unsupported) d += T("\n\nThis cheat uses an unsupported opcode.", "\n\nEste truco usa un opcode no soportado.");
+        else if (ci.needs_gen) d += T("\n\nPatches game code: use Close and Rebuild below.", "\n\nParchea código: usa Cerrar y recompilar abajo."), need_cheats++;
         if (ci.unsupported || ci.needs_gen) opt_disable_next();
         if (opt_toggle(ci.name, &on, false, d.c_str())) {
             cheatvm_set(i, on);
@@ -962,32 +1087,34 @@ static void tab_cheats_mods(bool in_game) {
         shown_mods++;
         draw_mod_row(i, mi, false, false, 0, false, restart, need_mod_rb);
     }
-    if (shown_mods == 0) opt_action("No standard mods", "", help);
+    if (shown_mods == 0) opt_action(T("No standard mods", "Sin mods estándar"), "", help);
     if (ImGui::BeginPopup("##modrename")) {
-        ImGui::TextUnformatted("Couldn't rename the mod's folder (is another folder already named so?).");
+        ImGui::TextUnformatted(T("Couldn't rename the mod's folder (is another folder already named so?).",
+                                 "No se pudo renombrar la carpeta del mod."));
         ImGui::EndPopup();
     }
     (void)restart;
     if (need_cheats || need_mod_rb) {
-        opt_section("Rebuild");
+        opt_section(T("Rebuild", "Recompilar"));
         rebuild_rows("cheats-mods-rebuild", in_game);
     }
+    opt_section(T("Folders", "Carpetas"));
+    if (opt_action(T("Open mods folder", "Abrir carpeta de mods"), "",
+                   T("Opens the mods folder in your file manager.", "Abre la carpeta de mods en el explorador.")))
+        open_folder_in_host(dir);
     opt_end();
 }
 
 // Cobalt: dedicated tab for the Cobalt loader, XML/MSBT patches, .zip mods, Cobalt Data/ bundles, and .nro plugins.
 static void tab_cobalt(bool in_game) {
     opt_begin("##cobalt", ImGui::GetFontSize() / 34);
+    cobalt_install_poll();
     char help[1200];
-    const char *env = getenv("LARECOMP_MODS");
-    std::string dir = env && *env ? env : std::string(rt_data_root()) + "/mods";
+    std::string dir = host_mods_dir();
     snprintf(help, sizeof help,
-             "Cobalt support is experimental.\n\n"
-             "Extract a Cobalt release zip into %s/Cobalt/ and run Close and Rebuild once. Put Cobalt mods (folders "
-             "with patches/, Data/, plugins/*.nro, or .zip archives) in %s/.\n\n"
-             "Switch a Cobalt mod on or off here, then Restart. Adding Cobalt or new .nro plugins requires Close and "
-             "Rebuild once.",
-             dir.c_str(), dir.c_str());
+             T("Manage Cobalt loader, XML/MSBT patches, .zip mods, Data/ bundles, and .nro plugins in %s/.\n\nSwitch a Cobalt mod on or off here, then Restart. Installing Cobalt or new .nro plugins requires Close and Rebuild once.",
+               "Gestiona el cargador Cobalt, parches XML/MSBT, mods .zip, paquetes Data/ y plugins .nro en %s/.\n\nActiva o desactiva mods aquí y luego Reinicia. Instalar Cobalt o nuevos .nro requiere Cerrar y recompilar."),
+             dir.c_str());
     opt_page_desc(help);
 
     int nm = modpatch_count();
@@ -1007,45 +1134,47 @@ static void tab_cobalt(bool in_game) {
     bool restart = false, need_cobalt_rb = false;
 
     if (any_mod_needs_restart()) {
-        opt_section("Restart");
+        opt_section(T("Restart", "Reiniciar"));
         restart_rows("cobalt-restart", in_game);
     }
 
     opt_section("Cobalt");
     if (cobalt_idx < 0) {
-        opt_action("Cobalt mod loader", "Not installed",
-                   "Cobalt is not installed in mods/. Extract a Cobalt release zip into mods/Cobalt/ and run Close and Rebuild.");
+        opt_action(T("Cobalt mod loader", "Cargador Cobalt"), T("Not installed", "No instalado"),
+                   T("Cobalt is not installed in mods/. Use the Install button below or extract a Cobalt release zip into mods/Cobalt/.",
+                     "Cobalt no está instalado en mods/. Usa el botón Instalar de abajo o extrae un zip de Cobalt en mods/Cobalt/."));
     } else {
         bool cobalt_needs_rb = cmi.on && (!cobalt_compiled || (cobalt_active && cobalt_missing > 0));
         char cdesc[440];
         if (cobalt_needs_rb) {
             need_cobalt_rb = true;
             if (!cobalt_compiled) {
-                snprintf(cdesc, sizeof cdesc,
-                         "Cobalt isn't built into the mods library yet. Use Close and Rebuild below.\n\nPress A to switch it off instead.");
+                snprintf(cdesc, sizeof cdesc, "%s",
+                         T("Cobalt isn't built into the mods library yet. Use Close and Rebuild below.\n\nPress A to switch it off instead.",
+                           "Cobalt aún no está compilado en la biblioteca de mods. Usa Cerrar y recompilar.\n\nPulsa A para desactivarlo."));
             } else {
                 snprintf(cdesc, sizeof cdesc,
-                         "Cobalt is loaded (%d hook(s), %d inline hook(s)), but %d hook(s), %d inline hook(s), and %d "
-                         "code patch word(s) are not built into the game library yet. Use Close and Rebuild below.\n\n"
-                         "Press A to switch it off instead.",
+                         T("Cobalt is loaded (%d hook(s), %d inline hook(s)), but %d hook(s), %d inline hook(s), and %d word(s) are not built yet. Use Close and Rebuild below.",
+                           "Cobalt está cargado (%d hook(s), %d inline), pero faltan %d hook(s), %d inline y %d palabra(s). Usa Cerrar y recompilar."),
                          skyline_hook_count(), skyline_inline_hook_count(), miss_hooks, miss_inline, miss_sky_words);
             }
-            if (opt_action("Cobalt mod loader", "Needs rebuild", cdesc) && !modpatch_set_on(cobalt_idx, false))
+            if (opt_action(T("Cobalt mod loader", "Cargador Cobalt"), T("Needs rebuild", "Recompilar"), cdesc) && !modpatch_set_on(cobalt_idx, false))
                 ImGui::OpenPopup("##modrename");
         } else {
             if (cmi.pending) {
                 snprintf(cdesc, sizeof cdesc, "%s",
-                         cmi.on ? "RESTART NEEDED: Cobalt switched on. Use Restart at the top to load Cobalt and its mods."
-                                : "RESTART NEEDED: Cobalt switched off. Use Restart at the top to disable Cobalt and its mods.");
+                         cmi.on ? T("RESTART NEEDED: Cobalt switched on. Use Restart at the top.", "REINICIO NECESARIO: Cobalt activado. Usa Reiniciar arriba.")
+                                : T("RESTART NEEDED: Cobalt switched off. Use Restart at the top.", "REINICIO NECESARIO: Cobalt desactivado. Usa Reiniciar arriba."));
                 restart = true;
             } else if (cobalt_active) {
                 snprintf(cdesc, sizeof cdesc,
-                         "Active (%d function hook(s), %d inline hook(s)). XML/MSBT patches, .zip mods, Addressables "
-                         "bundles, and compiled .nro plugins are running. Switch off and Restart to disable all Cobalt mods.",
+                         T("Active (%d hook(s), %d inline hook(s)). Switch off and Restart to disable all Cobalt mods.",
+                           "Activo (%d hook(s), %d inline). Desactívalo y Reinicia para apagar todos los mods Cobalt."),
                          skyline_hook_count(), skyline_inline_hook_count());
             } else {
-                snprintf(cdesc, sizeof cdesc,
-                         "Off. All Cobalt mods below are inactive. Switch on and Restart to enable Cobalt and its mods.");
+                snprintf(cdesc, sizeof cdesc, "%s",
+                         T("Off. All Cobalt mods below are inactive. Switch on and Restart to enable.",
+                           "Desactivado. Todos los mods Cobalt están inactivos."));
             }
             bool on = cmi.on;
             for (int j = 0; j < nm; j++) {
@@ -1053,22 +1182,36 @@ static void tab_cobalt(bool in_game) {
                 if (modpatch_info(j, &companion) && modpatch_is_cobalt_companion(&companion))
                     on = on && companion.on;
             }
-            if (opt_toggle("Cobalt mod loader", &on, true, cdesc)) {
+            if (opt_toggle(T("Cobalt mod loader", "Cargador Cobalt"), &on, true, cdesc)) {
                 if (!modpatch_set_on(cobalt_idx, on)) ImGui::OpenPopup("##modrename");
                 else modpatch_info(cobalt_idx, &cmi);
             }
             if (cmi.pending) {
                 restart = true;
                 ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 28 * ImGui::GetFontSize() / 34);
-                ImGui::TextColored(THEME_GOLD, "Needs a restart");
+                ImGui::TextColored(THEME_GOLD, "%s", T("Needs a restart", "Requiere reiniciar"));
             }
         }
     }
 
-    // Dim all Cobalt mods whenever Cobalt mod loader is off or not installed so it's obvious they aren't running.
+    if (g_cobalt_proc != 0) opt_disable_next();
+    const char *cbtn_lbl = (cobalt_idx < 0)
+        ? T("Install Cobalt", "Instalar Cobalt")
+        : T("Check / Update Cobalt", "Comprobar / Actualizar Cobalt");
+    if (opt_action(cbtn_lbl, g_cobalt_proc ? T("Working...", "Trabajando...") : "",
+                   T("Downloads the latest official Cobalt release from GitHub into mods/Cobalt/. Close and Rebuild afterward if updated.",
+                     "Descarga la última versión oficial de Cobalt desde GitHub en mods/Cobalt/. Recompila después si se actualiza.")))
+        cobalt_install_start();
+    if (!g_cobalt_status_msg.empty()) {
+        ImVec4 col = g_cobalt_status_err ? ImVec4(1.0f, 0.72f, 0.25f, 1.0f) : ImVec4(0.55f, 0.92f, 0.62f, 1.0f);
+        ImGui::PushStyleColor(ImGuiCol_Text, col);
+        ImGui::TextWrapped("%s", g_cobalt_status_msg.c_str());
+        ImGui::PopStyleColor();
+    }
+
     bool cobalt_dimmed = (cobalt_idx < 0) || !cmi.on;
     int shown_cobalt = 0;
-    opt_section("Cobalt Mods");
+    opt_section(T("Cobalt Mods", "Mods de Cobalt"));
     for (int i = 0; i < nm; i++) {
         ModPatchInfo mi;
         if (!modpatch_info(i, &mi) || !is_cobalt_entry(mi) || mi.is_cobalt ||
@@ -1076,16 +1219,21 @@ static void tab_cobalt(bool in_game) {
         shown_cobalt++;
         draw_mod_row(i, mi, cobalt_active, cobalt_compiled, cobalt_missing, cobalt_dimmed, restart, need_cobalt_rb);
     }
-    if (shown_cobalt == 0) opt_action("No Cobalt mods", "", help);
+    if (shown_cobalt == 0) opt_action(T("No Cobalt mods", "Sin mods Cobalt"), "", help);
     if (ImGui::BeginPopup("##modrename")) {
-        ImGui::TextUnformatted("Couldn't rename the mod's folder or archive (is another item already named so?).");
+        ImGui::TextUnformatted(T("Couldn't rename the mod's folder or archive (is another item already named so?).",
+                                 "No se pudo renombrar la carpeta o archivo del mod."));
         ImGui::EndPopup();
     }
     (void)restart;
     if (need_cobalt_rb) {
-        opt_section("Rebuild");
+        opt_section(T("Rebuild", "Recompilar"));
         rebuild_rows("cobalt-rebuild", in_game);
     }
+    opt_section(T("Folders", "Carpetas"));
+    if (opt_action(T("Open mods folder", "Abrir carpeta de mods"), "",
+                   T("Opens the mods folder in your file manager.", "Abre la carpeta de mods en el explorador.")))
+        open_folder_in_host(dir);
     opt_end();
 }
 
@@ -1131,35 +1279,57 @@ static void rebuild_notice(ImGuiIO &io, float scale) {
 }
 
 static void tab_about(void) {
-    // (option rows fill the height they're given: the mouse rows get just theirs, the key list follows below)
     float fs = ImGui::GetFontSize(), sc = fs / 34;
-    ImGui::BeginChild("##mousebox", ImVec2(0, fs * 10.6f + 44 * sc), ImGuiChildFlags_None,
+    ImGui::BeginChild("##mousebox", ImVec2(0, fs * 15.0f + 58 * sc), ImGuiChildFlags_None,
                       ImGuiWindowFlags_NavFlattened | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     opt_begin("##mouse", sc);
-    opt_section("Mouse");
-    static const char *mcam[] = {"Off", "Hold right button", "Always"};
-    opt_choice("Mouse camera", &g_settings.mouse_cam, mcam, 3, MOUSE_CAM_HOLD,
-               "Turn the camera with the mouse. Hold right button: while the right mouse button is held. Always: the "
-               "cursor is hidden and the mouse always turns the camera, and right click is B (back). Left click is A "
-               "(confirm) and the wheel steps up / down through lists (with Shift, or tilted: left / right), unless this is Off. The menu (F1 / Esc) gets the cursor back.");
-    opt_slider("Mouse sensitivity", &g_settings.mouse_sens, 0.25f, 4.0f, 0.25f, 1.0f, "%gx", "How fast the mouse turns the camera.");
-    opt_toggle("Invert mouse up / down", &g_settings.mouse_invert, false, "Moving the mouse up tilts the camera the other way.");
-    opt_section("Controller");
-    opt_toggle("Back + Start opens this menu", &g_settings.pad_menu_combo, true,
-               "Holding the controller's Back and Start (Minus and Plus) together opens and closes this menu. It never "
-               "does while L or R is held, so the game's soft reset (L + R + Start + Back) works either way. Off: only "
-               "F1, Esc or the controller's Home / Xbox / PlayStation button open the menu (on a Steam Deck, keep this "
-               "on, or use a keyboard key: its Steam button belongs to Steam).");
+    opt_section(T("Mouse", "Ratón"));
+    const char *mcam[] = {T("Off", "No"), T("Hold right button", "Mantener botón der."), T("Always", "Siempre")};
+    opt_choice(T("Mouse camera", "Cámara con ratón"), &g_settings.mouse_cam, mcam, 3, MOUSE_CAM_HOLD,
+               T("Turn the camera with the mouse. Hold right button: while held. Always: cursor hidden and mouse always turns the camera.",
+                 "Gira la cámara con el ratón. Mantener botón der.: mientras se mantiene. Siempre: oculta el cursor y gira siempre."));
+    opt_slider(T("Mouse sensitivity", "Sensibilidad ratón"), &g_settings.mouse_sens, 0.25f, 4.0f, 0.25f, 1.0f, "%gx",
+               T("How fast the mouse turns the camera.", "Velocidad de giro de la cámara con el ratón."));
+    opt_toggle(T("Invert mouse up / down", "Invertir ratón vertical"), &g_settings.mouse_invert, false,
+               T("Moving the mouse up tilts the camera the other way.", "Invierte el eje vertical del ratón."));
+    opt_section(T("Controller", "Mando"));
+    const char *presets[] = {"Nintendo", "Xbox", T("Custom", "Personalizado")};
+    int cur_preset = bind_face_preset();
+    int sel_preset = cur_preset;
+    if (opt_choice(T("Face button layout", "Distribución botones"), &sel_preset, presets, 3, BIND_FACE_NINTENDO,
+                   T("Quickly switch A/B/X/Y between Nintendo (east=A, south=B) and Xbox (south=A, east=B) positions. Editing individual bindings switches to Custom.",
+                     "Cambia rápido A/B/X/Y entre Nintendo (derecho=A, inferior=B) y Xbox (inferior=A, derecho=B)."))) {
+        if (sel_preset == BIND_FACE_NINTENDO || sel_preset == BIND_FACE_XBOX) {
+            bind_apply_face_preset(sel_preset);
+            settings_save();
+        }
+    }
+    const char *prompts[] = {T("Auto", "Auto"), "Nintendo", "Xbox", "PlayStation"};
+    if (opt_choice(T("Button prompts", "Iconos de botones"), &g_settings.prompts, prompts, 4, PROMPTS_AUTO,
+                   T("Which button icons are shown inside the game.", "Qué iconos de botones muestra el juego.")))
+        settings_save();
+    opt_toggle(T("Back + Start opens this menu", "Back + Start abre menú"), &g_settings.pad_menu_combo, true,
+               T("Holding Back and Start (Minus and Plus) opens and closes this menu (disabled while L or R is held for soft reset).",
+                 "Mantener Back y Start abre y cierra este menú (no actúa si pulsas L o R)."));
     opt_end();
     ImGui::EndChild();
-    header("Controls");
+    header(T("Controls", "Controles"));
     controls_bindings_draw(ImGui::GetFontSize() / 34);
     ImGui::Spacing();
-    header("Menu");
-    ImGui::TextUnformatted("Open / close this menu:  F1, Esc, the controller's Home / Xbox / PlayStation button, or Back + Start");
-    ImGui::TextUnformatted("(Back + Start: not while L / R are held - the game's soft reset - or when turned off above)");
-    ImGui::TextUnformatted("Switch tabs:  L / R  (Q / E)        Back:  B  (Esc)");
-    ImGui::TextUnformatted("Fullscreen:  F11 / Alt+Enter");
+    header(T("Menu & Version", "Menú y versión"));
+    ImGui::TextUnformatted(T("Open / close this menu:  F1, Esc, Home / Guide, or Back + Start",
+                             "Abrir / cerrar menú:  F1, Esc, Home / Guide, o Back + Start"));
+    ImGui::TextUnformatted(T("Switch tabs:  L / R  (Q / E)        Back:  B  (Esc)        Fullscreen:  F11 / Alt+Enter",
+                             "Cambiar pestaña:  L / R  (Q / E)        Volver:  B  (Esc)        Pantalla completa:  F11 / Alt+Enter"));
+    ImGui::Spacing();
+    ImGui::TextColored(THEME_GOLD, RT_APP_NAME " " ENGAGE_VERSION);
+    char utag[64], uurl[256];
+    if (rt_update_available(utag, sizeof utag, uurl, sizeof uurl)) {
+        ImGui::SameLine();
+        char ubtn[128];
+        snprintf(ubtn, sizeof ubtn, T("Update available: %s ->", "Actualización disponible: %s ->"), utag);
+        if (ImGui::SmallButton(ubtn)) SDL_OpenURL(uurl);
+    }
 }
 
 extern "C" bool inventory_overlay_wanted(void);
@@ -1238,13 +1408,14 @@ extern "C" int menu_keyboard_run(const char *initial, int max_len, char *out, in
 // false: nothing of the game is loaded yet - the tabs that need it are greyed out; prelaunch: the start screen's own
 // first tab, game files and fonts, drawn by launcher.mm).
 static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
-    // (id: the page; -1 = Prelaunch)
+    rt_update_check_start();
     struct Tab { const char *name; int id; bool on; };
     Tab tabs[12];
     int ntabs = 0;
-    if (prelaunch) tabs[ntabs++] = {"Game Files", -1, true};
-    static const char *names[] = {"Video", "Audio", "Save Editor", "Randomizer", "Warp", "Cheats & Mods", "Game",
-                                  "Cosmetics", "Controls", "Quit", "Cobalt", "Cloud Save"};
+    if (prelaunch) tabs[ntabs++] = {T("Game Files", "Archivos"), -1, true};
+    const char *names[] = {T("Video", "Vídeo"), "Audio", "Save Editor", "Randomizer", "Warp",
+                           T("Cheats & Mods", "Trucos/Mods"), T("Game", "Juego"), "Cosmetics",
+                           T("Controls", "Controles"), T("Quit", "Salir"), "Cobalt", T("Cloud Save", "Nube")};
     // Controls, Video, Audio, Game, Cheats & Mods, Cobalt, Quit (ids stay: test hooks). Link's Awakening's pages - Save
     // Editor, Randomizer, Warp, Cosmetics - aren't shown: they read and patch that game's memory.
     static const int order[] = {8, 0, 1, 6, 5, 10, 11, 9};
@@ -1352,7 +1523,8 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                     int busy_kind = cloud_save_busy_kind();
                     bool busy = busy_kind != 0;
                     if (available)
-                        ImGui::TextUnformatted(connected ? "OneDrive: Connected" : "OneDrive: Not connected");
+                        ImGui::TextUnformatted(connected ? T("OneDrive: Connected", "OneDrive: Conectado")
+                                                         : T("OneDrive: Not connected", "OneDrive: No conectado"));
                     if (busy) {
                         cloud_save_activity(activity, sizeof activity);
                         static const char *const dots[] = {"", ".", "..", "..."};
@@ -1372,46 +1544,53 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                     }
                     bool on = cloud_save_enabled();
                     if (!available || busy) opt_disable_next();
-                    if (opt_toggle("Cloud Save", &on, false,
-                                   "Synchronize committed Engage saves through your personal OneDrive."))
+                    if (opt_toggle(T("Cloud Save", "Guardado en la nube"), &on, false,
+                                   T("Synchronize committed Engage saves through your personal OneDrive.",
+                                     "Sincroniza tus partidas guardadas mediante tu OneDrive personal.")))
                         cloud_save_enable(on);
                     if (cloud_save_enabled()) {
                         if (!connected) {
                             if (busy) opt_disable_next();
-                            if (opt_action("Connect OneDrive", busy_kind == 1 ? "Waiting..." : "",
-                                           "Open Microsoft sign-in in your browser (use Desktop Mode on Steam Deck).") &&
+                            if (opt_action(T("Connect OneDrive", "Conectar OneDrive"), busy_kind == 1 ? T("Waiting...", "Esperando...") : "",
+                                           T("Open Microsoft sign-in in your browser (use Desktop Mode on Steam Deck).",
+                                             "Abre el inicio de sesión de Microsoft en tu navegador.")) &&
                                 !busy)
                                 cloud_save_connect();
                         }
                         if (!connected || busy) opt_disable_next();
-                        if (opt_action("Sync now", busy_kind == 2 ? "Syncing..." : "",
-                                       "Upload pending saves or check for a newer cloud save.") &&
+                        if (opt_action(T("Sync now", "Sincronizar ahora"), busy_kind == 2 ? T("Syncing...", "Sincronizando...") : "",
+                                       T("Upload pending saves or check for a newer cloud save.",
+                                         "Sube partidas pendientes o busca una versión más reciente en la nube.")) &&
                             connected && !busy)
                             cloud_save_sync_now();
                         if (conflict) {
                             if (busy) opt_disable_next();
-                            if (opt_action("Keep this device's save", busy_kind == 4 ? "Uploading..." : "",
-                                           "Make this device's local saves the active cloud version.") &&
+                            if (opt_action(T("Keep this device's save", "Usar partida local"), busy_kind == 4 ? T("Uploading...", "Subiendo...") : "",
+                                           T("Make this device's local saves the active cloud version.",
+                                             "Convierte las partidas locales en la versión activa en la nube.")) &&
                                 !busy)
                                 ImGui::OpenPopup("Keep this device's save?");
                             if (ImGui::BeginPopupModal("Keep this device's save?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-                                ImGui::TextUnformatted("Upload this device's saves as the new cloud version?");
-                                if (ImGui::Button("Keep local save")) {
+                                ImGui::TextUnformatted(T("Upload this device's saves as the new cloud version?",
+                                                         "¿Subir las partidas de este dispositivo como nueva versión en la nube?"));
+                                if (ImGui::Button(T("Keep local save", "Mantener local"))) {
                                     cloud_save_resolve_local();
                                     ImGui::CloseCurrentPopup();
                                 }
                                 ImGui::SameLine();
-                                if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+                                if (ImGui::Button(T("Cancel", "Cancelar"))) ImGui::CloseCurrentPopup();
                                 ImGui::EndPopup();
                             }
                             if (busy) opt_disable_next();
-                            if (opt_action("Use cloud save", "",
-                                           "Download OneDrive's save on restart after backing up local saves.") &&
+                            if (opt_action(T("Use cloud save", "Usar partida de la nube"), "",
+                                           T("Download OneDrive's save on restart after backing up local saves.",
+                                             "Descarga la partida de OneDrive al reiniciar tras respaldar la local.")) &&
                                 !busy)
                                 ImGui::OpenPopup("Use cloud save?");
                             if (ImGui::BeginPopupModal("Use cloud save?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-                                ImGui::TextUnformatted("The game will restart and apply the cloud save. Your current local save will be backed up first.");
-                                if (ImGui::Button("Use cloud and restart")) {
+                                ImGui::TextUnformatted(T("The game will restart and apply the cloud save. Your current local save will be backed up first.",
+                                                         "El juego se reiniciará para aplicar la partida de la nube. Se respaldará tu partida local."));
+                                if (ImGui::Button(T("Use cloud and restart", "Usar nube y reiniciar"))) {
                                     if (cloud_save_request_resolve_cloud()) {
                                         g_pending_reboot.store(RT_REBOOT_GAME, std::memory_order_release);
                                         set_open(false);
@@ -1419,17 +1598,18 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                                     ImGui::CloseCurrentPopup();
                                 }
                                 ImGui::SameLine();
-                                if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+                                if (ImGui::Button(T("Cancel", "Cancelar"))) ImGui::CloseCurrentPopup();
                                 ImGui::EndPopup();
                             }
                         }
 
                         if (getenv("ENGAGE_CLOUD_MODS") == NULL || strcmp(getenv("ENGAGE_CLOUD_MODS"), "0") != 0) {
-                            opt_section("Mods & Cheats");
+                            opt_section(T("Mods & Cheats", "Mods y Trucos"));
                             bool mods_ready = cloud_save_mods_available();
                             if (!mods_ready || busy) opt_disable_next();
-                            if (opt_action("Sync mods & cheats", busy_kind == 5 ? "Syncing..." : "",
-                                           "Compare OneDrive and local mods/ + cheats.txt: upload missing items to OneDrive and download missing items locally.") &&
+                            if (opt_action(T("Sync mods & cheats", "Sincronizar mods y trucos"), busy_kind == 5 ? T("Syncing...", "Sincronizando...") : "",
+                                           T("Compare OneDrive and local mods/ + cheats.txt: upload missing items to OneDrive and download missing items locally.",
+                                             "Compara OneDrive y mods/ + cheats.txt locales: sube lo que falte y descarga lo que no esté localmente.")) &&
                                 mods_ready && !busy)
                                 cloud_save_sync_mods_now();
                             char mods_status[512];
@@ -1446,28 +1626,33 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                     }
                     if (connected) {
                         if (busy) opt_disable_next();
-                        if (opt_action("Disconnect OneDrive", busy_kind == 3 ? "Disconnecting..." : "",
-                                       "Unlink this device from OneDrive. Local and cloud saves are kept.") &&
+                        if (opt_action(T("Disconnect OneDrive", "Desconectar OneDrive"), busy_kind == 3 ? T("Disconnecting...", "Desconectando...") : "",
+                                       T("Unlink this device from OneDrive. Local and cloud saves are kept.",
+                                         "Desvincula este dispositivo de OneDrive. Las partidas se conservan.")) &&
                             !busy)
                             ImGui::OpenPopup("Disconnect OneDrive?");
                         if (ImGui::BeginPopupModal("Disconnect OneDrive?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-                            ImGui::TextUnformatted("Remove the OneDrive link from this device? Your local and cloud saves are kept.");
-                            if (ImGui::Button("Disconnect")) {
+                            ImGui::TextUnformatted(T("Remove the OneDrive link from this device? Your local and cloud saves are kept.",
+                                                     "¿Desvincular OneDrive de este dispositivo? Tus partidas se conservan."));
+                            if (ImGui::Button(T("Disconnect", "Desconectar"))) {
                                 cloud_save_disconnect();
                                 ImGui::CloseCurrentPopup();
                             }
                             ImGui::SameLine();
-                            if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+                            if (ImGui::Button(T("Cancel", "Cancelar"))) ImGui::CloseCurrentPopup();
                             ImGui::EndPopup();
                         }
                     }
                     if (!available || busy) opt_disable_next();
-                    if (opt_action("Restore latest backup", "", "Restore the latest local Cloud Save backup on restart.") &&
+                    if (opt_action(T("Restore latest backup", "Restaurar último respaldo"), "",
+                                   T("Restore the latest local Cloud Save backup on restart.",
+                                     "Restaura el último respaldo local al reiniciar.")) &&
                         !busy)
                         ImGui::OpenPopup("Restore Cloud Save backup?");
                     if (ImGui::BeginPopupModal("Restore Cloud Save backup?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-                        ImGui::TextUnformatted("The game will restart. Save any current progress first.");
-                        if (ImGui::Button("Restore and restart")) {
+                        ImGui::TextUnformatted(T("The game will restart. Save any current progress first.",
+                                                 "El juego se reiniciará. Guarda cualquier progreso actual."));
+                        if (ImGui::Button(T("Restore and restart", "Restaurar y reiniciar"))) {
                             if (cloud_save_request_restore()) {
                                 g_pending_reboot.store(RT_REBOOT_GAME, std::memory_order_release);
                                 set_open(false);
@@ -1475,9 +1660,14 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                             ImGui::CloseCurrentPopup();
                         }
                         ImGui::SameLine();
-                        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+                        if (ImGui::Button(T("Cancel", "Cancelar"))) ImGui::CloseCurrentPopup();
                         ImGui::EndPopup();
                     }
+                    opt_section(T("Folders", "Carpetas"));
+                    if (opt_action(T("Open saves folder", "Abrir carpeta de partidas"), "",
+                                   T("Opens the local save folder in your file manager.",
+                                     "Abre la carpeta local de partidas en el explorador.")))
+                        open_folder_in_host(host_saves_dir());
                     opt_end();
                     break;
                 }
@@ -1596,7 +1786,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         // header as on the start screen's Settings: the title, and a close X in the corner (B / Esc too). ("Title
         // screen" - rt_request_reboot(RT_REBOOT_TITLE) - is to find a new home; user 2026-10-11.)
         ImGui::PushFont(g_font_big);
-        ImGui::TextColored(THEME_GOLD, "Settings");
+        ImGui::TextColored(THEME_GOLD, "%s", T("Settings", "Ajustes"));
         ImGui::PopFont();
         {
             float bx = 44 * scale;

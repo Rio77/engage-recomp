@@ -1,5 +1,27 @@
 # Engage Recomp
 
+## 1.0.0
+
+**English**
+
+- **Unpacked AppImage & RecompLauncher support (`recomplauncher.json`, `install_core.py`, `app.py`, `release_kit.py`)**: supports running directly from an unpacked `APPDIR` without FUSE or storing a duplicate `.AppImage`, plus RecompLauncher integration (`--prepare --game=<folder>` and plain `Engage-Recomp-1.0.0-linux-x86_64.tar.gz`).
+- **Smart shader preparation (`Makefile`, `runtime/main.c`, `app.py`, `tools/windows/install.py`)**: records `TRANSLATOR_ID` (`--print-translator-id`) and `vk_pipeline_uuid` so shader prep is skipped whenever neither the translator nor GPU driver changed (`ENGAGE_SMART_SHADERS=0` A/B toggle).
+- **Windows installer parity (`tools/windows/install.py`, `build-kit.ps1`, `windows.rc`)**: in-place upgrades reusing `extracted/` and `build/` with incremental relinking, smart DLC & Cobalt detection, pruning old `runtime/<uuid>` folders, and `Fire Emblem Engage Recomp.lnk` shortcut naming (`ENGAGE_WIN_INPLACE_UPDATE=0` A/B toggle).
+- **Bilingual `F1` menu & v1.0.0 polish (`ui_i18n.h`, `update_check.h`, `launcher.mm`, `controls_ui.mm`, `menu.mm`)**: automatic English/Spanish UI (`ENGAGE_MENU_LANG=en|es` toggle), real GitHub update checker targeting `Rio77/engage-recomp` (`ENGAGE_UPDATE_CHECK=0` toggle), and cleanup of residual `Three Houses` / `LASRecomp` strings.
+- **Controller presets & quick actions (`input_bind.h`, `bindings.c`, `menu.mm`)**: instant Nintendo ↔ Xbox face button layout presets (`bind_face_preset` / `bind_apply_face_preset`) and button glyph selector under **F1 → Controls**, quick **Open mods folder** / **Open saves folder** buttons, and async **Install / Check / Update Cobalt** inside **F1 → Cobalt** (`ENGAGE_COBALT_ONLINE=0` toggle).
+- **Steam Deck custom artwork & auto-register (`docs/steam-art/`, `tools/linux/steam_register.py`)**: custom transparent `logo.png`, `hero_1920x620.png`, `wide_920x430.png`, `capsule_600x900.png`, and `icon.png`, plus binary VDF `shortcuts.vdf` registration and `config/grid/` copy (`--register-steam`, `ENGAGE_STEAM_ART=0` toggle).
+- **Documentation & screenshots**: added `docs/screenshots/` gallery to `README.md` / `LEEME.md` and `docs/CLOUD-SAVE.md`.
+
+**Español**
+
+- **Soporte de AppImages desempaquetados y RecompLauncher (`recomplauncher.json`, `install_core.py`, `app.py`, `release_kit.py`)**: permite ejecutar directamente desde `APPDIR` sin FUSE ni duplicar el `.AppImage`, además de integrar RecompLauncher (`--prepare --game=<carpeta>` y `Engage-Recomp-1.0.0-linux-x86_64.tar.gz`).
+- **Preparación inteligente de shaders (`Makefile`, `runtime/main.c`, `app.py`, `tools/windows/install.py`)**: registra `TRANSLATOR_ID` (`--print-translator-id`) y `vk_pipeline_uuid` para omitir repreparaciones cuando ni el traductor ni el driver cambiaron (`ENGAGE_SMART_SHADERS=0`).
+- **Paridad del instalador en Windows (`tools/windows/install.py`, `build-kit.ps1`, `windows.rc`)**: actualizaciones en el lugar reutilizando `extracted/` y `build/` con relink incremental, detección inteligente de DLC y Cobalt, limpieza de `runtime/<uuid>` antiguos y acceso directo `Fire Emblem Engage Recomp.lnk` (`ENGAGE_WIN_INPLACE_UPDATE=0`).
+- **Menú `F1` bilingüe y pulido 1.0.0 (`ui_i18n.h`, `update_check.h`, `launcher.mm`, `controls_ui.mm`, `menu.mm`)**: interfaz automática en español/inglés (`ENGAGE_MENU_LANG=es|en`), comprobador real de actualizaciones hacia `Rio77/engage-recomp` (`ENGAGE_UPDATE_CHECK=0`) y limpieza de cadenas heredadas.
+- **Presets de mando y acciones rápidas (`input_bind.h`, `bindings.c`, `menu.mm`)**: presets Nintendo ↔ Xbox (`bind_face_preset` / `bind_apply_face_preset`) y selector de iconos en **F1 → Controles**, botones **Abrir carpeta de mods** / **Abrir carpeta de partidas** y gestor **Instalar / Comprobar / Actualizar Cobalt** en **F1 → Cobalt** (`ENGAGE_COBALT_ONLINE=0`).
+- **Artwork personalizado y registro en Steam Deck (`docs/steam-art/`, `tools/linux/steam_register.py`)**: incluye `logo.png` transparente, `hero_1920x620.png`, `wide_920x430.png`, `capsule_600x900.png` e `icon.png`, junto con registro automático en `shortcuts.vdf` y copia a `config/grid/` (`--register-steam`, `ENGAGE_STEAM_ART=0`).
+- **Documentación y capturas**: galería `docs/screenshots/` en `README.md` / `LEEME.md` y documentación `docs/CLOUD-SAVE.md`.
+
 ## 0.3.12
 
 **English**

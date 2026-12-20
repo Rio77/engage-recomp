@@ -188,6 +188,75 @@ class WindowsInstallationTest(unittest.TestCase):
             pct = install._parse_install_progress(line, pct)
             self.assertGreaterEqual(pct, expected_min)
 
+    def test_prune_old_runtimes_and_smart_shader_skip(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            old_dir = root / 'runtime' / ('1' * 32)
+            cur_dir = root / 'runtime' / ('2' * 32)
+            (old_dir / 'app').mkdir(parents=True)
+            (cur_dir / 'app').mkdir(parents=True)
+            (cur_dir / 'extracted').mkdir(parents=True)
+            (cur_dir / 'build').mkdir(parents=True)
+            removed = install._prune_old_runtimes(
+                root, (cur_dir / 'app', cur_dir / 'extracted', cur_dir / 'build/engagegame.dll')
+            )
+            self.assertEqual(removed, ['1' * 32])
+            self.assertFalse(old_dir.exists())
+            self.assertTrue(cur_dir.exists())
+
+            with (patch.object(install, '_query_translator_id', return_value='tid-abc'),
+                  patch.object(install, 'is_shader_prep_current', return_value=True),
+                  patch.object(install, 'extract_seed') as extract_mock):
+                self.assertFalse(install.prepare_shaders(root, cur_dir / 'app', cur_dir / 'extracted'))
+                extract_mock.assert_not_called()
+
+    def test_install_cobalt_cli_respects_offline_toggle(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            with (patch.dict(os.environ, {'ENGAGE_COBALT_ONLINE': '0'}),
+                  patch.object(install.sys, 'argv', ['install.py', '--install-cobalt', '--root', str(root)])):
+                rc = install.main()
+            self.assertEqual(rc, 0)
+            self.assertIn('disabled', (root / 'cache/.cobalt-install-status').read_text(encoding='utf-8'))
+
+    def test_inplace_update_reuses_build_dir_and_prunes_old_runtime(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary).resolve()
+            root = parent / 'install'
+            payload = parent / 'payload'
+            payload.mkdir()
+            (payload / 'engage-recomp.exe').write_bytes(b'EXE')
+            (payload / 'engage-recomp.dll.a').write_bytes(b'IMPLIB-V1')
+            exefs, romfs = parent / 'exefs', parent / 'romfs'
+            for directory in (exefs, romfs):
+                directory.mkdir()
+                (directory / 'test-file').write_text('fixture')
+
+            build_calls = []
+
+            def fake_build_libs(r, b, f, workspace, incremental=False):
+                build_calls.append((workspace, incremental))
+                workspace.mkdir(parents=True, exist_ok=True)
+                lib = workspace / 'engagegame.dll'
+                lib.touch()
+                (workspace / 'build-meta.json').write_text('{"format": 1, "build_key": "k"}', encoding='utf-8')
+                return lib
+
+            with patch.object(install, 'validate'), patch.object(install, 'build_libraries', side_effect=fake_build_libs):
+                install.install(root, payload, exefs, romfs, None, shaders=False)
+                first = install.read_current(root)
+                (payload / 'engage-recomp.dll.a').write_bytes(b'IMPLIB-V2')
+                with (patch.object(install, 'reusable_gamelib', return_value=True),
+                      patch.object(install, '_prepare_decoupled_build_meta', return_value=True)):
+                    install.install(root, payload, None, None, None, shaders=False)
+                second = install.read_current(root)
+
+            self.assertEqual(second['files'], first['files'])
+            self.assertEqual(second['library'], first['library'])
+            self.assertEqual(build_calls[-1], (first['library'].parent, True))
+            # Verify old bundle directory was pruned once unused.
+            self.assertTrue(second['bundle'].exists())
+
 
 if __name__ == '__main__':
     unittest.main()

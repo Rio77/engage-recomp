@@ -103,6 +103,38 @@ void bind_reset(int dev) {
     result(5, dev, -1, -1);
 }
 
+int bind_face_preset(void) {
+    if (g_bind_pad[BIND_A] == SDL_GAMEPAD_BUTTON_EAST &&
+        g_bind_pad[BIND_B] == SDL_GAMEPAD_BUTTON_SOUTH &&
+        g_bind_pad[BIND_X] == SDL_GAMEPAD_BUTTON_NORTH &&
+        g_bind_pad[BIND_Y] == SDL_GAMEPAD_BUTTON_WEST)
+        return BIND_FACE_NINTENDO;
+    if (g_bind_pad[BIND_A] == SDL_GAMEPAD_BUTTON_SOUTH &&
+        g_bind_pad[BIND_B] == SDL_GAMEPAD_BUTTON_EAST &&
+        g_bind_pad[BIND_X] == SDL_GAMEPAD_BUTTON_WEST &&
+        g_bind_pad[BIND_Y] == SDL_GAMEPAD_BUTTON_NORTH)
+        return BIND_FACE_XBOX;
+    return BIND_FACE_CUSTOM;
+}
+
+void bind_apply_face_preset(int preset) {
+    if (preset == BIND_FACE_NINTENDO) {
+        g_bind_pad[BIND_A] = SDL_GAMEPAD_BUTTON_EAST;
+        g_bind_pad[BIND_B] = SDL_GAMEPAD_BUTTON_SOUTH;
+        g_bind_pad[BIND_X] = SDL_GAMEPAD_BUTTON_NORTH;
+        g_bind_pad[BIND_Y] = SDL_GAMEPAD_BUTTON_WEST;
+        LOG("[input] controller face button preset -> Nintendo\n");
+        result(5, BIND_DEV_PAD, -1, -1);
+    } else if (preset == BIND_FACE_XBOX) {
+        g_bind_pad[BIND_A] = SDL_GAMEPAD_BUTTON_SOUTH;
+        g_bind_pad[BIND_B] = SDL_GAMEPAD_BUTTON_EAST;
+        g_bind_pad[BIND_X] = SDL_GAMEPAD_BUTTON_WEST;
+        g_bind_pad[BIND_Y] = SDL_GAMEPAD_BUTTON_NORTH;
+        LOG("[input] controller face button preset -> Xbox\n");
+        result(5, BIND_DEV_PAD, -1, -1);
+    }
+}
+
 bool bind_is_default(int dev) {
     return dev == BIND_DEV_PAD ? !memcmp(g_bind_pad, k_def_pad, sizeof g_bind_pad) : !memcmp(g_bind_key, k_def_key, sizeof g_bind_key);
 }

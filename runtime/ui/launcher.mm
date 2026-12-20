@@ -25,6 +25,7 @@
 #include "option_rows.h"
 #include "osk.h"
 #include "theme.h"
+#include "update_check.h"
 #ifdef __APPLE__
 #include "imgui_impl_metal.h"
 #else
@@ -86,18 +87,17 @@ static void save_png(id<MTLTexture> tex, const char *path) {
 // Fire Emblem: Three Houses' program id (exefs/main.npdm): the game files are checked by it. Its romfs has nx/ at the top.
 #define FE3H_PROGRAM_ID 0x010055D009F78000ull
 #define ROMFS_MARKER "nx"
-// The release tag this build is (also names the release files; Makefile / tools/bundle_macos.sh / make_dmg.sh read
-// it): beta_<n> until 1.0, then v<major>.<minor>.<patch>.
-#define LARECOMP_VERSION "beta_4"
-// This fork's own release version (the Makefile's release file names, the start screen's corner)
-#define FE3H_VERSION "0.1.7-linux-opt4"
+// The release tag this build is: v<major>.<minor>.<patch>.
+#define LARECOMP_VERSION "v" ENGAGE_VERSION
+// This fork's own release version (the start screen's corner, F1 menu)
+#define FE3H_VERSION ENGAGE_VERSION
 
 // ------------------------------------------------------------------ update check
-// The start screen asks GitHub for the project's releases once per launch (a background curl, which macOS and
+// Asks GitHub for the project's releases once per launch (a background curl, which Linux, macOS and
 // Windows 10+ ship) and offers the best one if it outranks this build: any v1.0.0+ above every beta, betas by
 // number; other tags (the alpha_* ones) are ignored. Offline / no curl / anything unexpected: nothing is shown.
-#define RELEASES_URL "https://api.github.com/repos/peiikai/LASRecomp/releases?per_page=100"
-#define RELEASE_PAGE "https://github.com/peiikai/LASRecomp/releases/tag/"
+#define RELEASES_URL "https://api.github.com/repos/Rio77/engage-recomp/releases?per_page=100"
+#define RELEASE_PAGE "https://github.com/Rio77/engage-recomp/releases/tag/"
 
 static long long tag_rank(const std::string &t) {
     int n, a, b, c;
@@ -138,7 +138,7 @@ static void *update_thread(void *) {
         std::string out = std::string(rt_data_root()) + "/cache/releases.json";
         mkdir((std::string(rt_data_root()) + "/cache").c_str(), 0755);
         const char *av[] = {curl.c_str(), "-fsSL", "--max-time", "15", "-H", "Accept: application/vnd.github+json",
-                            "-A", "LASRecomp/" LARECOMP_VERSION, RELEASES_URL, NULL};
+                            "-A", "EngageRecomp/" ENGAGE_VERSION, RELEASES_URL, NULL};
         PlatProc p = plat_spawn(av, out.c_str(), false);
         if (!p || plat_proc_wait(p, true) != 0) { remove(out.c_str()); return NULL; }
         if (FILE *f = fopen(out.c_str(), "rb")) {
@@ -163,6 +163,31 @@ static void *update_thread(void *) {
     g_update_tag = best;
     pthread_mutex_unlock(&g_update_lock);
     return NULL;
+}
+
+static std::atomic<bool> g_update_started{false};
+
+extern "C" void rt_update_check_start(void) {
+    if (g_update_started.exchange(true)) return;
+    if (const char *v = getenv("ENGAGE_UPDATE_CHECK")) {
+        if (!strcmp(v, "0")) return;
+    }
+    if (const char *v = getenv("LARECOMP_NO_UPDATE_CHECK")) {
+        if (!strcmp(v, "1")) return;
+    }
+    if (getenv("LARECOMP_INPUT") && !getenv("LARECOMP_UPDATE_TAGS")) return;
+    pthread_t th;
+    if (pthread_create(&th, NULL, update_thread, NULL) == 0) pthread_detach(th);
+}
+
+extern "C" bool rt_update_available(char *tag, size_t tag_cap, char *url, size_t url_cap) {
+    pthread_mutex_lock(&g_update_lock);
+    std::string best = g_update_tag;
+    pthread_mutex_unlock(&g_update_lock);
+    if (best.empty()) return false;
+    if (tag && tag_cap) snprintf(tag, tag_cap, "%s", best.c_str());
+    if (url && url_cap) snprintf(url, url_cap, "%s%s", RELEASE_PAGE, best.c_str());
+    return true;
 }
 
 // ------------------------------------------------------------------ game files
@@ -214,7 +239,7 @@ static std::string check_copied_files(const std::string &root) {
     uint64_t id = npdm_program_id(root + "/exefs/main.npdm");
     if (id != FE3H_PROGRAM_ID) {
         fprintf(stderr, "[launcher] exefs/main.npdm: program id %016llx\n", (unsigned long long)id);
-        return "Not Fire Emblem: Three Houses";
+        return "Not Fire Emblem Engage";
     }
     if (!file_exists(root + "/romfs/" ROMFS_MARKER)) return "Game data missing";
     {  // (counted again only when the romfs folder changes: the settings page asks every frame)
@@ -268,10 +293,10 @@ static void set_failure(int k) {
         "Choose the folder that holds the game files.",
         "Choose the folder that holds the game files.",
         "Make sure there's about 12 GB free and try again.",
-        "Choose the files of Fire Emblem: Three Houses, version 1.2.0 (the game with its update applied).",
+        "Choose the files of Fire Emblem Engage, version 2.0.0 (the game with its update applied).",
         "Some files are missing. Choose the folder again; if it happens again, copy your extracted game files again.",
         "Make sure there's about 2 GB free and try again. If it keeps happening, report it on GitHub.",
-        "Those are the files of the 1.2.0 update alone. Extract the base game with the update applied (one romfs "
+        "Those are the files of the 2.0.0 update alone. Extract the base game with the update applied (one romfs "
         "folder holding both) and choose that folder."};
     if (k >= 1 && k <= 7) set_job(head[k], true, hint[k]);
 }
@@ -999,7 +1024,7 @@ static void prelaunch_tab(float sc) {
 extern "C" void launcher_run(const char *root) {
     g_root = root;
     g_start_screen = 1;
-    // (no update check: it asks LAS Recomp's GitHub releases, and this fork has none)
+    rt_update_check_start();
     ui_window_init();
     SDL_Window *win = ui_window();
     g_launcher_win = win;
@@ -1241,7 +1266,7 @@ extern "C" void launcher_run(const char *root) {
                 };
                 spaced(ImVec2(o.x + x0 + 3 * s, o.y + 130 * s), "FIRE EMBLEM", IM_COL32(222, 204, 160, 255));
                 text_fx(dl, g_font_serif, big, ImVec2(o.x + x0, o.y + 160 * s), IM_COL32(248, 236, 204, 255),
-                        IM_COL32(196, 152, 82, 255), "Three Houses", 2 * s);
+                        IM_COL32(196, 152, 82, 255), "Engage", 2 * s);
                 spaced(ImVec2(o.x + x0 + 3 * s, o.y + 255 * s), "RECOMPILED", IM_COL32(196, 206, 214, 235));
             }
             ImGui::PopFont();
@@ -1443,8 +1468,8 @@ extern "C" void launcher_run(const char *root) {
                     dl->AddLine(ImVec2(x, cy), ImVec2(x + u * 0.35f, cy + u * 0.35f), g, fs * 0.11f);
                     dl->AddLine(ImVec2(x + u * 0.35f, cy + u * 0.35f), ImVec2(x + u, cy - u * 0.4f), g, fs * 0.11f);
                 };
-                std::string src_d = "The folder with your own game folders (exefs/romfs) of Fire Emblem: Three Houses for "
-                                    "Nintendo Switch, version 1.2.0. The game isn't included with " RT_APP_NAME ".";
+                std::string src_d = "The folder with your own game folders (exefs/romfs) of Fire Emblem Engage for "
+                                    "Nintendo Switch, version 2.0.0. The game isn't included with " RT_APP_NAME ".";
                 if (!src.empty()) src_d += "\n\nChosen: " + src;
                 // the step that's running / its result, under the rows and in the Set up row's explanation
                 const std::string &job_line = job;
@@ -1590,8 +1615,8 @@ extern "C" void launcher_run(const char *root) {
                         closedir(d);
                     }
                 }
-                if (ndlc) ImGui::TextColored(ImVec4(0.66f, 0.76f, 0.98f, 1), "Nintendo Switch  \xc2\xb7  v1.2.0  \xc2\xb7  %d DLC pack%s", ndlc, ndlc == 1 ? "" : "s");
-                else ImGui::TextColored(ImVec4(0.66f, 0.76f, 0.98f, 1), "Nintendo Switch  \xc2\xb7  v1.2.0");
+                if (ndlc) ImGui::TextColored(ImVec4(0.66f, 0.76f, 0.98f, 1), "Nintendo Switch  \xc2\xb7  v2.0.0  \xc2\xb7  %d DLC pack%s", ndlc, ndlc == 1 ? "" : "s");
+                else ImGui::TextColored(ImVec4(0.66f, 0.76f, 0.98f, 1), "Nintendo Switch  \xc2\xb7  v2.0.0");
             } else {
                 ImGui::TextColored(ImVec4(1, 0.72f, 0.4f, 1), "!  %s", busy ? "Setting up the game files..." : status.c_str());
                 ImGui::SetCursorPosX(x0);

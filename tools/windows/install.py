@@ -16,8 +16,12 @@ if not getattr(sys, 'frozen', False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'linux'))
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'shader_prep'))
 
-from app import _copy_tree_parallel, copy_dlc, download_and_install_cobalt, validate, validate_dlc
-from engage_build import MOD_LIBRARY, build, build_modlib, has_cobalt_mod, missing_code_patches, reusable_gamelib
+from app import (_copy_tree_parallel, _find_existing_cobalt_dir, _query_translator_id,
+                 copy_dlc, download_and_install_cobalt, fetch_cobalt_release_url,
+                 installed_cobalt_tag, installed_dlc_ids, is_shader_prep_current,
+                 merge_dlc_in_place, read_vk_pipeline_uuid, validate, validate_dlc)
+from engage_build import (MOD_LIBRARY, _compiler_cmd, _windows_build_key, build,
+                          build_modlib, has_cobalt_mod, missing_code_patches, reusable_gamelib)
 from install_core import Installation, atomic_json, digest
 from engage_shader_extract import extract_seed
 
@@ -220,13 +224,87 @@ def run_cobalt_probe(root, bundle, files, library, mods_library):
             print('[Cobalt] Hook discovery timed out. Keeping any recorded hooks.', flush=True)
 
 
-def prepare_shaders(root, bundle, files):
+def prepare_shaders(root, bundle, files, *, force=False):
+    engage_exe = bundle / 'engage-recomp.exe'
+    bin_sha = digest(engage_exe) if engage_exe.is_file() else ''
+    translator_id = _query_translator_id(engage_exe)
+    if not force and is_shader_prep_current(root, '', bin_sha, translator_id):
+        print('[shaders] existing shader cache is up to date; skipping', flush=True)
+        return False
     with tempfile.TemporaryDirectory(prefix='shader-', dir=root / '.installer-work') as workspace:
         seed = Path(workspace) / 'seed.bin'
         extract_seed(exefs=files / 'exefs', romfs=files / 'romfs', out_seed=seed,
                      data_dir=bundle / 'shader-data')
-        subprocess.run([str(bundle / 'engage-recomp.exe'), '--data-root', str(root),
+        subprocess.run([str(engage_exe), '--data-root', str(root),
                         '--prepare-shaders', str(seed)], cwd=root, check=True)
+    cache = root / 'cache'
+    cache.mkdir(parents=True, exist_ok=True)
+    vk_uuid = read_vk_pipeline_uuid(cache)
+    atomic_json(cache / 'prepare-meta.json', {
+        'format': 1,
+        'status': 'complete',
+        'app_sha256': '',
+        'bin_sha256': bin_sha,
+        'translator_id': translator_id,
+        'vk_pipeline_uuid': vk_uuid,
+    })
+    return True
+
+
+def _prune_old_runtimes(root: Path, active_paths):
+    """Remove superseded runtime/<uuid> directories not referenced by current-windows.json."""
+    rt_root = root / 'runtime'
+    if not rt_root.is_dir() or rt_root.is_symlink():
+        return []
+    keep = set()
+    for p in active_paths:
+        try:
+            rel = Path(p).resolve().relative_to(rt_root.resolve())
+            if rel.parts:
+                keep.add(rel.parts[0])
+        except ValueError:
+            pass
+    removed = []
+    for entry in rt_root.iterdir():
+        if entry.is_symlink() or not entry.is_dir() or entry.name in keep:
+            continue
+        if re.fullmatch(r'[0-9a-f]{32}', entry.name):
+            shutil.rmtree(entry, ignore_errors=True)
+            removed.append(entry.name)
+    return removed
+
+
+def _cobalt_needs_install_or_update(mods: Path) -> bool:
+    cobalt_dir = _find_existing_cobalt_dir(mods)
+    if cobalt_dir is None:
+        return True
+    if os.environ.get('ENGAGE_COBALT_ONLINE') == '0':
+        return False
+    cur_tag = installed_cobalt_tag(cobalt_dir)
+    if not cur_tag:
+        return False
+    try:
+        latest_tag, _ = fetch_cobalt_release_url()
+    except Exception:
+        return False
+    return bool(latest_tag) and latest_tag != cur_tag
+
+
+def _prepare_decoupled_build_meta(bundle: Path, build_dir: Path):
+    meta_path = build_dir / 'build-meta.json'
+    if not meta_path.is_file():
+        return False
+    try:
+        meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        compiler = _compiler_cmd(bundle, build_dir / 'source/runtime')
+        new_key = _windows_build_key(compiler, bundle / 'gamelib-src')
+        if meta.get('build_key') != new_key:
+            meta['build_key'] = new_key
+            meta.pop('link_key', None)
+            atomic_json(meta_path, meta)
+        return True
+    except (OSError, ValueError, KeyError):
+        return False
 
 
 def create_desktop_shortcut(launcher):
@@ -235,7 +313,7 @@ def create_desktop_shortcut(launcher):
 $ErrorActionPreference = 'Stop'
 $desktop = [Environment]::GetFolderPath('DesktopDirectory')
 $shell = New-Object -ComObject WScript.Shell
-$link = $shell.CreateShortcut((Join-Path $desktop 'Engage Recomp.lnk'))
+$link = $shell.CreateShortcut((Join-Path $desktop 'Fire Emblem Engage Recomp.lnk'))
 $link.TargetPath = $env:ENGAGE_SHORTCUT_TARGET
 $link.WorkingDirectory = Split-Path -Parent $link.TargetPath
 $link.IconLocation = $link.TargetPath + ',0'
@@ -272,7 +350,11 @@ def install(root, payload, exefs, romfs, dlc, shaders=True, cobalt=False):
             print('Copiando runtime / Copying runtime', flush=True)
             shutil.copytree(payload, bundle)
             files = current['files'] if current else None
-            if exefs is not None or imports:
+            inplace = bool(current and exefs is None and os.environ.get('ENGAGE_WIN_INPLACE_UPDATE', '1') != '0')
+            if inplace and imports:
+                print('Fusionando DLC / Merging DLC in place', flush=True)
+                merge_dlc_in_place(imports, files)
+            elif exefs is not None or imports:
                 files = stage / 'extracted'
                 old = current['files'] if current else None
                 print('Copiando datos / Copying game files', flush=True)
@@ -284,9 +366,12 @@ def install(root, payload, exefs, romfs, dlc, shaders=True, cobalt=False):
                         if entry.is_dir() and entry.name.upper() not in imported_ids:
                             _copy_tree_parallel(entry, files / 'dlc' / entry.name)
                 copy_dlc(imports, files / 'dlc')
+            elif current:
+                print(f'DLC instalados / Installed DLCs: {sorted(installed_dlc_ids(files))}', flush=True)
 
             mods = root / 'mods'
-            if cobalt and not has_cobalt_mod(mods) and not (mods / 'Cobalt').exists():
+            want_cobalt = cobalt and _cobalt_needs_install_or_update(mods)
+            if want_cobalt and not has_cobalt_mod(mods) and not (mods / 'Cobalt').exists():
                 print('Descargando Cobalt / Downloading Cobalt', flush=True)
                 staged_mods = stage / 'mods'
                 if mods.is_dir():
@@ -307,6 +392,11 @@ def install(root, payload, exefs, romfs, dlc, shaders=True, cobalt=False):
                     and not missing_code_patches(current['library'], files / 'exefs/main', root / 'cheats.txt',
                                                  root / 'mods', root / 'cache/cobalt-needs.txt')):
                 library = current['library']
+            elif (inplace and reusable_gamelib(current['library'])
+                    and not (current['library'].parent / '.gamelib-build-in-progress').exists()
+                    and _prepare_decoupled_build_meta(bundle, current['library'].parent)):
+                print('Actualizando biblioteca incrementalmente / Incremental relink', flush=True)
+                library = build_libraries(root, bundle, files, current['library'].parent, incremental=True)
             else:
                 library = build_libraries(root, bundle, files, stage / 'build')
             if getattr(sys, 'frozen', False):
@@ -315,6 +405,7 @@ def install(root, payload, exefs, romfs, dlc, shaders=True, cobalt=False):
                 shutil.copyfile(bundle / 'Play Engage.exe', staged_launcher)
                 staged_launcher.replace(launcher)
             activate(root, bundle, files, library)
+            _prune_old_runtimes(root, (bundle, files, library))
         except BaseException:
             if added_cobalt is not None:
                 shutil.rmtree(added_cobalt, ignore_errors=True)
@@ -550,6 +641,7 @@ def main():
     parser.add_argument('--no-shaders', action='store_true')
     parser.add_argument('--cobalt', action='store_true')
     parser.add_argument('--prepare-shaders', action='store_true')
+    parser.add_argument('--install-cobalt', action='store_true')
     parent = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path.cwd()
     parser.add_argument('--root', type=Path, default=parent)
     parser.add_argument('--payload', type=Path, default=parent / 'runtime')
@@ -559,6 +651,23 @@ def main():
     for name in ('exefs', 'romfs', 'dlc'):
         parser.add_argument('--' + name, type=Path)
     args = parser.parse_args()
+    if args.install_cobalt:
+        root = Path(args.root).expanduser().resolve()
+        cache = root / 'cache'
+        cache.mkdir(parents=True, exist_ok=True)
+        status_file = cache / '.cobalt-install-status'
+        if os.environ.get('ENGAGE_COBALT_ONLINE') == '0':
+            status_file.write_text('Cobalt online download disabled (ENGAGE_COBALT_ONLINE=0).', encoding='utf-8')
+            return 0
+        try:
+            status_file.write_text('Checking latest Cobalt release...', encoding='utf-8')
+            tag, _ = download_and_install_cobalt(root / 'mods')
+            (cache / 'cobalt-needs.txt').unlink(missing_ok=True)
+            status_file.write_text(f'Installed Cobalt {tag}. Use Close and Rebuild to apply.', encoding='utf-8')
+        except Exception as err:
+            status_file.write_text(f'ERROR: Cobalt install failed: {err}', encoding='utf-8')
+            return 1
+        return 0
     if args.install:
         install(args.root, args.payload, args.exefs, args.romfs, args.dlc,
                 shaders=not args.no_shaders, cobalt=args.cobalt)
@@ -568,7 +677,7 @@ def main():
             current = read_current(installation.root)
             if current is None:
                 raise ValueError('Engage Recomp is not installed in this folder.')
-            prepare_shaders(installation.root, current['bundle'], current['files'])
+            prepare_shaders(installation.root, current['bundle'], current['files'], force=True)
     elif args.play or Path(sys.executable).stem.lower() == 'play engage':
         return play(args.root, bundle=args.bundle, files=args.files, library=args.library)
     else:

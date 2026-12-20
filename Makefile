@@ -132,7 +132,7 @@ $(B)/obj/tools/gamelib_entry.o: tools/gamelib_entry.c $(GAMELIB_SRCS)
 # the shader translator's id: cached translations (cache/xlat, runtime/nvn/vulkan/exec.c) from another one aren't used
 TRANSLATOR_ID := $(shell LC_ALL=C cat runtime/nvn/maxwell/translate.c runtime/nvn/maxwell/shader.h runtime/nvn/maxwell/scf*.[ch] | (shasum -a 256 2>/dev/null || sha256sum) | cut -c1-16)
 $(B)/rt/nvn/vulkan/exec.o: runtime/nvn/maxwell/translate.c $(wildcard runtime/nvn/maxwell/scf*.[ch])
-$(B)/rt/nvn/vulkan/exec.o: RTFLAGS += -DTRANSLATOR_ID='"$(TRANSLATOR_ID)"'
+$(B)/rt/nvn/vulkan/exec.o $(B)/rt/main.o: RTFLAGS += -DTRANSLATOR_ID='"$(TRANSLATOR_ID)"'
 $(B)/rt/gamelib.o: $(GAMELIB_SRCS)
 $(B)/rt/gamelib.o $(B)/rt/modlib.o: RTFLAGS += -DGAMELIB_ID='"$(GAMELIB_ID)"'
 # the start screen's build of it (runtime/gamebuild.c) uses the same flags
@@ -308,7 +308,7 @@ appimages:
 smoketest:
 	tools/linux/smoketest.sh
 
-.PHONY: dmg all gen gen-main gen-helper gen-objs runtime-objs deps deps-windows app dist rando-helper appimage appimages smoketest test-nvn test-nvn-sanitizers test-maxwell-depth-equal test-nfp test-settings test-libc-hle test-skyline test-cobalt test-guest-abi test-kernel-regions test-eshop test-vk-queue test-steady-clock
+.PHONY: dmg all gen gen-main gen-helper gen-objs runtime-objs deps deps-windows app dist rando-helper appimage appimages smoketest test-nvn test-nvn-sanitizers test-maxwell-depth-equal test-nfp test-settings test-bindings test-libc-hle test-skyline test-cobalt test-guest-abi test-kernel-regions test-eshop test-vk-queue test-steady-clock
 
 NVN_TEST_PHASE ?= 5
 NVN_TEST_CFLAGS := -O2 -g -fno-strict-aliasing -ffunction-sections -fdata-sections -Iruntime -Iruntime/nvn $(OSFLAGS) -DNVN_TEST_PHASE=$(NVN_TEST_PHASE)
@@ -354,6 +354,11 @@ test-settings:
 	@mkdir -p $(B)/nvn-tests
 	$(CC) -O2 -g -fno-strict-aliasing -Wall -Wextra -Iruntime -Iruntime/nvn $(OSFLAGS) tools/test_settings.c runtime/settings.c runtime/nvn/output_scale.c -lm -o $(B)/nvn-tests/test_settings
 	$(B)/nvn-tests/test_settings
+
+test-bindings:
+	@mkdir -p $(B)/nvn-tests
+	$(CC) -O2 -g -fno-strict-aliasing -Wall -Wextra -Iruntime $(DEPINC) $(OSFLAGS) tools/test_bindings.c runtime/hle/bindings.c $(if $(DEPS),-L$(DEPS)/lib -Wl$(comma)-rpath$(comma)$(DEPS)/lib) -lSDL3 -o $(B)/nvn-tests/test_bindings
+	$(B)/nvn-tests/test_bindings
 
 test-modpatch:
 	@mkdir -p $(B)/nvn-tests

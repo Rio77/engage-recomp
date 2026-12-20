@@ -30,7 +30,8 @@ from engage_build import (GAMELIB_ID, build, build_modlib, compiled_hooks, has_c
 from install_core import Installation, atomic_json, digest, sync_dir
 from processes import stop_session
 
-VERSION = '0.3.12'
+VERSION = '1.0.0'
+BUILD_MARKER = 'engage-build.json'
 BUNDLE = Path(__file__).resolve().parents[2] / 'bin'
 ES = os.environ.get('LANG', '').startswith('es')
 SHADER_CACHE_RESERVE = 512 * 1024**2
@@ -63,6 +64,53 @@ KNOWN_ENGAGE_DLCS = frozenset({
 
 
 def tr(es, en): return es if ES else en
+
+
+def launcher_data() -> Path | None:
+    """Return RecompLauncher's {data} folder when launched under RECOMPLAUNCHER=1, else None."""
+    data = os.environ.get('RECOMPLAUNCHER_DATA')
+    return Path(data) if os.environ.get('RECOMPLAUNCHER') == '1' and data else None
+
+
+def default_root() -> Path:
+    return launcher_data() or Path.home() / 'Games/Engage-Recomp'
+
+
+def _resolve_appdir() -> Path | None:
+    """Return the unpacked AppDir path when running outside a packed .AppImage, else None."""
+    env_dir = os.environ.get('APPDIR')
+    candidates = [Path(env_dir)] if env_dir else []
+    parents = Path(__file__).resolve().parents
+    if len(parents) > 3:
+        candidates.append(parents[3])
+    for cand in candidates:
+        if (cand / 'AppRun').is_file() and (cand / 'usr/bin/engage-recomp').is_file():
+            return cand.resolve()
+    return None
+
+
+def _unpacked_runtime_digest(appdir: Path) -> str:
+    """Compute a deterministic SHA-256 fingerprint for an unpacked AppDir."""
+    h = hashlib.sha256()
+    for rel in ('AppRun', 'usr/bin/engage-recomp', 'usr/share/engage/app.py', 'usr/share/engage/engage_build.py'):
+        p = appdir / rel
+        h.update(rel.encode('utf-8') + b'\0')
+        if p.is_file():
+            h.update(bytes.fromhex(digest(p)))
+    return h.hexdigest()
+
+
+def _resolve_source_app(args) -> tuple[Path | None, Path | None]:
+    """Resolve installation source as (packed_appimage, unpacked_appdir)."""
+    raw = os.environ.get('APPIMAGE') or getattr(args, 'appimage', None)
+    if raw:
+        cand = Path(raw).resolve()
+        if cand.is_file():
+            return cand, None
+    appdir = _resolve_appdir()
+    if appdir is not None:
+        return None, appdir
+    raise ValueError('Run the packaged AppImage or unpacked AppRun to install')
 
 
 def dialog(*args, title='Engage Recomp'):
@@ -533,8 +581,11 @@ def launchers(root, app):
     for stem, display_name, mode in [('Engage-Recomp', LAUNCHER_DISPLAY_NAME, '--play')]:
         # Shell arguments are quoted independently; paths with spaces remain intact.
         script = root / f'{stem}.sh'
-        script.write_text('#!/bin/sh\nexec ' +
-            shlex.join(['python3', str(wrapper), str(app), '--root', str(root), mode]) + '\n')
+        if app is not None:
+            cmd = ['python3', str(wrapper), str(app), '--root', str(root), mode]
+        else:
+            cmd = [str(root / 'runtime/AppRun'), mode, '--root', str(root)]
+        script.write_text('#!/bin/sh\nexec ' + shlex.join(cmd) + '\n')
         script.chmod(0o755)
         desktop = root / f'{stem}.desktop'
         def esc(value): return str(value).replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$')
@@ -620,8 +671,26 @@ def parse_progress_line(text: str) -> dict[str, str]:
     return out
 
 
-def is_shader_prep_current(root: Path, app_sha256: str, bin_sha256: str) -> bool:
-    """Return True only if prepared caches & driver pipeline UUID match current binaries."""
+def _query_translator_id(engage_bin: Path) -> str:
+    """Query TRANSLATOR_ID from the runtime binary without initializing SDL or Vulkan."""
+    if not engage_bin.is_file():
+        return ''
+    try:
+        proc = subprocess.run(
+            [str(engage_bin), '--print-translator-id'],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if proc.returncode == 0:
+            val = proc.stdout.strip()
+            if val and len(val) <= 64 and all(c.isalnum() or c in '-_' for c in val):
+                return val
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ''
+
+
+def is_shader_prep_current(root: Path, app_sha256: str, bin_sha256: str, translator_id: str = '') -> bool:
+    """Return True only if prepared caches & driver pipeline UUID match current translator/binaries."""
     cache = root / 'cache'
     meta_path = cache / 'prepare-meta.json'
     if not meta_path.is_file():
@@ -635,12 +704,18 @@ def is_shader_prep_current(root: Path, app_sha256: str, bin_sha256: str) -> bool
         return False
     if meta.get('format') != 1 or meta.get('status') != 'complete':
         return False
+    vk_uuid = read_vk_pipeline_uuid(cache)
+    if not vk_uuid or meta.get('vk_pipeline_uuid') != vk_uuid:
+        return False
+    smart = os.environ.get('ENGAGE_SMART_SHADERS', '1') != '0'
+    meta_tid = meta.get('translator_id') or ''
+    if smart and translator_id and meta_tid:
+        return meta_tid == translator_id
     if meta.get('bin_sha256') != bin_sha256:
         return False
     if app_sha256 and meta.get('app_sha256') != app_sha256:
         return False
-    vk_uuid = read_vk_pipeline_uuid(cache)
-    return bool(vk_uuid) and meta.get('vk_pipeline_uuid') == vk_uuid
+    return True
 
 
 def _mesa_cache_env(root: Path, base_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -705,7 +780,8 @@ def prepare_shaders_step(root: Path, app_path: Path | None = None, interactive: 
 
     app_sha256 = digest(app_path) if (app_path and app_path.is_file()) else ''
     bin_sha256 = digest(engage_bin)
-    if not force and is_shader_prep_current(root, app_sha256, bin_sha256):
+    translator_id = _query_translator_id(engage_bin)
+    if not force and is_shader_prep_current(root, app_sha256, bin_sha256, translator_id):
         _append_log(log_target, '[prepare] existing shader cache is up to date; skipping')
         return 'skipped'
 
@@ -803,6 +879,7 @@ def prepare_shaders_step(root: Path, app_path: Path | None = None, interactive: 
             'status': 'complete',
             'app_sha256': app_sha256,
             'bin_sha256': bin_sha256,
+            'translator_id': translator_id,
             'vk_pipeline_uuid': vk_uuid,
             'summary': final_prog,
             'completed_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
@@ -817,7 +894,7 @@ def prepare_shaders_step(root: Path, app_path: Path | None = None, interactive: 
 
 
 def prepare_shaders_cli(args):
-    installation = Installation(args.root or Path.home() / 'Games/Engage-Recomp')
+    installation = Installation(args.root or default_root(), app_dirs=not launcher_data())
     app_arg = os.environ.get('APPIMAGE') or args.appimage
     app_path = Path(app_arg).resolve() if app_arg else None
     with installation.lock():
@@ -828,9 +905,11 @@ def prepare_shaders_cli(args):
         current = installation.root / 'current.json'
         if app_path is None and current.is_file():
             info = json.loads(current.read_text(encoding='utf-8'))
-            cand = installation.root / 'apps' / (info.get('app_sha256', '') + '.AppImage')
-            if cand.is_file():
-                app_path = cand
+            app_sha = info.get('app_sha256') or ''
+            if app_sha:
+                cand = installation.root / 'apps' / (app_sha + '.AppImage')
+                if cand.is_file():
+                    app_path = cand
         status = prepare_shaders_step(
             installation.root,
             app_path=app_path,
@@ -939,9 +1018,7 @@ def _update_in_place(args, root: Path):
     if shutil.disk_usage(parent).free < required:
         raise ValueError(tr('Espacio libre insuficiente para actualizar: ',
             'Insufficient free space to update: ') + str(round(required / 1024**3, 1)) + ' GiB')
-    app = Path(os.environ.get('APPIMAGE') or getattr(args, 'appimage', None) or '').resolve()
-    if not app.is_file():
-        raise ValueError('Run the packaged AppImage to install')
+    app, appdir = _resolve_source_app(args)
     installation = Installation(root)
     with installation.lock():
         installation.recover()
@@ -951,14 +1028,24 @@ def _update_in_place(args, root: Path):
         if imports:
             _append_log(log, f'Merging DLC in place: {[ident for ident, _ in imports]}')
             merge_dlc_in_place(imports, extracted)
-        app_hash = digest(app)
-        stored = installation.add_app(app, app_hash)
-        installation.install_runtime(stored, app_hash)
+        if app is not None:
+            app_hash = digest(app)
+            stored = installation.add_app(app, app_hash)
+            installation.install_runtime(stored, app_hash)
+            rt_digest = None
+            target_bundle = None
+        else:
+            app_hash = None
+            stored = None
+            rt_digest = _unpacked_runtime_digest(appdir)
+            installation.install_runtime_dir(appdir, rt_digest)
+            target_bundle = installation.root / 'runtime/usr/bin'
         need_rebuild = _needs_post_install_rebuild(installation, reused, cobalt_installed_tag, log,
                                                    rebuild_if_stale=True)
         if need_rebuild:
             rebuild_gamelib(installation, interactive=not args.noninteractive, launch_after=True)
-        installation.commit_in_place(digest(stored), VERSION)
+        installation.commit_in_place(app_hash, VERSION, runtime_digest=rt_digest)
+        installation.prune_old_apps(app_hash)
         launchers(installation.root, stored)
         shader_status = 'skipped'
         if not getattr(args, 'no_shaders', False):
@@ -967,9 +1054,187 @@ def _update_in_place(args, root: Path):
                 app_path=stored,
                 interactive=not args.noninteractive,
                 log_path=log,
+                bundle_dir=target_bundle,
             )
     if not args.noninteractive:
+        _maybe_register_steam(installation.root)
         _finish_install_message(installation.root, shader_status, updated=True)
+
+
+def _maybe_register_steam(root: Path):
+    """Offer to register Fire Emblem: Engage Recomp and custom Steam artwork on Steam Deck."""
+    if launcher_data() or os.environ.get('ENGAGE_STEAM_ART') == '0':
+        return
+    try:
+        import steam_register
+        if not steam_register.find_userdata_dirs():
+            return
+    except Exception:
+        return
+    ans = dialog(
+        '--yesno',
+        tr('¿Querés añadir o actualizar "Fire Emblem: Engage Recomp" en Steam con su portada, hero, logo e icono?',
+           'Add or update "Fire Emblem: Engage Recomp" in Steam with custom grid, hero, logo, and icon artwork?'),
+        '--yes-label', tr('Registrar en Steam', 'Register in Steam'),
+        '--no-label', tr('Ahora no', 'Not now'),
+    )
+    if ans.returncode == 0:
+        try:
+            steam_register.register_in_steam(root)
+        except Exception as err:
+            dialog('--error', tr(f'No se pudo registrar en Steam: {err}', f'Could not register in Steam: {err}'))
+
+
+def _find_game_folders(game_dir: Path) -> tuple[Path, Path]:
+    exefs = game_dir / 'exefs'
+    romfs = game_dir / 'romfs'
+    if exefs.is_dir() and romfs.is_dir():
+        return exefs, romfs
+    # Allow one wrapping folder around exefs/ + romfs/.
+    children = [p for p in game_dir.iterdir() if p.is_dir()] if game_dir.is_dir() else []
+    if len(children) == 1 and (children[0] / 'exefs').is_dir() and (children[0] / 'romfs').is_dir():
+        return children[0] / 'exefs', children[0] / 'romfs'
+    return exefs, romfs
+
+
+def _wrong_input(reason: str):
+    print(f'wrong-input game {reason}', flush=True)
+    raise SystemExit(1)
+
+
+def prepare(args):
+    """Windowless setup step for RecompLauncher (--prepare --game=<folder>)."""
+    root = args.root or default_root()
+    is_rc = launcher_data() is not None
+    installation = Installation(root, app_dirs=not is_rc)
+    marker = installation.root / BUILD_MARKER
+    game_raw = getattr(args, 'game', None)
+    game_path = Path(game_raw).expanduser() if game_raw else None
+    with installation.lock():
+        installation.recover()
+        # Clean leftovers from cancelled prior runs.
+        work_root = installation.root / '.installer-work'
+        if work_root.is_dir():
+            for child in work_root.iterdir():
+                if child.is_dir() and (child / '.owned').is_file():
+                    shutil.rmtree(child, ignore_errors=True)
+        existing_lib = installation.root / 'extracted/engagegame.so'
+        existing_valid = can_update_in_place(installation.root)
+        if existing_valid and reusable_gamelib(existing_lib) and not args.force:
+            atomic_json(marker, {'format': 1, 'version': VERSION, 'gamelib_id': GAMELIB_ID})
+            print('progress 1 Already built', flush=True)
+            return
+        if existing_valid and (not game_raw or not str(game_raw).strip()):
+            exefs = installation.root / 'extracted/exefs'
+            romfs = installation.root / 'extracted/romfs'
+            rebuilding_kept = True
+        else:
+            rebuilding_kept = False
+            if not game_raw or not str(game_raw).strip():
+                _wrong_input('Select the folder containing your Engage 2.0.0 exefs and romfs folders.')
+            if not game_path.is_dir():
+                _wrong_input(f'Folder not found: {game_path}')
+            exefs, romfs = _find_game_folders(game_path.resolve())
+            try:
+                base_bytes = validate(exefs, romfs)
+            except (OSError, ValueError) as err:
+                _wrong_input(str(err))
+            parent = next(path for path in (installation.root, *installation.root.parents) if path.exists())
+            required = base_bytes + 8 * 1024**3 + SHADER_CACHE_RESERVE
+            if shutil.disk_usage(parent).free < required:
+                raise RuntimeError(f'Insufficient free space: {round(required / 1024**3, 1)} GiB required')
+
+        marker.unlink(missing_ok=True)
+        log = installation.root / 'installation.log'
+        if rebuilding_kept:
+            print('progress 0.1 Rebuilding game library from existing files', flush=True)
+            rebuild_gamelib(installation, interactive=False, launch_after=True)
+            atomic_json(marker, {'format': 1, 'version': VERSION, 'gamelib_id': GAMELIB_ID})
+            print('progress 1 Ready', flush=True)
+            return
+
+        token, workspace = installation.workspace()
+        (workspace / 'data/extracted').mkdir()
+        command = [sys.executable, str(Path(__file__).resolve()), '--worker', str(workspace),
+                   '--exefs', str(exefs), '--romfs', str(romfs)]
+        cheats_file, mods_dir = installation.root / 'cheats.txt', installation.root / 'mods'
+        if cheats_file.is_file():
+            command += ['--cheats', str(cheats_file)]
+        if mods_dir.is_dir():
+            command += ['--mods', str(mods_dir)]
+        print('progress 0.05 Copying game files and compiling library', flush=True)
+        with log.open('w', encoding='utf-8') as stream:
+            proc = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                last_pct = 0.05
+                while proc.poll() is None:
+                    try:
+                        size = log.stat().st_size
+                        with log.open('rb') as tail:
+                            tail.seek(max(0, size - 2048))
+                            lines = tail.read().decode(errors='replace').splitlines()
+                        for raw in reversed(lines):
+                            m = re.match(r'^Compiling\s+\[(\d+)/(\d+)\]', raw.strip())
+                            if m:
+                                done_u, total_u = int(m.group(1)), max(1, int(m.group(2)))
+                                pct = min(0.95, 0.25 + 0.70 * (done_u / total_u))
+                                if pct > last_pct:
+                                    last_pct = pct
+                                    print(f'progress {pct:.2f} {raw.strip()}', flush=True)
+                                break
+                            if 'Copying RomFS' in raw and last_pct < 0.10:
+                                last_pct = 0.10
+                                print('progress 0.10 Copying RomFS', flush=True)
+                                break
+                            if 'Generating game C sources' in raw and last_pct < 0.22:
+                                last_pct = 0.22
+                                print('progress 0.22 Generating C sources', flush=True)
+                                break
+                    except OSError:
+                        pass
+                    time.sleep(1.0)
+                if proc.returncode:
+                    raise RuntimeError(f'Compilation failed ({proc.returncode}). See {log}')
+            finally:
+                if proc.poll() is None:
+                    stop_session(proc)
+        installation.commit(token, None, VERSION)
+        compile_dir = workspace / 'compile'
+        if compile_dir.is_dir():
+            save_incremental_cache(compile_dir, installation.root / 'cache/gamelib-build')
+        installation.cleanup_workspace(token)
+        atomic_json(marker, {'format': 1, 'version': VERSION, 'gamelib_id': GAMELIB_ID})
+        print('progress 1 Ready', flush=True)
+
+
+def install_cobalt_cli(args):
+    """Install or update Cobalt into <root>/mods/Cobalt and record status for F1 -> Cobalt."""
+    root = (args.root or default_root()).expanduser().resolve()
+    cache = root / 'cache'
+    cache.mkdir(parents=True, exist_ok=True)
+    status_file = cache / '.cobalt-install-status'
+    def write_status(msg: str):
+        status_file.write_text(msg, encoding='utf-8')
+    if os.environ.get('ENGAGE_COBALT_ONLINE') == '0':
+        write_status('Cobalt online download disabled (ENGAGE_COBALT_ONLINE=0).')
+        return
+    try:
+        write_status('Checking latest Cobalt release...')
+        tag, _ = download_and_install_cobalt(root / 'mods')
+        (cache / 'cobalt-needs.txt').unlink(missing_ok=True)
+        write_status(f'Installed Cobalt {tag}. Use Close and Rebuild to apply.')
+    except Exception as err:
+        write_status(f'ERROR: Cobalt install failed: {err}')
+        raise
+
+
+def register_steam_cli(args):
+    root = (args.root or default_root()).expanduser().resolve()
+    if os.environ.get('ENGAGE_STEAM_ART') == '0':
+        print('Steam registration disabled (ENGAGE_STEAM_ART=0).', flush=True)
+        return
+    import steam_register
+    steam_register.register_in_steam(root)
 
 
 def install(args):
@@ -1004,8 +1269,7 @@ def install(args):
     if shutil.disk_usage(parent).free < required:
         raise ValueError(tr('Espacio libre insuficiente para copiar y compilar: ',
             'Insufficient free space to copy and compile: ') + str(round(required / 1024**3, 1)) + ' GiB')
-    app = Path(os.environ.get('APPIMAGE') or args.appimage or '').resolve()
-    if not app.is_file(): raise ValueError('Run the packaged AppImage to install')
+    app, appdir = _resolve_source_app(args)
     installation = Installation(root)
     with installation.lock():
         installation.recover()
@@ -1056,10 +1320,20 @@ def install(args):
                 if process.poll() is None:
                     stop_session(process)
                 if progress and qdbus: subprocess.run([qdbus, *shlex.split(progress), 'close'], capture_output=True)
-        app_hash = digest(app)
-        stored = installation.add_app(app, app_hash)
-        installation.install_runtime(stored, app_hash)
-        installation.commit(token, digest(stored), VERSION)
+        if app is not None:
+            app_hash = digest(app)
+            stored = installation.add_app(app, app_hash)
+            installation.install_runtime(stored, app_hash)
+            rt_digest = None
+            target_bundle = None
+        else:
+            app_hash = None
+            stored = None
+            rt_digest = _unpacked_runtime_digest(appdir)
+            installation.install_runtime_dir(appdir, rt_digest)
+            target_bundle = installation.root / 'runtime/usr/bin'
+        installation.commit(token, app_hash, VERSION, runtime_digest=rt_digest)
+        installation.prune_old_apps(app_hash)
         compile_dir = workspace / 'compile'
         if compile_dir.is_dir():
             save_incremental_cache(compile_dir, installation.root / 'cache/gamelib-build')
@@ -1074,8 +1348,10 @@ def install(args):
                 app_path=stored,
                 interactive=not args.noninteractive,
                 log_path=log,
+                bundle_dir=target_bundle,
             )
     if not args.noninteractive:
+        _maybe_register_steam(installation.root)
         _finish_install_message(installation.root, shader_status, updated=False)
 
 
@@ -1253,10 +1529,13 @@ def rebuild_gamelib(installation: Installation, interactive: bool = True, *, lau
 
 def main():
     parser = argparse.ArgumentParser()
-    for flag in ('install', 'play', 'settings', 'prepare-shaders', 'no-shaders', 'force', 'noninteractive', 'no-dlc', 'cobalt', 'no-cobalt', 'rebuild', 'rebuild-worker'):
+    for flag in ('install', 'play', 'settings', 'prepare', 'prepare-shaders', 'no-shaders', 'force',
+                 'noninteractive', 'no-dlc', 'cobalt', 'no-cobalt', 'rebuild', 'rebuild-worker',
+                 'install-cobalt', 'register-steam'):
         parser.add_argument('--' + flag, action='store_true')
     for flag in ('root', 'exefs', 'romfs', 'dlc', 'worker', 'appimage', 'reuse-gamelib', 'cheats', 'mods'):
         parser.add_argument('--' + flag, type=Path)
+    parser.add_argument('--game', default='')
     args = parser.parse_args()
     if args.dlc and args.no_dlc: parser.error('--dlc and --no-dlc are mutually exclusive')
     if args.cobalt and args.no_cobalt: parser.error('--cobalt and --no-cobalt are mutually exclusive')
@@ -1303,17 +1582,32 @@ def main():
                             shutil.copy2(modlib_out.with_suffix(suf), staged / ('engagemods' + suf))
         return
     if args.rebuild_worker:
-        _run_rebuild_worker(Installation(args.root or Path.home() / 'Games/Engage-Recomp'))
+        _run_rebuild_worker(Installation(args.root or default_root(), app_dirs=not launcher_data()))
+        return
+    if args.prepare:
+        prepare(args)
+        return
+    if args.install_cobalt:
+        install_cobalt_cli(args)
+        return
+    if args.register_steam:
+        register_steam_cli(args)
         return
     if args.prepare_shaders: return prepare_shaders_cli(args)
     if args.rebuild:
-        installation = Installation(args.root or Path.home() / 'Games/Engage-Recomp')
+        installation = Installation(args.root or default_root(), app_dirs=not launcher_data())
         with installation.lock():
             installation.recover()
             rebuild_gamelib(installation, interactive=not args.noninteractive)
         return
+    if not args.install and not args.play and not args.settings and launcher_data() is not None:
+        root = default_root()
+        if (root / BUILD_MARKER).is_file():
+            args.play = True
+        else:
+            raise ValueError('Use Easy Setup in RecompLauncher before starting Engage Recomp.')
     if args.install or not (args.play or args.settings): return install(args)
-    installation = Installation(args.root or Path.home() / 'Games/Engage-Recomp')
+    installation = Installation(args.root or default_root(), app_dirs=not launcher_data())
     with installation.lock() as lock_fd:
         installation.recover()
         if args.settings:

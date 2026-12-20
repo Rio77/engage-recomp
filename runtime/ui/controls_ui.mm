@@ -7,6 +7,7 @@
 
 #include "imgui.h"
 #include "theme.h"
+#include "ui_i18n.h"
 
 extern "C" {
 #include "../input_bind.h"
@@ -16,7 +17,8 @@ extern "C" {
 static void cell(int dev, int slot, int fam, int cap_dev, int cap_slot, int ms_left) {
     char lbl[96];
     bool waiting = cap_dev == dev && cap_slot == slot;
-    if (waiting) snprintf(lbl, sizeof lbl, "Press %s...  %d##%d_%d", dev == BIND_DEV_PAD ? "a button" : "a key",
+    if (waiting) snprintf(lbl, sizeof lbl, "%s  %d##%d_%d",
+                          dev == BIND_DEV_PAD ? T("Press a button...", "Pulsa un botón...") : T("Press a key...", "Pulsa una tecla..."),
                           (ms_left + 999) / 1000, dev, slot);
     else snprintf(lbl, sizeof lbl, "%s##%d_%d", dev == BIND_DEV_PAD ? bind_pad_label(g_bind_pad[slot], fam) :
                                                  bind_key_label(g_bind_key[slot]), dev, slot);
@@ -44,13 +46,17 @@ extern "C" void controls_bindings_draw(float scale) {
     SDL_JoystickID *ids = SDL_GetGamepads(&n);
     const char *pad_name = ids && n > 0 ? SDL_GetGamepadNameForID(ids[0]) : NULL;
     char line[200];
-    if (n > 0) snprintf(line, sizeof line, "Controller: %s  (%s button names)", pad_name ? pad_name : "connected", fam_name[fam % 3]);
-    else snprintf(line, sizeof line, "No controller connected  (%s button names shown)", fam_name[fam % 3]);
+    if (n > 0) snprintf(line, sizeof line, T("Controller: %s  (%s button names)", "Mando: %s  (nombres de %s)"),
+                        pad_name ? pad_name : T("connected", "conectado"), fam_name[fam % 3]);
+    else snprintf(line, sizeof line, T("No controller connected  (%s button names shown)", "Sin mando conectado  (mostrando nombres de %s)"),
+                  fam_name[fam % 3]);
     SDL_free(ids);
     ImGui::TextUnformatted(line);
     ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("Select a binding, then press the new button or key. Esc (or 5 seconds) cancels. A button "
-                        "that's already in use swaps with the old one.");
+    ImGui::TextDisabled("%s", T("Select a binding, then press the new button or key. Esc (or 5 seconds) cancels. A button "
+                                "that's already in use swaps with the old one.",
+                                "Elige una asignación y pulsa el nuevo botón o tecla. Esc (o 5 segundos) cancela. Si un botón "
+                                "ya está en uso, se intercambia con el anterior."));
     ImGui::PopTextWrapPos();
 
     int cd, cs, ms;
@@ -64,21 +70,23 @@ extern "C" void controls_bindings_draw(float scale) {
     if (serial != seen_serial) {
         seen_serial = serial;
         const char *now = rslot < 0 ? "" : rdev == BIND_DEV_PAD ? bind_pad_label(g_bind_pad[rslot], fam) : bind_key_label(g_bind_key[rslot]);
-        if (kind == 5) snprintf(msg, sizeof msg, "%s bindings reset to the defaults.", rdev == BIND_DEV_PAD ? "Controller" : "Keyboard");
-        else if (kind == 1) snprintf(msg, sizeof msg, "%s is now %s.", bind_input_name(rslot), now);
+        if (kind == 5) snprintf(msg, sizeof msg, T("%s bindings reset to the defaults.", "Controles de %s restablecidos."),
+                                  rdev == BIND_DEV_PAD ? T("Controller", "mando") : T("Keyboard", "teclado"));
+        else if (kind == 1) snprintf(msg, sizeof msg, T("%s is now %s.", "%s ahora es %s."), bind_input_name(rslot), now);
         else if (kind == 2)
-            snprintf(msg, sizeof msg, "%s is now %s; %s moved to %s (swapped).", bind_input_name(rslot), now,
-                     bind_input_name(rother), rdev == BIND_DEV_PAD ? bind_pad_label(g_bind_pad[rother], fam) : bind_key_label(g_bind_key[rother]));
-        else if (kind == 3) snprintf(msg, sizeof msg, "Cancelled: %s unchanged.", bind_input_name(rslot));
-        else if (kind == 4) snprintf(msg, sizeof msg, "Nothing pressed: %s unchanged.", bind_input_name(rslot));
+            snprintf(msg, sizeof msg, T("%s is now %s; %s moved to %s (swapped).", "%s ahora es %s; %s pasó a %s (intercambiado)."),
+                     bind_input_name(rslot), now, bind_input_name(rother),
+                     rdev == BIND_DEV_PAD ? bind_pad_label(g_bind_pad[rother], fam) : bind_key_label(g_bind_key[rother]));
+        else if (kind == 3) snprintf(msg, sizeof msg, T("Cancelled: %s unchanged.", "Cancelado: %s sin cambios."), bind_input_name(rslot));
+        else if (kind == 4) snprintf(msg, sizeof msg, T("Nothing pressed: %s unchanged.", "Sin pulsación: %s sin cambios."), bind_input_name(rslot));
         if (kind == 1 || kind == 2 || kind == 5) settings_save();
     }
     if (msg[0]) ImGui::TextColored(THEME_GOLD, "%s", msg);
 
     if (ImGui::BeginTable("##binds", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX)) {
         ImGui::TableSetupColumn("Switch", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-        ImGui::TableSetupColumn("Controller", ImGuiTableColumnFlags_WidthStretch, 1.3f);
-        ImGui::TableSetupColumn("Keyboard", ImGuiTableColumnFlags_WidthStretch, 1.3f);
+        ImGui::TableSetupColumn(T("Controller", "Mando"), ImGuiTableColumnFlags_WidthStretch, 1.3f);
+        ImGui::TableSetupColumn(T("Keyboard", "Teclado"), ImGuiTableColumnFlags_WidthStretch, 1.3f);
         ImGui::TableHeadersRow();
         // in the order a player thinks of them: face buttons, shoulders, Plus / Minus, d-pad, sticks
         static const int order[] = {BIND_A, BIND_B, BIND_X, BIND_Y, BIND_L, BIND_R, BIND_ZL, BIND_ZR, BIND_PLUS,
@@ -92,7 +100,7 @@ extern "C" void controls_bindings_draw(float scale) {
             ImGui::TextUnformatted(bind_input_name(slot));
             ImGui::TableNextColumn();
             if (slot < BIND_PAD_COUNT) cell(BIND_DEV_PAD, slot, fam, cd, cs, ms);
-            else ImGui::TextDisabled(slot < BIND_RS_UP ? "Left stick" : "Right stick");
+            else ImGui::TextDisabled("%s", slot < BIND_RS_UP ? T("Left stick", "Stick izq.") : T("Right stick", "Stick der."));
             ImGui::TableNextColumn();
             cell(BIND_DEV_KEY, slot, fam, cd, cs, ms);
         }
@@ -100,16 +108,19 @@ extern "C" void controls_bindings_draw(float scale) {
     }
     ImGui::Spacing();
     ImGui::BeginDisabled(bind_is_default(BIND_DEV_PAD));
-    if (ImGui::Button("Reset controller to defaults")) { bind_capture_cancel(); bind_reset(BIND_DEV_PAD); }
+    if (ImGui::Button(T("Reset controller to defaults", "Restablecer mando"))) { bind_capture_cancel(); bind_reset(BIND_DEV_PAD); }
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(bind_is_default(BIND_DEV_KEY));
-    if (ImGui::Button("Reset keyboard to defaults")) { bind_capture_cancel(); bind_reset(BIND_DEV_KEY); }
+    if (ImGui::Button(T("Reset keyboard to defaults", "Restablecer teclado"))) { bind_capture_cancel(); bind_reset(BIND_DEV_KEY); }
     ImGui::EndDisabled();
     ImGui::PushTextWrapPos(0);
-    ImGui::TextDisabled("Bindings apply to the game only. Menus keep the fixed layout (right face button / Enter "
-                        "select, bottom face button / Esc back), and the in-game menu always opens with F1 or Esc, or "
-                        "the controller's Back + Start held together, or its Home / Guide button - so this page can't be "
-                        "locked out. The game's button icons follow the controller bindings.");
+    ImGui::TextDisabled("%s", T("Bindings apply to the game only. Menus keep the fixed layout (right face button / Enter "
+                                "select, bottom face button / Esc back), and the in-game menu always opens with F1 or Esc, or "
+                                "the controller's Back + Start held together, or its Home / Guide button - so this page can't be "
+                                "locked out. The game's button icons follow the controller bindings.",
+                                "Las asignaciones solo aplican al juego. Los menús conservan la distribución fija (botón derecho / Enter "
+                                "aceptar, botón inferior / Esc volver), y el menú del juego siempre se abre con F1 o Esc, Back + Start, "
+                                "o el botón Home / Guide. Los iconos de botones siguen la configuración elegida."));
     ImGui::PopTextWrapPos();
 }

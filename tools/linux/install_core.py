@@ -81,7 +81,7 @@ def sync_tree(root):
 
 
 class Installation:
-    def __init__(self, root):
+    def __init__(self, root, app_dirs=True):
         root = Path(root).expanduser()
         if root.is_symlink():
             raise InstallError('The installation folder must not be a symbolic link.')
@@ -89,7 +89,9 @@ class Installation:
         if self.root == Path(self.root.anchor) or self.root == Path.home().resolve():
             raise InstallError('Choose a dedicated Engage installation folder.')
         self.root.mkdir(parents=True, exist_ok=True)
-        for name in ('apps', 'Amiibo', 'runtime', '.installer-work', '.recovery'):
+        # app_dirs=False skips apps/ and runtime/ when launched unpacked (e.g. RecompLauncher).
+        dirs = (('apps', 'runtime') if app_dirs else ()) + ('Amiibo', '.installer-work', '.recovery')
+        for name in dirs:
             p = self.root / name
             if p.is_symlink():
                 raise InstallError(f'Unsafe installation folder: {name}')
@@ -218,7 +220,96 @@ class Installation:
             shutil.rmtree(stage, ignore_errors=True)
             shutil.rmtree(old_dir, ignore_errors=True)
 
-    def commit(self, token, app_hash, version, failpoint=lambda _: None):
+    def install_runtime_dir(self, appdir, runtime_digest):
+        """Copy an unpacked AppDir atomically under <root>/runtime for direct FUSE-free launch."""
+        appdir = Path(appdir).resolve()
+        if not re.fullmatch('[0-9a-f]{64}', runtime_digest):
+            raise InstallError('Invalid runtime digest.')
+        if not (appdir / 'AppRun').is_file():
+            raise InstallError('Unpacked AppImage is missing AppRun.')
+        runtime_dir = self.root / 'runtime'
+        if runtime_dir.is_symlink():
+            raise InstallError('Unsafe installation folder: runtime')
+        if runtime_dir.resolve() == appdir:
+            stamp = runtime_dir / '.runtime-digest'
+            if not stamp.is_file() or stamp.read_text(encoding='ascii').strip() != runtime_digest:
+                stamp.write_text(runtime_digest + '\n', encoding='ascii')
+            return True
+        stamp = runtime_dir / '.runtime-digest'
+        apprun = runtime_dir / 'AppRun'
+        if stamp.is_file() and apprun.is_file():
+            try:
+                if stamp.read_text(encoding='ascii').strip() == runtime_digest:
+                    return True
+            except OSError:
+                pass
+        work_parent = self.root / '.installer-work'
+        work_parent.mkdir(exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix='runtime-', dir=work_parent))
+        old_dir = work_parent / ('runtime-old-' + uuid.uuid4().hex)
+        staged = stage / 'runtime'
+        try:
+            for dirpath, dirnames, filenames in os.walk(appdir, followlinks=False):
+                dp = Path(dirpath)
+                rel = dp.relative_to(appdir)
+                dst_dir = staged / rel
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                for dname in dirnames:
+                    src_d = dp / dname
+                    if src_d.is_symlink():
+                        target = src_d.resolve()
+                        if not target.is_relative_to(appdir):
+                            raise InstallError(f'Unsafe symlink in unpacked AppImage: {src_d}')
+                for fname in filenames:
+                    src_f = dp / fname
+                    dst_f = dst_dir / fname
+                    if src_f.is_symlink():
+                        link_target = os.readlink(src_f)
+                        resolved = src_f.resolve()
+                        if not resolved.is_relative_to(appdir):
+                            raise InstallError(f'Unsafe symlink in unpacked AppImage: {src_f}')
+                        dst_f.symlink_to(link_target)
+                    else:
+                        shutil.copy2(src_f, dst_f)
+            (staged / 'AppRun').chmod((staged / 'AppRun').stat().st_mode | 0o111)
+            bin_dir = staged / 'usr/bin'
+            if bin_dir.is_dir():
+                for candidate in bin_dir.iterdir():
+                    if candidate.is_file() and not candidate.is_symlink() and os.access(appdir / 'usr/bin' / candidate.name, os.X_OK):
+                        candidate.chmod(candidate.stat().st_mode | 0o111)
+            (staged / '.runtime-digest').write_text(runtime_digest + '\n', encoding='ascii')
+            if runtime_dir.exists():
+                os.replace(runtime_dir, old_dir)
+            try:
+                os.replace(staged, runtime_dir)
+            except Exception:
+                if old_dir.exists() and not runtime_dir.exists():
+                    os.replace(old_dir, runtime_dir)
+                raise
+            sync_dir(self.root)
+            return True
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+            shutil.rmtree(old_dir, ignore_errors=True)
+
+    def prune_old_apps(self, keep_hash=None):
+        """Remove superseded AppImage copies from apps/ after a verified commit."""
+        apps_dir = self.root / 'apps'
+        if not apps_dir.is_dir() or apps_dir.is_symlink():
+            return []
+        keep_name = f'{keep_hash}.AppImage' if keep_hash else None
+        removed = []
+        for entry in apps_dir.iterdir():
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            if entry.suffix == '.AppImage' and entry.name != keep_name:
+                entry.unlink(missing_ok=True)
+                removed.append(entry.name)
+        if removed:
+            sync_dir(apps_dir)
+        return removed
+
+    def commit(self, token, app_hash, version, failpoint=lambda _: None, *, runtime_digest=None):
         """Caller holds lock and has verified the complete staged game build."""
         if self.journal.exists():
             raise InstallError('Recover the previous installation first.')
@@ -228,9 +319,10 @@ class Installation:
         staged = work / 'data' / 'extracted'
         if staged.is_symlink() or not staged.is_dir() or not staged.resolve().is_relative_to(work.resolve()):
             raise InstallError('The prepared game files are missing.')
-        app = self.root / 'apps' / (app_hash + '.AppImage')
-        if not re.fullmatch('[0-9a-f]{64}', app_hash) or app.is_symlink() or not app.is_file() or digest(app) != app_hash:
-            raise InstallError('The prepared application could not be verified.')
+        if app_hash is not None:
+            app = self.root / 'apps' / (app_hash + '.AppImage')
+            if not re.fullmatch('[0-9a-f]{64}', app_hash) or app.is_symlink() or not app.is_file() or digest(app) != app_hash:
+                raise InstallError('The prepared application could not be verified.')
         # User mods are separate from the original files and are retained on reinstall.
         if (current / 'mods').exists():
             if (staged / 'mods').exists():
@@ -256,6 +348,8 @@ class Installation:
             os.fsync(f.fileno())
         sync_tree(staged)
         entry = {'format': 1, 'token': token, 'app_sha256': app_hash, 'version': version}
+        if runtime_digest:
+            entry['runtime_digest'] = runtime_digest
         manifest = self.root / 'current.json'
         previous = json.loads(manifest.read_text(encoding='utf-8')) if manifest.exists() else None
         record = dict(entry, previous=previous)
@@ -280,22 +374,25 @@ class Installation:
         sync_dir(self.root)
         return backup if backup.exists() else None
 
-    def commit_in_place(self, app_hash, version):
+    def commit_in_place(self, app_hash, version, *, runtime_digest=None):
         """Update current.json atomically while reusing existing extracted/ in place."""
         if self.journal.exists():
             raise InstallError('Recover the previous installation first.')
         current = self.root / 'extracted'
         if current.is_symlink() or not current.is_dir():
             raise InstallError('The installed game files are missing.')
-        app = self.root / 'apps' / (app_hash + '.AppImage')
-        if not re.fullmatch('[0-9a-f]{64}', app_hash) or app.is_symlink() or not app.is_file() or digest(app) != app_hash:
-            raise InstallError('The prepared application could not be verified.')
+        if app_hash is not None:
+            app = self.root / 'apps' / (app_hash + '.AppImage')
+            if not re.fullmatch('[0-9a-f]{64}', app_hash) or app.is_symlink() or not app.is_file() or digest(app) != app_hash:
+                raise InstallError('The prepared application could not be verified.')
         manifest = self.root / 'current.json'
         previous = json.loads(manifest.read_text(encoding='utf-8')) if manifest.exists() else None
         token = (previous or {}).get('token')
         if not isinstance(token, str) or not re.fullmatch('[0-9a-f]{32}', token):
             token = uuid.uuid4().hex
         entry = {'format': 1, 'token': token, 'app_sha256': app_hash, 'version': version}
+        if runtime_digest:
+            entry['runtime_digest'] = runtime_digest
         atomic_json(manifest, entry)
         sync_dir(self.root)
         return entry
@@ -307,13 +404,17 @@ class Installation:
         if record.get('format') != 1:
             raise InstallError('Unsupported installation recovery record.')
         work, backup, current = self._paths(record['token'])
-        app_hash = record.get('app_sha256', '')
-        if not re.fullmatch('[0-9a-f]{64}', app_hash):
-            raise InstallError('Invalid application in the recovery record.')
-        app = self.root / 'apps' / (app_hash + '.AppImage')
+        app_hash = record.get('app_sha256')
+        if app_hash is not None:
+            if not isinstance(app_hash, str) or not re.fullmatch('[0-9a-f]{64}', app_hash):
+                raise InstallError('Invalid application in the recovery record.')
+            app = self.root / 'apps' / (app_hash + '.AppImage')
+            app_ok = app.is_file() and not app.is_symlink() and digest(app) == app_hash
+        else:
+            app_ok = True
         marker = current / '.install-id'
         is_new = marker.is_file() and not marker.is_symlink() and marker.read_text(encoding='ascii') == record['token']
-        if is_new and app.is_file() and not app.is_symlink() and digest(app) == app_hash:
+        if is_new and app_ok:
             atomic_json(self.root / 'current.json', {k: v for k, v in record.items() if k != 'previous'})
             result = 'completed'
         elif is_new and backup.is_dir():

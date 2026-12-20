@@ -23,6 +23,9 @@ cp third_party/fonts/Baloo2/Baloo2-SemiBold.ttf third_party/fonts/EBGaramond/EBG
 cp tools/linux/app.py tools/linux/engage_build.py tools/linux/install_core.py tools/linux/processes.py tools/cheats.py tools/modpatch.py tools/modlib_gen.py "$A/usr/share/engage/"
 cp tools/linux/preparation_window.py "$A/usr/share/engage/"
 cp tools/linux/run_appimage.py "$A/usr/share/engage/"
+cp tools/linux/steam_register.py "$A/usr/share/engage/"
+mkdir -p "$A/usr/share/engage/steam-art"
+cp -a docs/steam-art/. "$A/usr/share/engage/steam-art/"
 mkdir -p "$A/usr/share/engage/shader_prep/data/0100A6301214E000"
 cp tools/shader_prep/*.py "$A/usr/share/engage/shader_prep/"
 cp tools/shader_prep/data/0100A6301214E000/*.tsv "$A/usr/share/engage/shader_prep/data/0100A6301214E000/"
@@ -37,6 +40,7 @@ for path in root.rglob('__pycache__'):
     shutil.rmtree(path)
 PY
 cp tools/linux/Engage-AppRun "$A/AppRun"
+cp recomplauncher.json "$A/recomplauncher.json"
 chmod +x "$A/AppRun"
 cp docs/icon/engage.png "$A/engage-recomp.png"
 ln -sf engage-recomp.png "$A/.DirIcon"
@@ -80,5 +84,5 @@ fetch() {
 fetch https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 appimagetool-x86_64.AppImage
 fetch https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d runtime-x86_64
 chmod +x build/linux/src/appimagetool-x86_64.AppImage
-APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 build/linux/src/appimagetool-x86_64.AppImage --no-appstream --runtime-file build/linux/src/runtime-x86_64 "$A" build/dist/Engage-Recomp-0.3.12-linux-x86_64.new.AppImage
-mv -f build/dist/Engage-Recomp-0.3.12-linux-x86_64.new.AppImage build/dist/Engage-Recomp-0.3.12-linux-x86_64.AppImage
+APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 build/linux/src/appimagetool-x86_64.AppImage --no-appstream --runtime-file build/linux/src/runtime-x86_64 "$A" build/dist/Engage-Recomp-1.0.0-linux-x86_64.new.AppImage
+mv -f build/dist/Engage-Recomp-1.0.0-linux-x86_64.new.AppImage build/dist/Engage-Recomp-1.0.0-linux-x86_64.AppImage

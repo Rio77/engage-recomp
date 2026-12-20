@@ -37,6 +37,11 @@ void bind_reset(int dev);
 bool bind_is_default(int dev);
 bool bind_is_default_slot(int dev, int slot);
 
+// Face button layout presets (controller A/B/X/Y positions)
+enum { BIND_FACE_NINTENDO = 0, BIND_FACE_XBOX = 1, BIND_FACE_CUSTOM = 2 };
+int bind_face_preset(void);
+void bind_apply_face_preset(int preset);
+
 // "Click a binding, then press": begun from the UI; the next press (any thread's SDL event) is taken. Escape cancels,
 // as does BIND_CAPTURE_MS without a press. On a conflict the two inputs swap.
 #define BIND_CAPTURE_MS 5000

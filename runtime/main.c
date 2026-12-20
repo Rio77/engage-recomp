@@ -211,6 +211,13 @@ static void resolve_cli_path(const char *arg, char *out, size_t cap) {
 }
 
 int main(int argc, char **argv) {
+#ifndef TRANSLATOR_ID
+#define TRANSLATOR_ID "dev"
+#endif
+    if (argc == 2 && !strcmp(argv[1], "--print-translator-id")) {
+        puts(TRANSLATOR_ID);
+        return 0;
+    }
 #ifdef _WIN32
     if (argc == 3 && !strcmp(argv[1], "--check-libraries")) {
         char why[1024];
@@ -265,6 +272,12 @@ int main(int argc, char **argv) {
         else if (argv[i][0] != '-') root = arg_root;
     }
     rt_paths_init();  // the data root becomes the working directory (runtime/paths.h)
+    if (getenv("LARECOMP_LAUNCHER_SHOT")) {
+        cloud_save_boot();
+        extern void launcher_run(const char *root);
+        launcher_run(root);
+        return 0;
+    }
     if (prepare_only) return vk_prepare_shaders(&prep);
     if (build_only) {
         GameBuildOpts opts = {.jobs = 4};
