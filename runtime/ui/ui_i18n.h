@@ -19,8 +19,7 @@ static inline bool ui_is_spanish(void) {
         if (env[0] == 'e' && env[1] == 's') return true;
         if (env[0] == 'e' && env[1] == 'n') return false;
     }
-    const char *lang = settings_language();
-    return lang && lang[0] == 'e' && lang[1] == 's';
+    return settings_menu_is_es();
 }
 
 static inline const char *T(const char *en, const char *es) {

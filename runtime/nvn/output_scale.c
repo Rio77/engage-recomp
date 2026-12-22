@@ -112,7 +112,9 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     // render height in units of the Switch's 1080 lines
     double h;
     int mode = g_settings.res_mode;
+    bool fsr_preset = g_settings.upscaler == UPSCALE_FSR1 && g_settings.fsr1_mode > FSR1_OFF && g_settings.fsr1_mode < FSR1_N;
     if (forced > 0) h = forced;
+    else if (fsr_preset) h = (reshape ? dh / 1080.0 : fit) * fsr1_mode_scale(g_settings.fsr1_mode);
     else if (mode == RES_900) h = 900.0 / 1080.0;
     else if (mode >= 1 && mode <= 8) h = mode;
     else {
@@ -128,7 +130,7 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     if (cap < 1.0) { sx *= cap; sy *= cap; }
     o->sx = sx; o->sy = sy; o->shape = shape;
     double ui_sx = sx, ui_sy = sy;
-    if (forced <= 0 && mode == RES_DYNAMIC && output_dynamic_ui_floor_enabled()) {
+    if (forced <= 0 && !fsr_preset && mode == RES_DYNAMIC && output_dynamic_ui_floor_enabled()) {
         double uh = 1.0;  // 1080p minimum UI target in Dynamic mode
         if (h > uh) uh = h;
         double usx = uh * shape, usy = uh;

@@ -7,6 +7,16 @@ enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25
 // (11 was 67% of the display: larecomp.ini "67%" now loads as RES_Q75)
 enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /* Windows/Linux: AMD FSR 1 */,
        UPSCALE_INTEGER = 7 };
+enum { FSR1_OFF = 0, FSR1_ULTRA_QUALITY = 1 /* 75% */, FSR1_QUALITY = 2 /* 66.7% */,
+       FSR1_BALANCED = 3 /* 58% */, FSR1_PERFORMANCE = 4 /* 50% */, FSR1_N = 5 };
+static inline double fsr1_mode_scale(int m) {
+    static const double s[FSR1_N] = {1.0, 0.75, 2.0 / 3.0, 0.58, 0.50};
+    return s[m >= 0 && m < FSR1_N ? m : FSR1_OFF];
+}
+enum { SHARP_OFF = 0, SHARP_LOW = 1, SHARP_DEFAULT = 2, SHARP_HIGH = 3 };
+enum { COLOR_ORIGINAL = 0, COLOR_VIVID = 1, COLOR_WARM = 2, COLOR_CONTRAST = 3, COLOR_CUSTOM = 4, COLOR_N = 5 };
+enum { MENU_LANG_AUTO = 0, MENU_LANG_EN = 1, MENU_LANG_ES = 2 };
+enum { THEME_DIVINE = 0, THEME_SAPPHIRE = 1, THEME_CRIMSON = 2, THEME_SOMNIEL_LIGHT = 3, THEME_N = 4 };
 #ifdef __APPLE__
 #define UPSCALE_SHARP UPSCALE_METALFX  // each OS's non-bilinear upscaler (the default)
 #else
@@ -32,7 +42,16 @@ typedef struct {
     int aspect;          // ASPECT_*: unlocked = fill the window (wider/taller views), original = 16:9 with bars
     bool fullscreen;
     int res_mode;        // RES_MATCH, 1..4 (N x the Switch's 1080p), RES_DYNAMIC, RES_Q75/50/25 (share of the display)
-    int upscaler;        // UPSCALE_*: how a lower internal resolution reaches the window (MetalFX: macOS, FSR 1: Windows)
+    int upscaler;        // UPSCALE_*: how a lower internal resolution reaches the window (MetalFX: macOS, FSR 1: Windows/Linux)
+    int fsr1_mode;       // FSR1_*: Off (Native), Ultra Quality (75%), Quality (66.7%), Balanced (58%), Performance (50%)
+    int sharpness;       // SHARP_*: RCAS sharpening strength
+    int color_profile;   // COLOR_*: Original, Vivid, Warm Somniel, High Contrast, Custom
+    float color_gamma;   // 0.80 .. 1.20 (1.00 = neutral)
+    float color_contrast;// 0.80 .. 1.30 (1.00 = neutral)
+    float color_saturation; // 0.70 .. 1.50 (1.00 = neutral)
+    int anisotropy;      // 0 = Off (game's own), or 2 / 4 / 8 / 16x anisotropic filtering override on mipmapped color textures
+    int menu_language;   // MENU_LANG_*: Auto, English, Spanish
+    int menu_theme;      // THEME_*: Divine Dragon, Emblem Sapphire, Crimson Flame, Somniel Light
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
     int shader_wait;     // SHADER_WAIT_*: draws wait for shaders still building (no pop-in) or are skipped
     float volume;        // master volume, 1 = 100%
@@ -90,3 +109,8 @@ void settings_save(void);
 const char *settings_language(void);
 // That code's name for the menu ("Spanish")
 const char *settings_language_name(void);
+// Menu UI language helper: true when Spanish should be shown in F1 menu.
+bool settings_menu_is_es(void);
+// Active color calibration parameters for present.frag: {gamma, contrast, saturation, warmth}.
+void settings_color_params(float out[4]);
+void settings_apply_color_preset(int profile);

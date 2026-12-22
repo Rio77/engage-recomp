@@ -15,7 +15,7 @@
 #include "../runtime/platform.h"
 #include "../runtime/settings.h"
 
-static const int saved_fps = 90;
+static const int saved_fps = 45;
 
 #define CHECK(c)                                                                            \
     do {                                                                                    \
@@ -38,11 +38,22 @@ static void test_child(const char *mode) {
     if (!strcmp(mode, "--sanitize")) {
         FILE *f = fopen("fe3hrecomp.ini", "w");
         CHECK(f != NULL);
-        fprintf(f, "resolution = dynamic\nupscaler = integer\n");
+        fprintf(f, "\xEF\xBB\xBFresolution = dynamic\r\nupscaler = integer\r\n");
         CHECK(fclose(f) == 0);
         settings_load();
         CHECK(g_settings.res_mode == RES_DYNAMIC);
         CHECK(g_settings.upscaler == UPSCALE_SHARP);
+        return;
+    }
+    if (!strcmp(mode, "--migrate-bilinear")) {
+        FILE *f = fopen("fe3hrecomp.ini", "w");
+        CHECK(f != NULL);
+        fprintf(f, "upscaler = bilinear\r\nengage_fps = 40\r\n");
+        CHECK(fclose(f) == 0);
+        settings_load();
+        CHECK(g_settings.upscaler == UPSCALE_FSR1);
+        CHECK(g_settings.fsr1_mode == FSR1_OFF);
+        CHECK(g_settings.engage_fps == 40);
         return;
     }
     CHECK(!strcmp(mode, "--write"));
@@ -51,6 +62,15 @@ static void test_child(const char *mode) {
     g_settings.pad_menu_combo = false;
     g_settings.res_mode = RES_Q50;
     g_settings.upscaler = UPSCALE_INTEGER;
+    g_settings.fsr1_mode = FSR1_QUALITY;
+    g_settings.sharpness = SHARP_HIGH;
+    g_settings.color_profile = COLOR_CUSTOM;
+    g_settings.color_gamma = 0.94f;
+    g_settings.color_contrast = 1.12f;
+    g_settings.color_saturation = 1.25f;
+    g_settings.anisotropy = 8;
+    g_settings.menu_language = MENU_LANG_ES;
+    g_settings.menu_theme = THEME_SOMNIEL_LIGHT;
     g_settings.engage_fps = saved_fps;
     g_settings.smooth_portraits = true;
     settings_save();
@@ -91,12 +111,19 @@ int main(int argc, char **argv) {
     CHECK(mkdir(tmp, 0700) == 0);
     CHECK(chdir(tmp) == 0);
     run_child(exe, "--sanitize");
+    run_child(exe, "--migrate-bilinear");
     run_child(exe, "--write");
 
     // Parent process (fresh settings_load static guard): load and verify persistence
     g_settings.pad_menu_combo = true;
     g_settings.res_mode = RES_MATCH;
     g_settings.upscaler = UPSCALE_BILINEAR;
+    g_settings.fsr1_mode = FSR1_OFF;
+    g_settings.sharpness = SHARP_DEFAULT;
+    g_settings.color_profile = COLOR_ORIGINAL;
+    g_settings.anisotropy = 0;
+    g_settings.menu_language = MENU_LANG_AUTO;
+    g_settings.menu_theme = THEME_DIVINE;
     g_settings.engage_fps = 60;
     g_settings.smooth_portraits = false;
     settings_load();
@@ -104,7 +131,33 @@ int main(int argc, char **argv) {
     CHECK(g_settings.pad_menu_combo == false);
     CHECK(g_settings.res_mode == RES_Q50);
     CHECK(g_settings.upscaler == UPSCALE_INTEGER);
+    CHECK(g_settings.fsr1_mode == FSR1_QUALITY);
+    CHECK(g_settings.sharpness == SHARP_HIGH);
+    CHECK(g_settings.color_profile == COLOR_CUSTOM);
+    CHECK(fabsf(g_settings.color_gamma - 0.94f) < 1e-3f);
+    CHECK(fabsf(g_settings.color_contrast - 1.12f) < 1e-3f);
+    CHECK(fabsf(g_settings.color_saturation - 1.25f) < 1e-3f);
+    CHECK(g_settings.anisotropy == 8);
+    CHECK(g_settings.menu_language == MENU_LANG_ES);
+    CHECK(g_settings.menu_theme == THEME_SOMNIEL_LIGHT);
+    CHECK(settings_menu_is_es());
     CHECK(g_settings.engage_fps == saved_fps);
+
+    // Color params helper
+    float cp[4] = {0};
+    settings_color_params(cp);
+    CHECK(fabsf(cp[0] - 0.94f) < 1e-3f && fabsf(cp[1] - 1.12f) < 1e-3f && fabsf(cp[2] - 1.25f) < 1e-3f && cp[3] == 0.0f);
+    settings_apply_color_preset(COLOR_WARM);
+    settings_color_params(cp);
+    CHECK(cp[3] > 0.5f);
+    settings_apply_color_preset(COLOR_ORIGINAL);
+    settings_color_params(cp);
+    CHECK(cp[0] == 1.0f && cp[1] == 1.0f && cp[2] == 1.0f && cp[3] == 0.0f);
+
+    // FSR 1 preset scaling in output_scale()
+    g_settings.upscaler = UPSCALE_FSR1;
+    g_settings.fsr1_mode = FSR1_PERFORMANCE;
+    g_settings.res_mode = RES_DYNAMIC;
 
     // output_scale(): fixed modes stay coupled (ui == 3D), leaving FSR 1 / Integer Scaling untouched
     unsetenv("ENGAGE_DYNAMIC_UI_1080P");
@@ -112,6 +165,10 @@ int main(int argc, char **argv) {
     unsetenv("ENGAGE_UI_RES");
     unsetenv("LARECOMP_SCALE");
     OutScale os = {0};
+    output_scale(1920, 1080, false, 1.0, -1, &os);
+    CHECK(fabs(os.sx - 0.5) < 1e-6 && fabs(os.sy - 0.5) < 1e-6);
+    CHECK(fabs(os.ui_sx - os.sx) < 1e-6 && fabs(os.ui_sy - os.sy) < 1e-6);
+    g_settings.fsr1_mode = FSR1_OFF;
     g_settings.engage_fps = 60;
     g_settings.res_mode = RES_Q50;  // 50% of 1280x720 = 640x360 (scale 1/3)
     output_scale(1280, 720, false, 1.0, -1, &os);

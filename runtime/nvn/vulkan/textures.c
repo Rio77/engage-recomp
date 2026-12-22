@@ -12,6 +12,7 @@
 #include "vk.h"
 #include "astc_gpu.h"
 #include "../../guest_mem.h"
+#include "../../settings.h"
 #include "../astc.h"
 #include "../renderer.h"
 #include "../texpatch.h"
@@ -1528,6 +1529,8 @@ static const VkComponentMapping IDENTITY = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_CO
 // render: attachment view (one level, one layer). Otherwise a sampled view of type want_textype (TEXTYPE_*),
 // with the NVN component swizzle, converting between compatible types the way renderer.m does.
 VkImageView vk_view(NvnTexture *t, const NvnTextureView *v, bool has_view, bool render, int want_textype) {
+    // A buffer texture (target 10) sampled as 1D: shaders read it from the guest heap (bfetch, translate.c).
+    if (!render && t->target == 10 && want_textype == TEXTYPE_1D) return vk_dummy_view(TEXTYPE_1D);
     TexBackend *b = vk_tex(t, render);
     if (!has_view) v = NULL;
     VkFormat fmt = b->format;
@@ -1655,6 +1658,7 @@ typedef struct {
 #define SMP_CACHE_CAP 512
 static SamplerCacheEntry g_smp_cache[SMP_CACHE_CAP];
 
+static void vk_sampler_var_cache_reset(void);
 static void vk_sampler_cache_reset(void) {
     for (int i = 0; i < SMP_CACHE_CAP; i++) {
         if (g_smp_cache[i].used && g_smp_cache[i].smp) {
@@ -1662,23 +1666,15 @@ static void vk_sampler_cache_reset(void) {
         }
     }
     memset(g_smp_cache, 0, sizeof g_smp_cache);
+    vk_sampler_var_cache_reset();
 }
 
-VkSampler vk_sampler(NvnSamplerDesc *d) {
-    if (d->backend) return (VkSampler)d->backend;
-    size_t ksz = offsetof(NvnSamplerDesc, backend);
-    uint64_t h = 0x9E3779B97F4A7C15ull;
-    const uint32_t *w = (const uint32_t *)d;
-    for (size_t i = 0; i < ksz / 4; i++) h = (h ^ w[i]) * 0x100000001B3ull;
-    uint32_t mask = SMP_CACHE_CAP - 1;
-    for (uint32_t p = 0; p < SMP_CACHE_CAP; p++) {
-        SamplerCacheEntry *e = &g_smp_cache[(h + p) & mask];
-        if (!e->used) break;
-        if (memcmp(&e->key, d, ksz) == 0) {
-            d->backend = (void *)e->smp;
-            return e->smp;
-        }
-    }
+static bool sampler_af_eligible(const NvnSamplerDesc *d) {
+    uint32_t mf = d->min_filter;
+    return (mf == 3 || mf == 5) && d->mag_filter == 1 && !d->compare_mode && d->lod_max > d->lod_min;
+}
+
+static VkSampler vk_sampler_create(const NvnSamplerDesc *d, float extra_bias, int af_override) {
     VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.magFilter = d->mag_filter == 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     uint32_t mf = d->min_filter;
@@ -1701,14 +1697,30 @@ VkSampler vk_sampler(NvnSamplerDesc *d) {
     si.maxLod = d->lod_max > 1000 ? VK_LOD_CLAMP_NONE : d->lod_max;
     if (mf <= 1) si.maxLod = si.minLod + 0.25f;  // not mipmapped: stay on the base level
     if (si.maxLod < si.minLod) si.maxLod = si.minLod;
-    si.mipLodBias = d->lod_bias;
-    if (d->max_aniso > 1) { si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = fminf(d->max_aniso, 16); }
+    float bias = d->lod_bias + extra_bias;
+    float max_bias = g_vk.props.limits.maxSamplerLodBias;
+    if (max_bias > 0.0f) {
+        if (bias < -max_bias) bias = -max_bias;
+        if (bias > max_bias) bias = max_bias;
+    }
+    si.mipLodBias = bias;
+    float aniso = d->max_aniso;
+    if (af_override > 1 && sampler_af_eligible(d) && (float)af_override > aniso) aniso = (float)af_override;
+    if (g_vk.sampler_anisotropy && aniso > 1.0f) {
+        float lim = g_vk.props.limits.maxSamplerAnisotropy;
+        float cap = lim > 0.0f && lim < 16.0f ? lim : 16.0f;
+        si.anisotropyEnable = VK_TRUE;
+        si.maxAnisotropy = fminf(aniso, cap);
+    }
     static float lodmin = -1;
     if (lodmin < 0) lodmin = getenv("LARECOMP_LOD_MIN") ? (float)atof(getenv("LARECOMP_LOD_MIN")) : 0;
     if (lodmin > 0 && mf > 1) si.minLod = fmaxf(si.minLod, lodmin);
     static int stest = -1;
     if (stest < 0) stest = getenv("LARECOMP_SAMPLER_TEST") != NULL;
-    if (stest && mf > 1) { si.minLod = 0; si.maxLod = VK_LOD_CLAMP_NONE; si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = 16; }
+    if (stest && mf > 1) {
+        si.minLod = 0; si.maxLod = VK_LOD_CLAMP_NONE;
+        if (g_vk.sampler_anisotropy) { si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = 16; }
+    }
     if (d->compare_mode) {
         si.compareEnable = VK_TRUE;
         si.compareOp = getenv("LARECOMP_NO_SHADOW") ? VK_COMPARE_OP_ALWAYS : compare_op(d->compare_func);
@@ -1727,6 +1739,79 @@ VkSampler vk_sampler(NvnSamplerDesc *d) {
     }
     VkSampler s;
     VK_CHECK(vkCreateSampler(g_vk.dev, &si, NULL, &s));
+    return s;
+}
+
+typedef struct {
+    uint32_t min_filter, mag_filter, wrap[3], compare_mode, compare_func, reduction;
+    uint32_t lod_min_bits, lod_max_bits, lod_bias_bits, max_aniso_bits;
+    uint32_t border_bits[4];
+    int32_t bias_q;
+    uint32_t af_override;
+} SamplerVarKey;
+
+static uint32_t smp_fbits(float f) {
+    uint32_t u;
+    if (f == 0.0f) f = 0.0f;
+    memcpy(&u, &f, 4);
+    return u;
+}
+
+static SamplerVarKey sampler_var_key(const NvnSamplerDesc *d, int32_t bias_q, uint32_t af_override) {
+    SamplerVarKey k;
+    memset(&k, 0, sizeof k);
+    k.min_filter = d->min_filter;
+    k.mag_filter = d->mag_filter;
+    k.wrap[0] = d->wrap[0]; k.wrap[1] = d->wrap[1]; k.wrap[2] = d->wrap[2];
+    k.compare_mode = d->compare_mode;
+    k.compare_func = d->compare_func;
+    k.reduction = d->reduction;
+    k.lod_min_bits = smp_fbits(d->lod_min);
+    k.lod_max_bits = smp_fbits(d->lod_max);
+    k.lod_bias_bits = smp_fbits(d->lod_bias);
+    k.max_aniso_bits = smp_fbits(d->max_aniso);
+    for (int i = 0; i < 4; i++) k.border_bits[i] = smp_fbits(d->border[i]);
+    k.bias_q = bias_q;
+    k.af_override = af_override;
+    return k;
+}
+
+static uint32_t sampler_var_hash(const SamplerVarKey *k) {
+    const uint32_t *w = (const uint32_t *)k;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < sizeof(*k) / 4; i++) { h ^= w[i]; h *= 16777619u; }
+    return h;
+}
+
+#define SAMPLER_VAR_CAP 512
+static struct { bool used; SamplerVarKey key; VkSampler smp; } g_sampler_vars[SAMPLER_VAR_CAP];
+static uint32_t g_sampler_var_count;
+
+static void vk_sampler_var_cache_reset(void) {
+    for (int i = 0; i < SAMPLER_VAR_CAP; i++) {
+        if (g_sampler_vars[i].used && g_sampler_vars[i].smp)
+            vkDestroySampler(g_vk.dev, g_sampler_vars[i].smp, NULL);
+    }
+    memset(g_sampler_vars, 0, sizeof g_sampler_vars);
+    g_sampler_var_count = 0;
+}
+
+VkSampler vk_sampler(NvnSamplerDesc *d) {
+    if (d->backend) return (VkSampler)d->backend;
+    size_t ksz = offsetof(NvnSamplerDesc, backend);
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    const uint32_t *w = (const uint32_t *)d;
+    for (size_t i = 0; i < ksz / 4; i++) h = (h ^ w[i]) * 0x100000001B3ull;
+    uint32_t mask = SMP_CACHE_CAP - 1;
+    for (uint32_t p = 0; p < SMP_CACHE_CAP; p++) {
+        SamplerCacheEntry *e = &g_smp_cache[(h + p) & mask];
+        if (!e->used) break;
+        if (memcmp(&e->key, d, ksz) == 0) {
+            d->backend = (void *)e->smp;
+            return e->smp;
+        }
+    }
+    VkSampler s = vk_sampler_create(d, 0.0f, 0);
     for (uint32_t p = 0; p < SMP_CACHE_CAP; p++) {
         SamplerCacheEntry *e = &g_smp_cache[(h + p) & mask];
         if (!e->used) {
@@ -1739,6 +1824,38 @@ VkSampler vk_sampler(NvnSamplerDesc *d) {
     }
     d->backend = (void *)s;
     return s;
+}
+
+VkSampler vk_sampler_for(NvnSamplerDesc *d, float extra_bias, bool allow_af_override) {
+    if (!d) return vk_default_sampler(true);
+    static int af_env = -1;
+    if (af_env < 0) {
+        const char *e = getenv("ENGAGE_AF_OVERRIDE");
+        af_env = (!e || atoi(e) != 0) ? 1 : 0;
+    }
+    int32_t bias_q = (d->min_filter > 1 && !d->compare_mode) ? (int32_t)lroundf(extra_bias * 64.0f) : 0;
+    int af = (af_env && allow_af_override && g_vk.sampler_anisotropy && g_settings.anisotropy > 1 && sampler_af_eligible(d) &&
+              (float)g_settings.anisotropy > d->max_aniso)
+                 ? g_settings.anisotropy
+                 : 0;
+    if (bias_q == 0 && af == 0) return vk_sampler(d);
+    SamplerVarKey k = sampler_var_key(d, bias_q, (uint32_t)af);
+    uint32_t idx = sampler_var_hash(&k) & (SAMPLER_VAR_CAP - 1);
+    for (uint32_t step = 0; step < SAMPLER_VAR_CAP; step++) {
+        uint32_t slot = (idx + step) & (SAMPLER_VAR_CAP - 1);
+        if (!g_sampler_vars[slot].used) {
+            if (g_sampler_var_count >= SAMPLER_VAR_CAP - 64) return vk_sampler(d);
+            VkSampler s = vk_sampler_create(d, (float)bias_q / 64.0f, af);
+            g_sampler_vars[slot].used = true;
+            g_sampler_vars[slot].key = k;
+            g_sampler_vars[slot].smp = s;
+            g_sampler_var_count++;
+            return s;
+        }
+        if (memcmp(&g_sampler_vars[slot].key, &k, sizeof k) == 0)
+            return g_sampler_vars[slot].smp;
+    }
+    return vk_sampler(d);
 }
 
 VkSampler vk_default_sampler(bool linear) {

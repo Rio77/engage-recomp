@@ -143,6 +143,12 @@ static bool pick_device_ex(bool headless) {
     g_vk.phys = pd[best];
     free(pd);
     vkGetPhysicalDeviceProperties(g_vk.phys, &g_vk.props);
+    {
+        VkPhysicalDeviceDriverProperties dp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &dp};
+        vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
+        g_vk.radv = dp.driverID == VK_DRIVER_ID_MESA_RADV;
+    }
     uint32_t nq = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nq, NULL);
     VkQueueFamilyProperties *qp = calloc(nq, sizeof *qp);
@@ -235,6 +241,8 @@ static bool create_device_ex(bool headless) {
                    !(getenv("LARECOMP_VK_GPL") && !atoi(getenv("LARECOMP_VK_GPL")));
     bool dyn_vi_ext = has_ext(ep, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME) &&
                       !(getenv("ENGAGE_NO_DYN_VI") && atoi(getenv("ENGAGE_NO_DYN_VI")) != 0);
+    bool eds3_env = !getenv("ENGAGE_RADV_EDS3") || atoi(getenv("ENGAGE_RADV_EDS3")) != 0;
+    bool eds3_ext = eds3_env && has_ext(ep, ne, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
     bool placed_ext = getenv("FE3H_MANAGED_HEAP") && has_ext(ep, ne, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) &&
                       has_ext(ep, ne, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME);
     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
@@ -250,17 +258,22 @@ static bool create_device_ex(bool headless) {
     g_fault_ext = fault;
 
     // features the backend relies on (all present on current desktop drivers)
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT dyn_vi_have = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT,
+        .pNext = eds3_ext ? &eds3_have : NULL};
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_have = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
-        .pNext = dyn_vi_ext ? &dyn_vi_have : NULL};
+        .pNext = dyn_vi_ext ? (void *)&dyn_vi_have : eds3_ext ? (void *)&eds3_have : NULL};
     VkPhysicalDeviceDepthBiasControlFeaturesEXT dbc_have = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT,
-        .pNext = gpl_ext ? (void *)&gpl_have : dyn_vi_ext ? (void *)&dyn_vi_have : NULL};
-    VkPhysicalDeviceFeatures2 have = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-                                      .pNext = dbc_ext ? (void *)&dbc_have : gpl_ext ? (void *)&gpl_have : dyn_vi_ext ? (void *)&dyn_vi_have : NULL};
+        .pNext = gpl_ext ? (void *)&gpl_have : dyn_vi_ext ? (void *)&dyn_vi_have : eds3_ext ? (void *)&eds3_have : NULL};
+    VkPhysicalDeviceFeatures2 have = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+        .pNext = dbc_ext ? (void *)&dbc_have : gpl_ext ? (void *)&gpl_have : dyn_vi_ext ? (void *)&dyn_vi_have : eds3_ext ? (void *)&eds3_have : NULL};
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &have);
+    bool radv_color_write_mask = g_vk.radv && eds3_ext && eds3_have.extendedDynamicState3ColorWriteMask;
     VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gpl_props = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT};
     if (gpl_ext) {
@@ -346,7 +359,17 @@ static bool create_device_ex(bool headless) {
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
         .graphicsPipelineLibrary = VK_TRUE};
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT color_write_mask = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
+        .extendedDynamicState3ColorWriteMask = VK_TRUE};
     if (g_vk.gpl) { gpl_en.pNext = f.pNext; f.pNext = &gpl_en; }
+    else if (radv_color_write_mask) {
+        // Mesa 26.3.1+ RADV workaround: initialize epilog cache when GPL is off (ENGAGE_RADV_EDS3=0 disables).
+        ext[n_ext++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
+        color_write_mask.pNext = f.pNext;
+        f.pNext = &color_write_mask;
+        LOG("[vk] radv eds3 colorWriteMask workaround enabled\n");
+    }
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT dyn_vi_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT,
         .vertexInputDynamicState = VK_TRUE};
@@ -362,6 +385,7 @@ static bool create_device_ex(bool headless) {
     b->dualSrcBlend = h->dualSrcBlend;
     b->fillModeNonSolid = h->fillModeNonSolid;
     b->samplerAnisotropy = h->samplerAnisotropy;
+    g_vk.sampler_anisotropy = h->samplerAnisotropy == VK_TRUE;
     b->textureCompressionBC = h->textureCompressionBC;
     b->shaderInt64 = h->shaderInt64;
     b->depthBiasClamp = h->depthBiasClamp;
@@ -1149,11 +1173,18 @@ void vk_shaders_init(void);
 static void quick_exit_handler(void) {
     static int trace = -1;
     if (trace < 0) trace = getenv("LARECOMP_VK_TRACE") != NULL;
-    if (trace) LOG("[vk] exit: waiting for the GPU\n");
     if (g_vk.dev) {
-        vkDeviceWaitIdle(g_vk.dev);
-        if (trace) LOG("[vk] exit: saving the pipeline cache\n");
-        vk_pipeline_cache_save();
+        extern void vk_async_drain(void);
+        extern bool vk_backend_stop(uint64_t timeout_ms);
+        vk_async_drain();
+        if (vk_backend_stop(2000)) {
+            if (trace) LOG("[vk] exit: waiting for the GPU\n");
+            vkDeviceWaitIdle(g_vk.dev);
+            if (trace) LOG("[vk] exit: saving the pipeline cache\n");
+            vk_pipeline_cache_save();
+        } else if (trace) {
+            LOG("[vk] exit: backend busy, skipping GPU wait and pipeline cache save\n");
+        }
     }
     vk_frametime_flush();
     if (trace) LOG("[vk] exit: terminating\n");

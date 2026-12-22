@@ -240,9 +240,9 @@ VkDescriptorSetLayout vk_set_layout(const VkBindingInfo *b, int n, uint32_t set,
 static const char *builtin_src(const char *name, int *stage) {
     if (!strcmp(name, "present.vert")) {
         *stage = STAGE_VERTEX;
-        // pv[0].x: flip (lower-left origin), pv[1]: uv crop (origin, size). Fullscreen triangle; Vulkan NDC y points down.
+        // pv[0].x: flip (lower-left origin), pv[1]: uv crop (origin, size), pv[2]: color adj (gamma, contrast, sat, warmth).
         return "#version 450\n"
-               "layout(push_constant) uniform P { vec4 a; vec4 crop; } pc;\n"
+               "layout(push_constant) uniform P { vec4 a; vec4 crop; vec4 adj; } pc;\n"
                "layout(location = 0) out vec2 uv;\n"
                "void main() {\n"
                "  vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);\n"
@@ -255,9 +255,21 @@ static const char *builtin_src(const char *name, int *stage) {
         *stage = STAGE_FRAGMENT;
         return "#version 450\n"
                "layout(set = 0, binding = 0) uniform sampler2D t;\n"
+               "layout(push_constant) uniform P { vec4 a; vec4 crop; vec4 adj; } pc;\n"
                "layout(location = 0) in vec2 uv;\n"
                "layout(location = 0) out vec4 o;\n"
-               "void main() { o = vec4(texture(t, uv).rgb, 1.0); }\n";
+               "void main() {\n"
+               "  vec3 c = texture(t, uv).rgb;\n"
+               "  if (pc.adj.x != 1.0 || pc.adj.y != 1.0 || pc.adj.z != 1.0 || pc.adj.w != 0.0) {\n"
+               "    c = pow(max(c, vec3(0.0)), vec3(pc.adj.x));\n"
+               "    c = (c - 0.5) * pc.adj.y + 0.5;\n"
+               "    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+               "    c = mix(vec3(l), c, pc.adj.z);\n"
+               "    if (pc.adj.w != 0.0) c *= vec3(1.0 + 0.045 * pc.adj.w, 1.0 + 0.012 * pc.adj.w, 1.0 - 0.055 * pc.adj.w);\n"
+               "    c = clamp(c, 0.0, 1.0);\n"
+               "  }\n"
+               "  o = vec4(c, 1.0);\n"
+               "}\n";
     }
     // ---- post passes before the present (Video tab "Anti-aliasing" / "Upscaler"): exec.c vk_present_draw.
     // Each draws a fullscreen triangle into an image the size of its output; push constants: two vec4.

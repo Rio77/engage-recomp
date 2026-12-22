@@ -35,6 +35,7 @@
 #else
 #include "imgui_impl_vulkan.h"
 extern "C" bool vk_imgui_backend_init(void);  // runtime/nvn/vulkan/imgui_glue.cpp
+extern "C" uint64_t vk_imgui_pipeline(void);  // (0: ImGui's own; imgui_glue.cpp)
 #endif
 
 extern "C" {
@@ -330,15 +331,20 @@ void menu_tabs_focus(bool first_tab) { g_focus_tab = first_tab ? -1 : -100, g_fo
 int g_tab_request_ext = -1;
 
 static void style_init(void) {
+    ImGui::GetStyle() = ImGuiStyle();
     ImGuiStyle &s = ImGui::GetStyle();
-    ImGui::StyleColorsDark();
-    s.WindowRounding = 14; s.FrameRounding = 8; s.GrabRounding = 8; s.TabRounding = 8; s.ChildRounding = 10;
-    s.WindowPadding = ImVec2(28, 24); s.FramePadding = ImVec2(14, 8); s.ItemSpacing = ImVec2(14, 12);
-    s.WindowBorderSize = 0; s.ScrollbarSize = 18;
-    ImVec4 *c = s.Colors;  // (theme.h: slate and gold)
+    const ThemePalette &th = theme_current();
+    if (th.is_light) ImGui::StyleColorsLight();
+    else ImGui::StyleColorsDark();
+    s.WindowRounding = 5; s.FrameRounding = 4; s.GrabRounding = 3; s.TabRounding = 3; s.ChildRounding = 4;
+    s.PopupRounding = 4; s.ScrollbarRounding = 3;
+    s.WindowPadding = ImVec2(24, 18); s.FramePadding = ImVec2(12, 7); s.ItemSpacing = ImVec2(12, 8);
+    s.WindowBorderSize = 0; s.FrameBorderSize = 1; s.ScrollbarSize = 14;
+    ImVec4 *c = s.Colors;
     c[ImGuiCol_WindowBg] = THEME_WINDOW;
     c[ImGuiCol_ChildBg] = THEME_CHILD;
     c[ImGuiCol_PopupBg] = THEME_POPUP;
+    c[ImGuiCol_Border] = ImVec4(th.gold.x, th.gold.y, th.gold.z, th.is_light ? 0.55f : 0.34f);
     c[ImGuiCol_Text] = THEME_TEXT;
     c[ImGuiCol_TextDisabled] = THEME_QUIET;
     c[ImGuiCol_FrameBg] = THEME_FRAME;
@@ -354,13 +360,19 @@ static void style_init(void) {
     c[ImGuiCol_TabHovered] = THEME_HOVER;
     c[ImGuiCol_TabSelected] = THEME_TAB_SELECTED;
     c[ImGuiCol_TabSelectedOverline] = THEME_GOLD;
+    c[ImGuiCol_TabDimmed] = THEME_TAB;
+    c[ImGuiCol_TabDimmedSelected] = THEME_TAB_SELECTED;
     c[ImGuiCol_CheckMark] = THEME_GOLD;
     c[ImGuiCol_SliderGrab] = THEME_GOLD_DIM;
     c[ImGuiCol_SliderGrabActive] = THEME_GOLD;
     c[ImGuiCol_NavCursor] = THEME_GOLD;
     c[ImGuiCol_Separator] = THEME_SEPARATOR;
-    c[ImGuiCol_TableRowBgAlt] = ImVec4(1, 1, 1, 0.03f);
+    c[ImGuiCol_TableRowBgAlt] = th.is_light ? ImVec4(0.10f, 0.18f, 0.38f, 0.05f) : ImVec4(1, 1, 1, 0.03f);
     c[ImGuiCol_TitleBg] = c[ImGuiCol_TitleBgActive] = c[ImGuiCol_WindowBg];
+    if (th.is_light) {
+        c[ImGuiCol_TabSelected] = THEME_TAB_SELECTED;
+        c[ImGuiCol_Tab] = THEME_TAB;
+    }
 }
 
 
@@ -424,13 +436,14 @@ static void drain_events(ImGuiIO &io) {
     }
 }
 
-// Section header in the big font.
+// Section header in the big font with an ornamental rule.
 static void header(const char *t) {
     ImGui::PushFont(g_font_big);
     ImGui::TextColored(THEME_GOLD, "%s", t);
     ImGui::PopFont();
-    ImGui::Separator();
-    ImGui::Spacing();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    theme_ornament_rule(ImVec2(p.x, p.y + 4.0f), ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() / 34.0f);
+    ImGui::Dummy(ImVec2(0, 12.0f * (ImGui::GetFontSize() / 34.0f)));
 }
 
 static void hint(const char *t) {
@@ -601,6 +614,7 @@ static void cobalt_install_start(void) {
 
 static void tab_display(void) {
     float scale = ImGui::GetFontSize() / 34;
+    bool es = ui_is_spanish();
     opt_begin("##video", scale);
     opt_section(T("Display", "Pantalla"));
     bool fs = g_settings.fullscreen;
@@ -613,16 +627,16 @@ static void tab_display(void) {
     opt_toggle(T("Show FPS", "Mostrar FPS"), &g_settings.show_fps, false,
                T("Shows the frame rate in the top right corner.",
                  "Muestra los fotogramas por segundo en la esquina superior derecha."));
-    const char *rates[] = {"30 FPS", "60 FPS", "75 FPS", "90 FPS", "120 FPS"};
-    const int hz[] = {30, 60, 75, 90, 120};
-    int rate = 1;
+    const char *rates[] = {"30 FPS", "40 FPS", "45 FPS", "60 FPS", "75 FPS", "90 FPS", "120 FPS"};
+    const int hz[] = {30, 40, 45, 60, 75, 90, 120};
+    int rate = 3;
     int active = engage_timing_fps();
     for (int i = 0; i < IM_ARRAYSIZE(hz); i++) {
         if (hz[i] == active) rate = i;
     }
-    if (opt_choice(T("Frame rate", "Tasa de FPS"), &rate, rates, IM_ARRAYSIZE(rates), 1,
-        T("Changes game timing and presentation while playing. Saved for the next launch.",
-          "Cambia el ritmo y presentación del juego en vivo. Se guarda para el próximo inicio."))) {
+    if (opt_choice(T("Frame rate", "Tasa de FPS"), &rate, rates, IM_ARRAYSIZE(rates), 3,
+        T("Changes game timing and presentation while playing. 40 / 45 FPS give steadier pacing and better battery life on Steam Deck (40 Hz LCD / 90 Hz OLED). Saved for the next launch.",
+          "Cambia el ritmo y presentación del juego en vivo. 40 / 45 FPS ofrecen mejor estabilidad y batería en Steam Deck (LCD 40 Hz / OLED 90 Hz). Se guarda para el próximo inicio."))) {
         g_settings.engage_fps = hz[rate];
         engage_timing_set_fps(g_settings.engage_fps);
         settings_save();
@@ -634,6 +648,7 @@ static void tab_display(void) {
         g_settings.upscaler = UPSCALE_SHARP;
         settings_save();
     }
+    bool fsr_preset_active = (g_settings.upscaler == UPSCALE_FSR1 && g_settings.fsr1_mode > FSR1_OFF);
     const char *res_all[] = {"25%", "50%", "75%", T("Match display", "Pantalla"), T("Dynamic", "Dinámica"), "900p", "1x", "2x", "3x", "4x"};
     static const int res_mode_all[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, RES_900, 1, 2, 3, 4};
     const char *res_no_dyn[] = {"25%", "50%", "75%", T("Match display", "Pantalla"), "900p", "1x", "2x", "3x", "4x"};
@@ -652,11 +667,11 @@ static void tab_display(void) {
     const int *res_mode = integer_blocks_dyn ? res_mode_no_dyn : res_mode_all;
     const int nres = integer_blocks_dyn ? (int)(sizeof res_mode_no_dyn / sizeof res_mode_no_dyn[0])
                                         : (int)(sizeof res_mode_all / sizeof res_mode_all[0]);
-    bool ui_split = g_settings.res_mode == RES_DYNAMIC && (fabsf(sx - ui_sx) > 0.001f || fabsf(sy - ui_sy) > 0.001f);
+    bool ui_split = !fsr_preset_active && g_settings.res_mode == RES_DYNAMIC && (fabsf(sx - ui_sx) > 0.001f || fabsf(sy - ui_sy) > 0.001f);
     {
         int ri = RES_MATCH_AT;
         for (int i = 0; i < nres; i++) if (res_mode[i] == g_settings.res_mode) ri = i;
-        char d[620];
+        char d[720];
         int n;
         if (ui_split)
             n = snprintf(d, sizeof d, T(
@@ -668,13 +683,20 @@ static void tab_display(void) {
                 "How sharp the image is. Match display: your screen's own resolution. Dynamic: as sharp as your GPU keeps at full speed (UI stays at least 1080p). 1x-4x: the Switch's 1080p times that. 75%% / 50%% / 25%%: a share of the display, for slower machines.\n\nRendering at %.0f x %.0f.",
                 "Nitidez de la imagen. Pantalla: resolución nativa. Dinámica: máxima que la GPU mantiene fluida (UI mín. 1080p). 1x-4x: múltiplo de 1080p. 75%% / 50%% / 25%%: fracción de la pantalla.\n\nRenderizando a %.0f x %.0f."),
                          1920.0 * sx, 1080.0 * sy);
-        if (g_settings.res_mode == RES_DYNAMIC && n > 0 && n < (int)sizeof d)
+        if (!fsr_preset_active && g_settings.res_mode == RES_DYNAMIC && n > 0 && n < (int)sizeof d)
             n += snprintf(d + n, sizeof d - n, T(" Dynamic: %.0f%% of the display right now%s.", " Dinámica: %.0f%% de la pantalla ahora%s."),
                           output_scale_dynamic_factor() * 100,
                           output_dynamic_ui_floor_enabled() ? T(" (UI minimum 1080p)", " (UI mín. 1080p)") : "");
-        if (integer_blocks_dyn && n > 0 && n < (int)sizeof d)
-            snprintf(d + n, sizeof d - n, T("\n\nDynamic is unavailable while Upscaler is set to Integer Scaling.",
-                                            "\n\nDinámica no está disponible con Escalado entero."));
+        if (fsr_preset_active && n > 0 && n < (int)sizeof d) {
+            snprintf(d + n, sizeof d - n, "\n\n%s",
+                     T("Controlled by FSR 1 Mode while a scaling preset is active.",
+                       "Controlada por Modo FSR 1 mientras haya un ajuste de reescalado activo."));
+            opt_disable_next();
+        } else if (integer_blocks_dyn && n > 0 && n < (int)sizeof d) {
+            snprintf(d + n, sizeof d - n, "%s",
+                     T("\n\nDynamic is unavailable while Upscaler is set to Integer Scaling.",
+                       "\n\nDinámica no está disponible con Escalado entero."));
+        }
         if (opt_choice(T("Internal resolution", "Resolución interna"), &ri, res, nres, RES_MATCH_AT, d, false)) {
             g_settings.res_mode = res_mode[ri];
             if (g_settings.res_mode == RES_DYNAMIC && g_settings.upscaler == UPSCALE_INTEGER)
@@ -683,60 +705,149 @@ static void tab_display(void) {
         }
     }
     {
-        const bool dyn_active = g_settings.res_mode == RES_DYNAMIC;
 #ifdef __APPLE__
-        const char *ups_all[] = {T("None - Bilinear", "Ninguno - Bilineal"), T("Integer Scaling", "Escalado entero"), "MetalFX"};
-        static const int upv_all[] = {UPSCALE_BILINEAR, UPSCALE_INTEGER, UPSCALE_METALFX};
-        const char *ups_dyn[] = {T("None - Bilinear", "Ninguno - Bilineal"), "MetalFX"};
-        static const int upv_dyn[] = {UPSCALE_BILINEAR, UPSCALE_METALFX};
-        const char *ud = T("How the image is scaled up to the window when it renders at a lower resolution. MetalFX: Apple's upscaler, sharper. Integer Scaling: whole-number zoom with black borders for sharp pixels. Bilinear: smooths between pixels.",
-                           "Cómo se escala la imagen a la ventana. MetalFX: escalador nítido de Apple. Escalado entero: zoom entero con bordes negros. Bilineal: suavizado entre píxeles.");
-#else
-        const char *ups_all[] = {T("None - Bilinear", "Ninguno - Bilineal"), T("Integer Scaling", "Escalado entero"), "AMD FSR 1"};
-        static const int upv_all[] = {UPSCALE_BILINEAR, UPSCALE_INTEGER, UPSCALE_FSR1};
-        const char *ups_dyn[] = {T("None - Bilinear", "Ninguno - Bilineal"), "AMD FSR 1"};
-        static const int upv_dyn[] = {UPSCALE_BILINEAR, UPSCALE_FSR1};
-        const char *ud = T("How the image is scaled up to the window when it renders at a lower resolution. AMD FSR 1: edge-aware upscaling and sharpening. Integer Scaling: whole-number zoom with black borders for sharp, even pixels. Bilinear: smooths between pixels.",
-                           "Cómo se escala la imagen a la ventana. AMD FSR 1: escalado y nitidez adaptativa. Escalado entero: zoom entero con bordes negros. Bilineal: suavizado entre píxeles.");
-#endif
-        const char *const *ups = dyn_active ? ups_dyn : ups_all;
-        const int *upv = dyn_active ? upv_dyn : upv_all;
-        const int nups = dyn_active ? 2 : 3;
-        int ui = nups - 1;
-        for (int i = 0; i < nups; i++)
-            if (g_settings.upscaler == upv[i]) { ui = i; break; }
-        char udm[620];
-        if (g_settings.res_mode == RES_MATCH) {
-            snprintf(udm, sizeof udm, "%s%s", ud, T("\n\nNot used at Match display: the game already renders at your display's resolution.",
-                                                    "\n\nSin uso en Pantalla: el juego ya renderiza a tu resolución nativa."));
-            ud = udm;
-            opt_disable_next();
-        } else if (!upscaling) {
-            snprintf(udm, sizeof udm, "%s\n\n%s (%.0f x %.0f / %.0f x %.0f).",
-                     ud, T("Not currently upscaling: image matches or exceeds display viewport",
-                           "No se está escalando: la imagen iguala o supera el área visible"),
-                     pres_w, pres_h, vp_w, vp_h);
-            ud = udm;
-            opt_disable_next();
-        } else if (dyn_active) {
-            snprintf(udm, sizeof udm, "%s%s", ud, T("\n\nInteger Scaling is unavailable while Internal resolution is set to Dynamic.",
-                                                    "\n\nEscalado entero no está disponible con Resolución dinámica."));
-            ud = udm;
-        }
-        if (opt_choice(T("Upscaler", "Escalador"), &ui, ups, nups, 0, ud)) {
+        static const char *const ups_en[] = {"MetalFX", "Integer Scaling"};
+        static const char *const ups_es[] = {"MetalFX", "Escalado entero"};
+        static const int upv[] = {UPSCALE_METALFX, UPSCALE_INTEGER};
+        const char *ud = T("MetalFX: Apple's spatial upscaler. Integer Scaling: sharp whole-number zoom with black borders.",
+                           "MetalFX: reescalador espacial de Apple. Escalado entero: zoom exacto con bordes negros.");
+        int ui = g_settings.upscaler == UPSCALE_INTEGER ? 1 : 0;
+        if (opt_choice(T("Upscaler", "Escalador"), &ui, es ? ups_es : ups_en, 2, 0, ud)) {
             g_settings.upscaler = upv[ui];
             settings_save();
         }
+#else
+        static const char *const ups_en[] = {"AMD FSR 1", "Integer Scaling"};
+        static const char *const ups_es[] = {"AMD FSR 1", "Escalado entero"};
+        static const int upv[] = {UPSCALE_FSR1, UPSCALE_INTEGER};
+        int ui = g_settings.upscaler == UPSCALE_INTEGER ? 1 : 0;
+        const char *ud = T("How lower internal resolutions are scaled up to your screen.\n\n"
+                           "AMD FSR 1: choose Off (Native) for no FSR 1 scaling (bilinear if you lower Internal resolution manually), "
+                           "or pick Ultra Quality / Quality / Balanced / Performance below.\n"
+                           "Integer Scaling: whole-number zoom with black borders for crisp pixels.",
+                           "Cómo se escala la imagen interna hacia tu pantalla.\n\n"
+                           "AMD FSR 1: elige Desactivado (Nativo) para no reescalar con FSR 1 (usa bilineal si bajas la resolución interna manualmente), "
+                           "o selecciona Ultra Calidad / Calidad / Equilibrado / Rendimiento abajo.\n"
+                           "Escalado entero: zoom exacto sin distorsión con bordes negros.");
+        if (opt_choice(T("Upscaler", "Escalador"), &ui, es ? ups_es : ups_en, 2, 0, ud)) {
+            g_settings.upscaler = upv[ui];
+            if (g_settings.res_mode == RES_DYNAMIC && g_settings.upscaler == UPSCALE_INTEGER)
+                g_settings.upscaler = UPSCALE_SHARP;
+            settings_save();
+        }
+        if (g_settings.upscaler == UPSCALE_FSR1) {
+            static const char *const fm_en[] = {
+                "Off (Native)", "Ultra Quality (75%)", "Quality (66.7%)", "Balanced (58%)", "Performance (50%)"
+            };
+            static const char *const fm_es[] = {
+                "Desactivado (Nativo)", "Ultra Calidad (75%)", "Calidad (66,7%)", "Equilibrado (58%)", "Rendimiento (50%)"
+            };
+            char fmd[640];
+            snprintf(fmd, sizeof fmd, "%s\n\n%s %.0f x %.0f -> %.0f x %.0f.",
+                     T("AMD FSR 1 spatial scaling presets (fast, zero temporal noise or ghosting).\n\n"
+                       "Off (Native): disables FSR 1 scaling and uses Internal resolution (bilinear if scaled).\n"
+                       "Ultra Quality (75%): very sharp, light GPU savings.\n"
+                       "Quality (66.7%): AMD standard 1.5x balance.\n"
+                       "Balanced (58%): higher performance.\n"
+                       "Performance (50%): AMD standard 2.0x boost.",
+                       "Ajustes de reescalado espacial AMD FSR 1 (rápido, sin ruido temporal ni estelas).\n\n"
+                       "Desactivado (Nativo): apaga el reescalado FSR 1 y usa Resolución interna (bilineal si bajas la escala).\n"
+                       "Ultra Calidad (75%): muy nítido, ahorro ligero de GPU.\n"
+                       "Calidad (66,7%): estándar AMD 1,5x equilibrado.\n"
+                       "Equilibrado (58%): mayor rendimiento.\n"
+                       "Rendimiento (50%): estándar AMD 2,0x máximo rendimiento."),
+                     T("Active:", "Activo:"), 1920.0 * sx, 1080.0 * sy, ds.x, ds.y);
+            int fm = g_settings.fsr1_mode >= 0 && g_settings.fsr1_mode < FSR1_N ? g_settings.fsr1_mode : 0;
+            if (opt_choice(T("FSR 1 Mode", "Modo FSR 1"), &fm, es ? fm_es : fm_en, FSR1_N, FSR1_OFF, fmd, false)) {
+                g_settings.fsr1_mode = fm;
+                settings_save();
+            }
+        }
+        {
+            static const char *const sh_en[] = {"Off", "Low", "Default", "High"};
+            static const char *const sh_es[] = {"Desactivado", "Bajo", "Predeterminado", "Alto"};
+            if (opt_choice(T("Sharpening (RCAS)", "Nitidez (RCAS)"), &g_settings.sharpness, es ? sh_es : sh_en, 4, SHARP_DEFAULT,
+                           T("Contrast-adaptive sharpening applied cleanly to the final image.\n\n"
+                             "Default: AMD's recommended strength when scaling, off at native resolution.\n"
+                             "Low / High: also applies at native resolution.",
+                             "Enfoque adaptativo por contraste aplicado de forma limpia a la imagen final.\n\n"
+                             "Predeterminado: fuerza recomendada por AMD al reescalar, desactivado en nativo.\n"
+                             "Bajo / Alto: también se aplica en resolución nativa.")))
+                settings_save();
+        }
+#endif
     }
-    const char *aa[] = {T("Off", "No"), "SMAA"};
-    if (opt_choice("Anti-aliasing", &g_settings.antialias, aa, 2, AA_OFF,
+    const char *aa[] = {T("Off", "Desactivado"), "SMAA"};
+    if (opt_choice(T("Anti-aliasing", "Antialiasing"), &g_settings.antialias, aa, 2, AA_OFF,
                    T("Smooths jagged edges of the game image before it is scaled to the window. SMAA: finds the edges and blends only along them, so textures stay sharp. Most useful at a lower internal resolution.",
                      "Suaviza bordes dentados antes de escalar. SMAA preserva la nitidez de las texturas.")))
         settings_save();
+    {
+        static const char *const af_en[] = {"Off", "2x", "4x", "8x", "16x"};
+        static const char *const af_es[] = {"Desactivado", "2x", "4x", "8x", "16x"};
+        static const int afv[] = {0, 2, 4, 8, 16};
+        int ai = 0;
+        for (int i = 0; i < 5; i++) if (afv[i] == g_settings.anisotropy) ai = i;
+        if (opt_choice(T("Anisotropic filtering", "Filtrado anisotrópico"), &ai, es ? af_es : af_en, 5, 0,
+                       T("Keeps mipmapped textures sharp at shallow viewing angles (ground, floors, distant surfaces). Off: the game's default. Applied live.",
+                         "Mantiene nítidas las texturas vistas en ángulo (suelos, caminos y superficies lejanas). Desactivado: valor del juego. Se aplica al instante."))) {
+            g_settings.anisotropy = afv[ai];
+            settings_save();
+        }
+    }
     const char *waits[] = {T("Off", "No"), T("Balanced", "Equilibrado"), T("Full", "Completo")};
-    opt_choice(T("Wait for shaders", "Esperar shaders"), &g_settings.shader_wait, waits, 3, SHADER_WAIT_BALANCED,
-               T("What happens when something appears whose shaders aren't ready yet.\n\nBalanced: waits a few ms, then draws without them. Full: waits up to 50 ms so nothing pops in. Off: never waits; things can pop in briefly.",
-                 "Qué ocurre cuando aparecen objetos cuyos shaders aún no están listos.\n\nEquilibrado: espera unos ms. Completo: espera hasta 50 ms. No: nunca espera (puede haber pop-in)."));
+    if (opt_choice(T("Wait for shaders", "Esperar shaders"), &g_settings.shader_wait, waits, 3, SHADER_WAIT_BALANCED,
+                   T("What happens when something appears whose shaders aren't ready yet.\n\nBalanced: waits a few ms, then draws without them. Full: waits up to 50 ms so nothing pops in. Off: never waits; things can pop in briefly.",
+                     "Qué ocurre cuando aparecen objetos cuyos shaders aún no están listos.\n\nEquilibrado: espera unos ms. Completo: espera hasta 50 ms. No: nunca espera (puede haber pop-in).")))
+        settings_save();
+
+#ifndef __APPLE__
+    opt_section(T("Color & Image", "Color e imagen"));
+    {
+        static const char *const cp_en[] = {"Original", "Vivid (Deck LCD)", "Warm Somniel", "High Contrast", "Custom"};
+        static const char *const cp_es[] = {"Original", "Vívido (Deck LCD)", "Cálido Somniel", "Alto contraste", "Personalizado"};
+        int cp = g_settings.color_profile >= 0 && g_settings.color_profile < COLOR_N ? g_settings.color_profile : 0;
+        if (opt_choice(T("Color profile", "Perfil de color"), &cp, es ? cp_es : cp_en, COLOR_N, COLOR_ORIGINAL,
+                       T("Zero-cost real-time color grading applied directly in the final present pass (0 ms overhead).\n\n"
+                         "Vivid (Deck LCD): richer colors on Steam Deck LCD.\n"
+                         "Warm Somniel: gentle golden warmth.\n"
+                         "High Contrast: deeper shadows and crisper highlights.\n"
+                         "Custom: adjust Gamma, Contrast and Saturation below.",
+                         "Calibración de color en tiempo real integrada en el paso final de presentación (0 ms de impacto).\n\n"
+                         "Vívido (Deck LCD): colores más ricos en Steam Deck LCD.\n"
+                         "Cálido Somniel: matiz dorado suave.\n"
+                         "Alto contraste: sombras más profundas y mayor fuerza.\n"
+                         "Personalizado: ajusta Gamma, Contraste y Saturación abajo."))) {
+            if (cp != COLOR_CUSTOM) settings_apply_color_preset(cp);
+            else g_settings.color_profile = COLOR_CUSTOM;
+            settings_save();
+        }
+        float gm = g_settings.color_gamma;
+        if (opt_slider(T("Gamma / Brightness", "Gamma / Brillo"), &gm, 0.80f, 1.20f, 0.02f, 1.00f, "%.2f",
+                       T("Adjusts midtone brightness. Lower values deepen shadows; higher values brighten the image. Changing switches to Custom.",
+                         "Ajusta la luminosidad de los medios tonos. Valores bajos profundizan sombras; altos aclaran. Al cambiar pasa a Personalizado."))) {
+            g_settings.color_gamma = gm;
+            g_settings.color_profile = COLOR_CUSTOM;
+            settings_save();
+        }
+        float ct = g_settings.color_contrast;
+        if (opt_slider(T("Contrast", "Contraste"), &ct, 0.80f, 1.30f, 0.02f, 1.00f, "%.2f",
+                       T("Adjusts separation between dark and bright tones. Changing switches to Custom.",
+                         "Ajusta la separación entre tonos oscuros y claros. Al cambiar pasa a Personalizado."))) {
+            g_settings.color_contrast = ct;
+            g_settings.color_profile = COLOR_CUSTOM;
+            settings_save();
+        }
+        float sat = g_settings.color_saturation;
+        if (opt_slider(T("Saturation", "Saturación"), &sat, 0.70f, 1.50f, 0.05f, 1.00f, "%.2f",
+                       T("Adjusts color intensity while preserving luminance. Changing switches to Custom.",
+                         "Ajusta la viveza del color preservando la luminancia. Al cambiar pasa a Personalizado."))) {
+            g_settings.color_saturation = sat;
+            g_settings.color_profile = COLOR_CUSTOM;
+            settings_save();
+        }
+    }
+#endif
 
     opt_end();
 }
@@ -804,7 +915,26 @@ static void tab_quit(float scale, bool in_game) {
 
 // Game: what the game itself is told (its language), extras, Amiibo.
 static void tab_game(void) {
+    bool es = ui_is_spanish();
     opt_begin("##game", ImGui::GetFontSize() / 34);
+    opt_section(T("Interface", "Interfaz"));
+    {
+        static const char *const ml_names[] = {"Auto", "English", "Español"};
+        if (opt_choice(T("Menu language###menu_lang", "Idioma del menú###menu_lang"), &g_settings.menu_language, ml_names, 3, MENU_LANG_AUTO,
+                       T("Language of this F1 overlay menu. Auto follows your game / system language. Applied immediately.",
+                         "Idioma de este menú F1. Auto sigue el idioma del juego o del sistema. Se aplica al instante."))) {
+            settings_save();
+            es = ui_is_spanish();
+        }
+    }
+    {
+        static const char *const th_en[] = {"Divine Dragon", "Emblem Sapphire", "Crimson Flame", "Somniel Light"};
+        static const char *const th_es[] = {"Dragón Divino", "Zafiro Emblema", "Llama Carmesí", "Luz de Somniel"};
+        if (opt_choice(T("Interface theme###menu_theme", "Tema de interfaz###menu_theme"), &g_settings.menu_theme, es ? th_es : th_en, THEME_N, THEME_DIVINE,
+                       T("Switch between four color palettes inspired by Alear and Fire Emblem Engage. Applied immediately.",
+                         "Cambia entre cuatro paletas inspiradas en Alear y Fire Emblem Engage. Se aplica al instante.")))
+            settings_save();
+    }
     opt_section(T("System", "Sistema"));
     char autol[64];
     snprintf(autol, sizeof autol, "Auto (%s)", settings_language_name());
@@ -1203,7 +1333,8 @@ static void tab_cobalt(bool in_game) {
                      "Descarga la última versión oficial de Cobalt desde GitHub en mods/Cobalt/. Recompila después si se actualiza.")))
         cobalt_install_start();
     if (!g_cobalt_status_msg.empty()) {
-        ImVec4 col = g_cobalt_status_err ? ImVec4(1.0f, 0.72f, 0.25f, 1.0f) : ImVec4(0.55f, 0.92f, 0.62f, 1.0f);
+        const ThemePalette &th = theme_current();
+        ImVec4 col = g_cobalt_status_err ? th.status_warn : th.status_ok;
         ImGui::PushStyleColor(ImGuiCol_Text, col);
         ImGui::TextWrapped("%s", g_cobalt_status_msg.c_str());
         ImGui::PopStyleColor();
@@ -1449,8 +1580,8 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
         for (int k = 0; k < ntabs; k++) {
             const Tab &t = tabs[k];
             ImGuiTabItemFlags f = g_tab_request == t.id && t.on ? ImGuiTabItemFlags_SetSelected : 0;
-            char lbl[64];
-            snprintf(lbl, sizeof lbl, prelaunch ? " %s " : "  %s  ", t.name);  // (ten tabs: tighter, so none is cut short)
+            char lbl[80];
+            snprintf(lbl, sizeof lbl, prelaunch ? " %s ###tab_%d" : "  %s  ###tab_%d", t.name, t.id);
             ImGui::BeginDisabled(!t.on);  // (out of the game: Save Editor, Warp, Cheats)
             // focus (controller / keyboard): the tab lights up a little with a gold bar along its bottom, instead of
             // ImGui's outline (it sits 4 px outside the tab and the tab bar's clipping could cut its top off on macOS)
@@ -1474,9 +1605,10 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
             }
             if (lit) {
                 ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
-                float h = 4 * scale > 2 ? 4 * scale : 2;
-                ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(a.x + 2, b.y - h), ImVec2(b.x - 2, b.y),
-                                                          THEME_GOLD_U32);  // (the menu's gold)
+                float h = 3.0f * scale > 2.0f ? 3.0f * scale : 2.0f;
+                ImDrawList *dl = ImGui::GetWindowDrawList();
+                dl->AddRectFilled(ImVec2(a.x + 2, b.y - h), ImVec2(b.x - 2, b.y), THEME_GOLD_BRIGHT_U32);
+                theme_diamond(dl, ImVec2((a.x + b.x) * 0.5f, b.y - h * 0.5f), 3.6f * scale, THEME_GOLD_BRIGHT_U32);
             }
             if (ImGui::IsItemFocused()) focused_tab = t.id;
             else if (focused_tab == t.id) focused_tab = -99;
@@ -1533,10 +1665,11 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                         ImGui::TextWrapped("%s%s", activity, suffix);
                         ImGui::PopStyleColor();
                     } else {
+                        const ThemePalette &th = theme_current();
                         ImVec4 color = (conflict || cloud_save_last_error())
-                            ? ImVec4(1.0f, 0.72f, 0.25f, 1.0f)
+                            ? th.status_warn
                             : (connected && cloud_save_enabled())
-                                ? ImVec4(0.55f, 0.92f, 0.62f, 1.0f)
+                                ? th.status_ok
                                 : THEME_TEXT;
                         ImGui::PushStyleColor(ImGuiCol_Text, color);
                         ImGui::TextWrapped("%s", status);
@@ -1615,9 +1748,8 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                             char mods_status[512];
                             cloud_save_mods_status(mods_status, sizeof mods_status);
                             if (mods_status[0]) {
-                                ImVec4 mcolor = cloud_save_mods_last_error()
-                                    ? ImVec4(1.0f, 0.72f, 0.25f, 1.0f)
-                                    : ImVec4(0.55f, 0.92f, 0.62f, 1.0f);
+                                const ThemePalette &th = theme_current();
+                                ImVec4 mcolor = cloud_save_mods_last_error() ? th.status_warn : th.status_ok;
                                 ImGui::PushStyleColor(ImGuiCol_Text, mcolor);
                                 ImGui::TextWrapped("%s", mods_status);
                                 ImGui::PopStyleColor();
@@ -1694,6 +1826,7 @@ void menu_tabs_draw(float scale, ImFont *font, ImFont *font_big, bool in_game, v
     ImGuiStyle saved = ImGui::GetStyle();  // the menu's look (the start screen has its own style)
     style_init();
     ImGui::GetStyle().ScaleAllSizes(scale);
+    if (ImGui::GetStyle().WindowBorderHoverPadding < 1.0f) ImGui::GetStyle().WindowBorderHoverPadding = 1.0f;
     tabs_body(scale, in_game, prelaunch);
     ImGui::GetStyle() = saved;
     g_font = f0, g_font_big = f1;
@@ -1740,14 +1873,15 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
 #endif
-    // spacing/rounding follow the output size too (style tuned for 1080 p)
-    static ImGuiStyle base;
+    // spacing/rounding/theme follow output size and active Alear theme
     static float style_scale = -1;
-    if (style_scale < 0) base = ImGui::GetStyle();
-    if (fabsf(style_scale - scale) > 0.01f) {
-        ImGui::GetStyle() = base;
+    static int style_theme = -1;
+    if (style_theme != g_settings.menu_theme || fabsf(style_scale - scale) > 0.01f) {
+        style_init();
         ImGui::GetStyle().ScaleAllSizes(scale);
+        if (ImGui::GetStyle().WindowBorderHoverPadding < 1.0f) ImGui::GetStyle().WindowBorderHoverPadding = 1.0f;
         style_scale = scale;
+        style_theme = g_settings.menu_theme;
     }
 #ifdef __APPLE__
     ImGui_ImplMetal_NewFrame(rp);
@@ -1772,50 +1906,62 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         inventory_overlay_draw(io.DisplaySize, g_font_big ? g_font_big : ImGui::GetFont());
     }
 
+    static float open_anim = 0.0f;
+    if (open) open_anim = fminf(1.0f, open_anim + io.DeltaTime / 0.14f);
+    else open_anim = 0.0f;
+
     if (open) {
-        // dim the game behind the menu
-        ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, 110));
+        const ThemePalette &th = theme_current();
+        float ea = open_anim * open_anim * (3.0f - 2.0f * open_anim);
+        ImU32 bg_dim = (th.backdrop_u32 & 0x00FFFFFFu) | ((ImU32)((float)((th.backdrop_u32 >> 24) & 0xFF) * ea) << 24);
+        ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, bg_dim);
         float w = fminf(io.DisplaySize.x * 0.9f, 1500 * scale), h = io.DisplaySize.y - 2 * 18 * scale;  // (all the height: a slim margin)
         ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
         ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ea);
         ImGui::Begin("##menu", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
         theme_trim(scale);
-        ImFont *keep_big = g_font_big;  // (the window in the menu's font; header() uses g_font_big)
+        ImFont *keep_big = g_font_big;
         g_font_big = g_menu_font_big;
         ImGui::PushFont(g_menu_font);
-        // header as on the start screen's Settings: the title, and a close X in the corner (B / Esc too). ("Title
-        // screen" - rt_request_reboot(RT_REBOOT_TITLE) - is to find a new home; user 2026-10-11.)
         ImGui::PushFont(g_font_big);
         ImGui::TextColored(THEME_GOLD, "%s", T("Settings", "Ajustes"));
         ImGui::PopFont();
         {
-            float bx = 44 * scale;
+            float bx = 38 * scale;
             ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - bx);
             ImVec2 p = ImGui::GetCursorScreenPos();
             ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(0, 0, 0, 0));
             bool close = ImGui::InvisibleButton("##close", ImVec2(bx, bx), ImGuiButtonFlags_EnableNav);
             ImGui::PopStyleColor();
             bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused();
-            ImU32 col = hot ? THEME_GOLD_U32 : THEME_TEXT_DIM_U32;
-            float m = bx * 0.3f, t = (hot ? 3.0f : 2.4f) * scale * 1.5f;
+            ImU32 col = hot ? (th.is_light ? th.text_u32 : th.gold_bright_u32) : th.text_dim_u32;
+            float m = bx * 0.3f, t = (hot ? 2.6f : 1.9f) * scale * 1.4f;
             ImDrawList *dl = ImGui::GetWindowDrawList();
-            if (hot) dl->AddRectFilled(p, ImVec2(p.x + bx, p.y + bx), IM_COL32(255, 255, 255, 20), 8 * scale);
+            if (hot) {
+                dl->AddRectFilled(p, ImVec2(p.x + bx, p.y + bx), th.accent_soft_u32, 4 * scale);
+                dl->AddRect(p, ImVec2(p.x + bx, p.y + bx), th.gold_u32, 4 * scale, 0, 1.5f * scale);
+            }
             dl->AddLine(ImVec2(p.x + m, p.y + m), ImVec2(p.x + bx - m, p.y + bx - m), col, t);
             dl->AddLine(ImVec2(p.x + bx - m, p.y + m), ImVec2(p.x + m, p.y + bx - m), col, t);
             if (close) set_open(false);
         }
+        {
+            ImVec2 rp = ImGui::GetCursorScreenPos();
+            theme_ornament_rule(ImVec2(rp.x, rp.y - 2 * scale), ImGui::GetContentRegionAvail().x, scale);
+            ImGui::Dummy(ImVec2(0, 6 * scale));
+        }
 
-        bool any_popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId), typing = ui_text_busy();  // (before the
-        tabs_body(scale, true, NULL);                                                                          //  pages run)
-        // B with nothing focused-deeper closes the menu (not the Esc / B that ends typing: typing is from the frame
-        // before, so it's still true the frame a field lets go)
+        bool any_popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId), typing = ui_text_busy();
+        tabs_body(scale, true, NULL);
         if (!any_popup && !typing && !ui_text_busy() && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
             (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)))
             set_open(false);
         ImGui::PopFont();
         g_font_big = keep_big;
         ImGui::End();
-        osk_draw(g_font_big, scale);  // (a text field activated with the controller)
+        ImGui::PopStyleVar();
+        osk_draw(g_font_big, scale);
     }
 
     if (kbd) keyboard_draw(io, scale);
@@ -1827,6 +1973,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(), cb, enc);
     [enc endEncoding];
 #else
-    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), (VkCommandBuffer)cmd);  // inside the window image's rendering
+    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), (VkCommandBuffer)cmd,  // inside the window image's rendering
+                                    (VkPipeline)(uintptr_t)vk_imgui_pipeline());
 #endif
 }

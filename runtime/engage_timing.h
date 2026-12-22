@@ -9,5 +9,5 @@ void engage_timing_apply(Cpu *);
 void engage_timing_apply_dt(Cpu *, double dt_seconds);
 
 static inline int engage_timing_valid_fps(int hz) {
-    return hz == 30 || hz == 60 || hz == 75 || hz == 90 || hz == 120;
+    return hz == 30 || hz == 40 || hz == 45 || hz == 60 || hz == 75 || hz == 90 || hz == 120;
 }

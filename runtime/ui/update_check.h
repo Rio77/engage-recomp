@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define ENGAGE_VERSION "1.0.0"
+#define ENGAGE_VERSION "1.1.0"
 
 // Starts the background update check once per process.
 // Honors ENGAGE_UPDATE_CHECK=0 and LARECOMP_NO_UPDATE_CHECK=1.

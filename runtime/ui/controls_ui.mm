@@ -27,8 +27,8 @@ static void cell(int dev, int slot, int fam, int cap_dev, int cap_slot, int ms_l
     int n = dev == BIND_DEV_PAD ? BIND_PAD_COUNT : BIND_KEY_COUNT, pushed = 0;
     bool dup = false;
     for (int i = 0; i < n; i++) dup |= i != slot && t[i] == t[slot] && t[slot] > (dev == BIND_DEV_PAD ? -1 : 0);
-    if (waiting) { ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.42f, 0.12f, 1)); pushed++; }
-    else if (dup) { ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.16f, 0.12f, 1)); pushed++; }
+    if (waiting) { ImGui::PushStyleColor(ImGuiCol_Button, theme_current().bind_wait_bg); pushed++; }
+    else if (dup) { ImGui::PushStyleColor(ImGuiCol_Button, theme_current().bind_dup_bg); pushed++; }
     if (!bind_is_default_slot(dev, slot)) { ImGui::PushStyleColor(ImGuiCol_Text, THEME_GOLD_BRIGHT); pushed++; }
     if (ImGui::Button(lbl, ImVec2(-FLT_MIN, 0))) {
         if (waiting) bind_capture_cancel();

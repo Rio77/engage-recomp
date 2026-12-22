@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)] [string] $Ucrt,
     [Parameter(Mandatory)] [string] $Python,
-    [string] $Output = 'build/dist/Engage-Recomp-1.0.0-windows-x64.zip',
+    [string] $Output = 'build/dist/Engage-Recomp-1.1.0-windows-x64.zip',
     [Parameter(Mandatory)] [string] $Rclone
 )
 

@@ -51,7 +51,7 @@ static void timing_init(void) {
         char *end;
         long parsed = strtol(value, &end, 10);
         if (end == value || *end || parsed < 30 || parsed > 120 || !engage_timing_valid_fps((int)parsed)) {
-            FATAL("ENGAGE_FPS must be 30, 60, 75, 90 or 120\n");
+            FATAL("ENGAGE_FPS must be 30, 40, 45, 60, 75, 90 or 120\n");
         }
         hz = (int)parsed;
     }
@@ -135,13 +135,16 @@ void engage_present_pace(void) {
     // with display-locked presentation (nvn/vulkan/present_timing.c): exactly the refreshes each frame stays up
     extern uint64_t vkpt_frame_period_ns(void) __attribute__((weak));
     uint64_t locked = vkpt_frame_period_ns ? vkpt_frame_period_ns() : 0;
-    const uint64_t period = locked > 25000000ull && locked < 42000000ull ? locked : 1000000000ull / 30;
+    int hz = atomic_load(&timing_hz);
     pthread_mutex_lock(&lock);
-    if (atomic_load(&timing_hz) != 30) {
+    if (hz != 30 && hz != 40 && hz != 45) {
         deadline = 0;
         pthread_mutex_unlock(&lock);
         return;
     }
+    const uint64_t period = (hz == 30 && locked > 25000000ull && locked < 42000000ull)
+        ? locked
+        : (1000000000ull / (uint64_t)hz);
     struct timespec time;
     clock_gettime(CLOCK_MONOTONIC, &time);
     uint64_t now = (uint64_t)time.tv_sec * 1000000000ull + time.tv_nsec;

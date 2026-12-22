@@ -30,7 +30,7 @@ from engage_build import (GAMELIB_ID, build, build_modlib, compiled_hooks, has_c
 from install_core import Installation, atomic_json, digest, sync_dir
 from processes import stop_session
 
-VERSION = '1.0.0'
+VERSION = '1.1.0'
 BUILD_MARKER = 'engage-build.json'
 BUNDLE = Path(__file__).resolve().parents[2] / 'bin'
 ES = os.environ.get('LANG', '').startswith('es')

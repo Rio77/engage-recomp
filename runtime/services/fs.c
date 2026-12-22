@@ -664,8 +664,32 @@ static Service *open_romfs_storage(void) {
 // backups PR #55 was closed in favour of this). Reads see the pending copy, as the Switch's do before a commit. A
 // copy left by a crash is dropped at the next mount (uncommitted, as on the Switch). The SD card mount writes in place.
 #define PENDING_MAX 16
-typedef struct { char root[1024]; bool journaled; int npending; char pending[PENDING_MAX][1100]; } HostFs;
-typedef struct { int fd; char path[1100]; } HostFile;
+typedef struct {
+    char root[1024];
+    bool journaled;
+    int npending;
+    uint32_t gen;
+    char pending[PENDING_MAX][1100];
+    bool failed[PENDING_MAX];
+} HostFs;
+typedef struct {
+    int fd;
+    char path[1100];
+    HostFs *fs;
+    int slot;
+    uint32_t gen;
+    bool scratch;
+} HostFile;
+
+static void save_failed(HostFs *fs, const char *what, const char *path, int error) {
+    (void)fs;
+    if (error) LOG("[save] ERROR: %s %s (%s)\n", what, path, strerror(error));
+    else LOG("[save] ERROR: %s %s\n", what, path);
+}
+
+static bool sync_fd(int fd) {
+    return !fsync(fd) || errno == EINVAL || errno == ENOTSUP;
+}
 
 static void sync_dir_of(const char *path) {
     char d[1100];
@@ -675,7 +699,7 @@ static void sync_dir_of(const char *path) {
     *slash = 0;
 #ifndef _WIN32
     int fd = open(d, O_RDONLY);
-    if (fd >= 0) { fsync(fd); close(fd); }
+    if (fd >= 0) { sync_fd(fd); close(fd); }
 #endif
 }
 
@@ -689,50 +713,95 @@ static int replace_file(const char *from, const char *to) {
 #endif
 }
 
-static bool copy_file(const char *from, const char *to) {
-    int in = open(from, O_RDONLY);
-    int out = open(to, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    bool ok = out >= 0;
+static bool copy_fd(int in, int out) {
     char buf[65536];
-    ssize_t n = 0;
-    while (ok && in >= 0 && (n = read(in, buf, sizeof buf)) > 0) ok = write(out, buf, (size_t)n) == n;
-    if (in >= 0) close(in);
-    if (out >= 0) close(out);
-    return ok && n >= 0;
+    ssize_t n;
+    while ((n = read(in, buf, sizeof buf)) > 0)
+        for (ssize_t done = 0; done < n;) {
+            ssize_t w = write(out, buf + done, (size_t)(n - done));
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { if (!w) errno = EIO; return false; }
+            done += w;
+        }
+    return n == 0;
 }
 
-// the working copy of a save file (made on its first open for writing; "" for the SD card mount)
-static bool pending_of(HostFs *fs, const char *p, bool create, char *out, size_t n) {
-    if (!fs->journaled) return false;
+static bool copy_file(const char *from, const char *to) {
+    int in = open(from, O_RDONLY);
+    if (in < 0) return false;
+    int out = open(to, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    bool ok = out >= 0 && copy_fd(in, out);
+    int error = errno;
+    close(in);
+    if (out >= 0 && close(out)) { error = errno; ok = false; }
+    errno = error;
+    return ok;
+}
+
+static int scratch_copy(const char *from) {
+    int in = open(from, O_RDONLY);
+    if (in < 0) return -1;
+#ifdef _WIN32
+    char dir[MAX_PATH], name[MAX_PATH];
+    int fd = -1;
+    if (GetTempPathA(sizeof dir, dir) && GetTempFileNameA(dir, "eng", 0, name))
+        if ((fd = _open(name, _O_RDWR | _O_BINARY | _O_TEMPORARY)) < 0) DeleteFileA(name);
+#else
+    char name[1100];
+    const char *dir = getenv("TMPDIR");
+    snprintf(name, sizeof name, "%s/engagerecomp-save-XXXXXX", dir && *dir ? dir : "/tmp");
+    int fd = mkstemp(name);
+    if (fd >= 0) unlink(name);
+#endif
+    if (fd >= 0 && !copy_fd(in, fd)) { close(fd); fd = -1; }
+    close(in);
+    return fd;
+}
+
+// the working copy of a save file (made on its first open for writing): its index in fs->pending; -1 otherwise
+static int pending_of(HostFs *fs, const char *p, bool create, char *out, size_t n) {
+    if (!fs->journaled) return -1;
     snprintf(out, n, "%s.pending", p);
-    for (int i = 0; i < fs->npending; i++) if (!strcmp(fs->pending[i], p)) return true;
-    if (!create || fs->npending == PENDING_MAX) return false;
-    if (!copy_file(p, out)) { unlink(out); return false; }
-    snprintf(fs->pending[fs->npending++], sizeof fs->pending[0], "%s", p);
-    return true;
+    for (int i = 0; i < fs->npending; i++) if (!strcmp(fs->pending[i], p)) return i;
+    if (!create) return -1;
+    if (fs->npending == PENDING_MAX) { errno = ENOSPC; return -1; }
+    if (strlen(p) >= sizeof fs->pending[0]) { errno = ENAMETOOLONG; return -1; }
+    if (!copy_file(p, out)) { int error = errno; unlink(out); errno = error; return -1; }
+    fs->failed[fs->npending] = false;
+    snprintf(fs->pending[fs->npending], sizeof fs->pending[0], "%s", p);
+    return fs->npending++;
 }
 
 static void commit(HostFs *fs) {
     bool save_committed = false;
     for (int i = 0; i < fs->npending; i++) {
-        char tmp[1100];
+        char tmp[1200];
         snprintf(tmp, sizeof tmp, "%s.pending", fs->pending[i]);
-        int fd = open(tmp, O_RDWR);
-        if (fd >= 0) { fsync(fd); close(fd); }
-        if (replace_file(tmp, fs->pending[i])) {
-#ifdef _WIN32
-            LOG("[save] commit %s failed (Windows error %lu)\n", fs->pending[i], (unsigned long)GetLastError());
-#else
-            LOG("[save] commit %s failed (%d)\n", fs->pending[i], errno);
-#endif
+        if (fs->failed[i]) {
+            unlink(tmp);
+            save_failed(fs, "dropped the failed save", fs->pending[i], 0);
+            continue;
         }
-        else {
+        int fd = open(tmp, O_RDWR);
+        bool synced = fd >= 0 && sync_fd(fd);
+        int error = errno;
+        if (fd >= 0) close(fd);
+        if (synced && !replace_file(tmp, fs->pending[i])) {
             LOG("[save] committed %s\n", fs->pending[i]);
             sync_dir_of(fs->pending[i]);
             save_committed = true;
+            continue;
         }
+#ifdef _WIN32
+        if (synced) LOG("[save] commit %s failed (Windows error %lu)\n", fs->pending[i], (unsigned long)GetLastError()), error = EACCES;
+#else
+        if (synced) error = errno;
+#endif
+        unlink(tmp);
+        save_failed(fs, "could not commit", fs->pending[i], error);
     }
     fs->npending = 0;
+    fs->gen++;
     if (fs->journaled && save_committed) cloud_save_committed();
 }
 typedef struct { DIR *d; char path[1024]; int mode; } HostDir;
@@ -767,15 +836,22 @@ static uint32_t errno_result(void) {
     return MAKE_RESULT(2, 4000);
 }
 
+static void file_failed(HostFile *f, const char *what, int error) {
+    if (f->slot >= 0 && f->gen == f->fs->gen) f->fs->failed[f->slot] = true;
+    save_failed(f->fs, what, f->path, error);
+}
+
 static void file(Service *s, IpcReq *req, IpcResp *resp) {
     HostFile *f = s->state;
     switch (req->cmd) {
     case 0: {  // Read(option, offset, size) -> B
         int64_t off = IN(int64_t, 8), size = IN(int64_t, 16);
         IpcBuf *b = out_buf(req, 0);
+        if (!b || off < 0 || size < 0) { resp->result = MAKE_RESULT(2, 6001); break; }
         if ((uint64_t)size > b->size) size = (int64_t)b->size;
         ssize_t n = pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, off);
-        if (strstr(f->path, "savedata")) {
+        if (n < 0) resp->result = errno_result();
+        if (n > 0 && !f->scratch && strstr(f->path, "savedata")) {
             LOG("[save] read %s off %lld size %lld -> guest %llx\n", f->path, (long long)off, (long long)size, (unsigned long long)b->addr);
             extern void save_editor_file_read(const char *path, uint64_t addr, int64_t off, int64_t size);
             save_editor_file_read(f->path, b->addr, off, n);
@@ -791,15 +867,29 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         IpcBuf *a = in_buf(req, 0);
         if (strstr(f->path, "savedata"))
             LOG("[save] write %s off %lld size %lld <- guest %llx\n", f->path, (long long)off, (long long)size, (unsigned long long)a->addr);
-        if (pwrite(f->fd, (void *)(uintptr_t)a->addr, (size_t)size, off) < 0) resp->result = errno_result();
-        else if (strstr(f->path, "savedata")) {
+        int error = 0;
+        for (int64_t done = 0; done < size;) {
+            ssize_t n = pwrite(f->fd, (void *)(uintptr_t)(a->addr + done), (size_t)(size - done), off + done);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { error = n ? errno : EIO; break; }
+            done += n;
+        }
+        if (!error && !f->scratch && strstr(f->path, "savedata")) {
             extern void flags_ext_save_written(const char *path, uint64_t addr, int64_t off, int64_t size);
             flags_ext_save_written(f->path, a->addr, off, size);
         }
+        if (error && f->fs) file_failed(f, "write", error);
+        else if (error) { errno = error; resp->result = errno_result(); }
         break;
     }
-    case 2: fsync(f->fd); break;
-    case 3: if (ftruncate(f->fd, IN(int64_t, 0))) resp->result = errno_result(); break;
+    case 2:
+        if (!sync_fd(f->fd) && f->fs) file_failed(f, "flush", errno);
+        break;
+    case 3:
+        if (!ftruncate(f->fd, IN(int64_t, 0))) break;
+        if (f->fs) file_failed(f, "resize", errno);
+        else resp->result = errno_result();
+        break;
     case 4: {
         struct stat sb;
         fstat(f->fd, &sb);
@@ -910,20 +1000,33 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
     }
     case 8: {  // OpenFile(mode)
         uint32_t mode = IN(uint32_t, 0);
+        bool save = fs->journaled && (mode & 2);
         char work[2100];
         struct stat sb;
-        if (!stat(p, &sb) && pending_of(fs, p, (mode & 2) != 0, work, sizeof work)) snprintf(p, sizeof p, "%s", work);
-        int fd;
+        int slot = -1, fd = -1;
+        bool scratch = false, exists = !stat(p, &sb);
+        if (exists) slot = pending_of(fs, p, save, work, sizeof work);
+        if (slot >= 0) {
+            snprintf(p, sizeof p, "%s", work);
+        } else if (save && exists) {
+            save_failed(fs, "could not stage", p, errno);
+            fd = scratch_copy(p);
+            scratch = true;
+            if (fd < 0) fd = open(p, O_RDONLY);
+        }
+        if (fd < 0 && !scratch) {
 #ifdef _WIN32
-        if (!(mode & 2) && !fs->journaled && cobalt_is_loaded())
-            fd = open_cobalt_readonly(p);
-        else
+            if (!(mode & 2) && !fs->journaled && cobalt_is_loaded())
+                fd = open_cobalt_readonly(p);
+            else
 #endif
-            fd = open(p, (mode & 2) ? O_RDWR : O_RDONLY);
+                fd = open(p, (mode & 2) ? O_RDWR : O_RDONLY);
+        }
         if (fd < 0) { resp->result = errno_result(); break; }
         HostFile *f = calloc(1, sizeof *f);
         f->fd = fd;
-        strlcpy(f->path, p, sizeof f->path);
+        snprintf(f->path, sizeof f->path, "%s%s", p, scratch ? " (scratch copy)" : "");
+        if (save) { f->fs = fs; f->slot = scratch ? -1 : slot; f->gen = fs->gen; f->scratch = scratch; }
         Service *fsvc = service_new("IFile", file, f);
         fsvc->on_close = file_close;
         ipc_return_object(resp, fsvc);

@@ -606,6 +606,7 @@ static void backend_mu_init(void) {
     pthread_mutexattr_destroy(&a);
 }
 static _Thread_local int backend_lock_depth;
+static atomic_bool backend_stopping;
 void vk_backend_lock(void) {
     pthread_once(&backend_mu_once, backend_mu_init);
     pthread_mutex_lock(&backend_mu);
@@ -614,6 +615,19 @@ void vk_backend_lock(void) {
 void vk_backend_unlock(void) {
     backend_lock_depth--;
     pthread_mutex_unlock(&backend_mu);
+}
+bool vk_backend_stop(uint64_t timeout_ms) {
+    pthread_once(&backend_mu_once, backend_mu_init);
+    atomic_store_explicit(&backend_stopping, true, memory_order_release);
+    uint64_t deadline = SDL_GetTicksNS() + timeout_ms * 1000000ull;
+    for (;;) {
+        if (pthread_mutex_trylock(&backend_mu) == 0) {
+            backend_lock_depth++;
+            return true;
+        }
+        if (SDL_GetTicksNS() >= deadline) return false;
+        SDL_Delay(1);
+    }
 }
 
 // The work queue's worker needs the backend lock: a thread that owns it can never wait for the queue to empty.
@@ -5619,7 +5633,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
     typedef struct {
         NvnDescPool *tpool, *spool;
         uint32_t tpool_gen, spool_gen, tic, tsc, vgen, swizzle;
-        uint8_t type;
+        uint8_t type, af;
         uint64_t frame;
         NvnTexture *resolved;
         TexBackend *backing;
@@ -5639,6 +5653,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
     uint64_t frame = vk_frame_counter();
     uint32_t tp_gen = nvn_desc_pool_gen(st.tpool);
     uint32_t sp_gen = nvn_desc_pool_gen(st.spool);
+    uint8_t af_cur = (uint8_t)(g_settings.anisotropy & 0xFF);
 
     if (!nomemo && h && st.tpool && st.spool && !naliases && !nfeedback) {
         uint64_t mh = h ^ ((uint64_t)(uintptr_t)st.tpool * 0x9E3779B97F4A7C15ull) ^
@@ -5648,7 +5663,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
         for (int w_i = 0; w_i < TEX_FAST_WAYS; w_i++) {
             TexFastMemo *m = &fast_memo[mset][w_i];
             if (m->tpool == st.tpool && m->spool == st.spool && m->tpool_gen == tp_gen && m->spool_gen == sp_gen &&
-                m->tic == tic && m->tsc == tsc && m->type == (uint8_t)st_->type && m->vgen == vk_view_gen &&
+                m->tic == tic && m->tsc == tsc && m->type == (uint8_t)st_->type && m->af == af_cur && m->vgen == vk_view_gen &&
                 m->backing && !m->backing->pending_rgba &&
                 !__atomic_load_n(&m->backing->cpu_dirty, __ATOMIC_RELAXED)) {
                 uint32_t swiz;
@@ -5704,7 +5719,9 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
             }
     }
     NvnSamplerDesc sdesc;
-    if (h && nvn_sampler_pool_read(st.spool, tsc, &sdesc)) smp = vk_sampler(&sdesc);
+    bool mipmapped_tex = resolved && resolved->levels > 1;
+    if (h && nvn_sampler_pool_read(st.spool, tsc, &sdesc))
+        smp = vk_sampler_for(&sdesc, 0.0f, mipmapped_tex && stage == 1);
     if (!view) view = vk_dummy_view(st_->type);
     if (!smp) smp = vk_default_sampler(true);
     if (!nomemo && h && st.tpool && st.spool && resolved && backing && !naliases && !nfeedback) {
@@ -5726,7 +5743,7 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
         fast_memo[mset][slot_w] = (TexFastMemo){
             .tpool = st.tpool, .spool = st.spool, .tpool_gen = tp_gen, .spool_gen = sp_gen,
             .tic = tic, .tsc = tsc, .vgen = vk_view_gen, .swizzle = swizzle,
-            .type = (uint8_t)st_->type, .frame = frame, .resolved = resolved, .backing = backing,
+            .type = (uint8_t)st_->type, .af = af_cur, .frame = frame, .resolved = resolved, .backing = backing,
             .image = backing->image, .view = view, .smp = smp, .sc = {sc[0], sc[1]}, .sx = rsx, .sy = rsy,
             .wh = {wh[0], wh[1]},
         };
@@ -7996,7 +8013,7 @@ static VkPipeline present_pipeline(VkFormat fmt) {
         VkDescriptorSetLayoutBinding b = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL};
         VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b};
         VK_CHECK(vkCreateDescriptorSetLayout(g_vk.dev, &li, NULL, &present_set_layout));
-        VkPushConstantRange r = {VK_SHADER_STAGE_VERTEX_BIT, 0, 32};
+        VkPushConstantRange r = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 48};
         VkPipelineLayoutCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1,
                                          .pSetLayouts = &present_set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &r};
         VK_CHECK(vkCreatePipelineLayout(g_vk.dev, &ci, NULL, &present_layout));
@@ -8219,7 +8236,12 @@ static bool post_prepass_enabled(void) {
     return on != 0;
 }
 
-// The view the present samples: the game image, or its anti-aliased / upscaled version. ow x oh: the whole image's
+static float post_sharpness(void) {
+    static const float stops[4] = {-1.0f, 0.7f, 0.2f, 0.0f};  // off, low, AMD default (0.2 stops), high
+    return g_settings.sharpness >= 0 && g_settings.sharpness < 4 ? stops[g_settings.sharpness] : 0.2f;
+}
+
+// The view the present samples: the game image, or its anti-aliased / upscaled / sharpened version. ow x oh: the whole image's
 // size in the window (its crop is drawn into the viewport). Runs outside the swapchain render pass by default.
 static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, double oh_d, bool *downsampled) {
     VkImageView v = raw_view(b);
@@ -8229,9 +8251,11 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     if (oh > 16384) oh = 16384;
     bool up = ow > b->width + 1 || oh > b->height + 1;
     *downsampled = !up && (ow + 1 < b->width || oh + 1 < b->height);
-    bool fsr = up && g_settings.upscaler == UPSCALE_FSR1;  // (an upscale only)
+    float st_stops = post_sharpness();
+    bool fsr = up && g_settings.upscaler == UPSCALE_FSR1 && g_settings.fsr1_mode != FSR1_OFF;
+    bool sharpen = st_stops >= 0.0f && (fsr || *downsampled || g_settings.sharpness != SHARP_DEFAULT);
     bool prepass = post_prepass_enabled();
-    if (!smaa && !fsr) {
+    if (!smaa && !fsr && !sharpen) {
         if (prepass) post_barrier_img(cb, b);
         return v;
     }
@@ -8255,13 +8279,19 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     }
     if (fsr) {
         float iw = (float)b->width, ih = (float)b->height;
-        TexBackend *e = post_image(3, ow, oh), *r = post_image(4, ow, oh);
+        TexBackend *e = post_image(3, ow, oh);
         float pe[8] = {iw / ow, ih / oh, 0.5f * iw / ow - 0.5f, 0.5f * ih / oh - 0.5f, iw, ih};
         VkImageView ei[3] = {v};
         post_pass(cb, "easu.frag", src_tex, ei, 1, e, pe, false);
-        float pr[8] = {exp2f(-0.2f), 0, 0, 0, (float)ow, (float)oh};  // (sharpness 0.2 stops: AMD's default)
-        VkImageView ri_[3] = {post_view(e)};
-        post_pass(cb, "rcas.frag", e, ri_, 1, r, pr, false);
+        v = post_view(e);
+        src_tex = e;
+    }
+    if (sharpen) {
+        uint32_t sw = fsr ? ow : b->width, sh = fsr ? oh : b->height;
+        TexBackend *r = post_image(4, sw, sh);
+        float pr[8] = {exp2f(-st_stops), 0, 0, 0, (float)sw, (float)sh};
+        VkImageView ri_[3] = {v};
+        post_pass(cb, "rcas.frag", src_tex, ri_, 1, r, pr, false);
         v = post_view(r);
         src_tex = r;
     }
@@ -8269,10 +8299,11 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, double ow_d, 
     if (!prepass) vk_frame_resume();
     {
         static uint32_t piw, pih, pow_, poh;
-        static int psm = -1, pfs = -1;
-        if (b->width != piw || b->height != pih || ow != pow_ || oh != poh || smaa != psm || fsr != pfs)
-            LOG("[post] %ux%u%s%s -> %ux%u\n", b->width, b->height, smaa ? " smaa" : "", fsr ? " fsr1" : "", ow, oh);
-        piw = b->width; pih = b->height; pow_ = ow; poh = oh; psm = smaa; pfs = fsr;
+        static int psm = -1, pfs = -1, psh = -1;
+        if (b->width != piw || b->height != pih || ow != pow_ || oh != poh || smaa != psm || fsr != pfs || (int)sharpen != psh)
+            LOG("[post] %ux%u%s%s%s -> %ux%u\n", b->width, b->height, smaa ? " smaa" : "", fsr ? " fsr1" : "",
+                sharpen ? " rcas" : "", ow, oh);
+        piw = b->width; pih = b->height; pow_ = ow; poh = oh; psm = smaa; pfs = fsr; psh = (int)sharpen;
     }
     return v;
 }
@@ -8303,7 +8334,10 @@ void vk_present_blit(VkCommandBuffer cb, TexBackend *b, VkImageView src, float v
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout, 0, 1, &ds, 0, NULL);
     VkViewport vp = {(float)x, (float)y, (float)w_fit, (float)h_fit, 0, 1};
     vkCmdSetViewport(cb, 0, 1, &vp);
-    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
+    float pvf[12];
+    memcpy(pvf, pv, 32);
+    settings_color_params(&pvf[8]);
+    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 48, pvf);
     if (g_gpuprof_frame) gp_mark(cb, "present blit %ux%u", g_vk.sc_extent.width, g_vk.sc_extent.height);
     vkCmdDraw(cb, 3, 1, 0, 0);
     VkViewport full = {0, 0, (float)g_vk.sc_extent.width, (float)g_vk.sc_extent.height, 0, 1};
@@ -8404,8 +8438,9 @@ void renderer_save_texture_tex(TexBackend *b, const char *path) {
     VkRect2D sc = {{0, 0}, {w, h}};
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
-    float pv[8] = {renderer_origin_lower_left() && !strstr(path, "window") ? 1.0f : 0.0f, 0, 0, 0, crop[0], crop[1], crop[2], crop[3]};
-    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pv);
+    float pv[12] = {renderer_origin_lower_left() && !strstr(path, "window") ? 1.0f : 0.0f, 0, 0, 0,
+                    crop[0], crop[1], crop[2], crop[3], 1.0f, 1.0f, 1.0f, 0.0f};
+    vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 48, pv);
     if (g_gpuprof_frame) gp_mark(cb, "present blit %ux%u", g_vk.sc_extent.width, g_vk.sc_extent.height);
     vkCmdDraw(cb, 3, 1, 0, 0);
     vkCmdEndRendering(cb);
