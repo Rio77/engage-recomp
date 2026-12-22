@@ -23,6 +23,16 @@
 void vk_device_fault_report(void);
 void vk_guest_heap_prepare(void);
 void vk_guest_heap_release(void);
+#include <stdlib.h>
+static inline int vk_memory_guard(void) {
+#ifdef _WIN32
+    const char *v = getenv("ENGAGE_VRAM_GUARD");
+    return !v || atoi(v) != 0;
+#else
+    return 0;
+#endif
+}
+
 #define VK_CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { if (r_ == VK_ERROR_DEVICE_LOST) vk_device_fault_report(); \
     FATAL("%s failed: %d (%s:%d)\n", #x, r_, __FILE__, __LINE__); } } while (0)
 

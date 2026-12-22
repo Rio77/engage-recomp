@@ -903,6 +903,7 @@ extern VkImageView vk_present_prepare(VkCommandBuffer cb, TexBackend *b, float v
 extern void vk_present_blit(VkCommandBuffer cb, TexBackend *b, VkImageView src, float vx, float vy, float vw, float vh,
                             float pv[8], bool downsampled);
 void renderer_submit(void);
+static void limit_target_area(OutScale *os);
 void renderer_set_scale(float sx, float sy);
 void renderer_set_ui_scale(float sx, float sy);
 uint64_t renderer_present_count(void);
@@ -964,6 +965,7 @@ static void present_worker_impl(NvnTexture *t, const int wc[4], uint32_t tex_w, 
         // no GPU timer here (-1): dynamic resolution goes by the frame time
         OutScale os;
         output_scale(dw, dh, widescreen_allowed(), SDL_GetTicksNS() / 1e9, -1, &os);
+        limit_target_area(&os);
         double sx = os.sx, sy = os.sy, vx = os.vx, vy = os.vy, vw = os.vw, vh = os.vh, shape = os.shape;
         // interiors / dungeons: their 16:9 centre, or the part inside a room wider than one screen
         extern void widescreen_present_crop(uint64_t, double, float *, double *, double *, double *, double *);
@@ -1263,12 +1265,40 @@ void ui_window_init(void) {
 
 SDL_Window *ui_window(void) { return window; }
 
+// A scale transition can keep both generations of render targets alive.
+static double max_scale_area;
+static void limit_target_area(OutScale *os) {
+    double area = os->sx * os->sy;
+    if (max_scale_area && area > max_scale_area) {
+        double factor = sqrt(max_scale_area / area);
+        os->sx *= factor;
+        os->sy *= factor;
+        os->ui_sx = os->sx;
+        os->ui_sy = os->sy;
+    }
+}
+
 void backend_init(void) {
     while (!atomic_load(&ui_ready)) SDL_Delay(1);
     if (g_vk.sc_extent.width && g_vk.sc_extent.height) {
         extern bool widescreen_allowed(void);
+#ifdef _WIN32
+        if (vk_memory_guard()) {
+            VkPhysicalDeviceMemoryProperties props;
+            vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &props);
+            VkDeviceSize largest = 0;
+            for (uint32_t i = 0; i < props.memoryHeapCount; ++i)
+                if ((props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+                    props.memoryHeaps[i].size > largest) largest = props.memoryHeaps[i].size;
+            // Conservative pixel budgets for shared UI, depth, SMAA and color targets.
+            unsigned mib = (unsigned)(largest >> 20);
+            max_scale_area = mib < 6000 ? 1 : mib < 11000 ? 4 : mib < 20000 ? 9 : 16;
+            LOG("[vk] %u MiB local heap, render pixel budget %.0fx 1080p\n", mib, max_scale_area);
+        }
+#endif
         OutScale init_os;
         output_scale(g_vk.sc_extent.width, g_vk.sc_extent.height, widescreen_allowed(), 0, -1, &init_os);
+        limit_target_area(&init_os);
         renderer_set_scale((float)init_os.sx, (float)init_os.sy);
         renderer_set_ui_scale((float)init_os.ui_sx, (float)init_os.ui_sy);
     }

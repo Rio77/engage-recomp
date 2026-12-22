@@ -683,6 +683,13 @@ static void tab_display(void) {
                 "How sharp the image is. Match display: your screen's own resolution. Dynamic: as sharp as your GPU keeps at full speed (UI stays at least 1080p). 1x-4x: the Switch's 1080p times that. 75%% / 50%% / 25%%: a share of the display, for slower machines.\n\nRendering at %.0f x %.0f.",
                 "Nitidez de la imagen. Pantalla: resolución nativa. Dinámica: máxima que la GPU mantiene fluida (UI mín. 1080p). 1x-4x: múltiplo de 1080p. 75%% / 50%% / 25%%: fracción de la pantalla.\n\nRenderizando a %.0f x %.0f."),
                          1920.0 * sx, 1080.0 * sy);
+#ifdef _WIN32
+        if (!fsr_preset_active && g_settings.res_mode >= 1 && g_settings.res_mode <= 8 &&
+            sy + 0.001f < g_settings.res_mode && !getenv("LARECOMP_SCALE") && n > 0 && n < (int)sizeof d)
+            n += snprintf(d + n, sizeof d - n, "%s", T(
+                " Internal resolution limited to reduce GPU memory use.",
+                " Resoluci�n interna limitada para reducir el uso de memoria gr�fica."));
+#endif
         if (!fsr_preset_active && g_settings.res_mode == RES_DYNAMIC && n > 0 && n < (int)sizeof d)
             n += snprintf(d + n, sizeof d - n, T(" Dynamic: %.0f%% of the display right now%s.", " Dinámica: %.0f%% de la pantalla ahora%s."),
                           output_scale_dynamic_factor() * 100,

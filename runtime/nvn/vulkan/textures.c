@@ -468,6 +468,16 @@ static void create_image(NvnTexture *t, TexBackend *b) {
         ai.pool = VK_NULL_HANDLE;
         r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, &ainfo);
     }
+    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && vk_memory_guard()) {
+        // Only reclaim completed submissions. The pending command list still owns its images.
+        vk_wait_seq(vk_pending_seq() - 1);
+        vk_collect_dead();
+        r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, &ainfo);
+        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+            ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+            r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, &ainfo);
+        }
+    }
     if (prof_up_ns != ~0ull) {
         prof_vma_img_ns += SDL_GetTicksNS() - vma_t0;
         prof_vma_img_cnt++;
